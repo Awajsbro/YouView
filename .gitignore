@@ -1,0 +1,19 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.cxx/
+# Ignore ad-hoc keystores; the committed release keystore is tracked explicitly.
+keystore/
+*.jks
+*.keystore
+!signing/youview-release.jks
+*.jks.b64
+*.b64
+tools/healthcheck/node_modules/
+tools/healthcheck/playwright-report/
+tools/healthcheck/test-results/

@@ -1,0 +1,146 @@
+import java.util.Properties
+
+plugins {
+    id("com.android.application")
+}
+
+val versionProps = Properties().apply {
+    rootProject.file("version.properties").inputStream().use { load(it) }
+}
+val appVersionCode = (System.getenv("YOUVIEW_VERSION_CODE") ?: versionProps.getProperty("VERSION_CODE")).toInt()
+val appVersionName = System.getenv("YOUVIEW_VERSION_NAME") ?: versionProps.getProperty("VERSION_NAME")
+val updateManifestUrl = System.getenv("YOUVIEW_UPDATE_MANIFEST_URL")
+    ?: versionProps.getProperty("UPDATE_MANIFEST_URL")
+    ?: ""
+
+val signingPropsFile = rootProject.file("signing/keystore.properties")
+val signingProps = Properties().apply {
+    if (signingPropsFile.isFile) {
+        signingPropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingValue(envName: String, propName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: signingProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+
+android {
+    namespace = "app.youview"
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "app.youview"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${updateManifestUrl.replace("\"", "\\\"")}\"")
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystorePath = signingValue("YOUVIEW_KEYSTORE", "storeFile")
+            val storePassword = signingValue("YOUVIEW_STORE_PASSWORD", "storePassword")
+            val keyAlias = signingValue("YOUVIEW_KEY_ALIAS", "keyAlias")
+            val keyPassword = signingValue("YOUVIEW_KEY_PASSWORD", "keyPassword")
+            if (!keystorePath.isNullOrBlank()) {
+                val keystoreFile = file(keystorePath).let { candidate ->
+                    if (candidate.isAbsolute) candidate else rootProject.file(keystorePath)
+                }
+                storeFile = keystoreFile
+                this.storePassword = storePassword
+                this.keyAlias = keyAlias
+                this.keyPassword = keyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
+        }
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+val syncCompat = tasks.register<Copy>("syncCompat") {
+    from(rootProject.file("compat"))
+    into(layout.projectDirectory.dir("src/main/assets/extensions/youview-helper"))
+}
+
+tasks.named("preBuild").configure { dependsOn(syncCompat) }
+
+fun missingReleaseSigning(): List<String> {
+    val required = listOf(
+        "YOUVIEW_KEYSTORE" to "storeFile",
+        "YOUVIEW_STORE_PASSWORD" to "storePassword",
+        "YOUVIEW_KEY_ALIAS" to "keyAlias",
+        "YOUVIEW_KEY_PASSWORD" to "keyPassword",
+    )
+    return required
+        .filter { (envName, propName) -> signingValue(envName, propName).isNullOrBlank() }
+        .map { it.first }
+}
+
+tasks.configureEach {
+    if (name == "assembleRelease" || name == "packageRelease" || name == "bundleRelease") {
+        doFirst {
+            val missing = missingReleaseSigning()
+            if (missing.isNotEmpty()) {
+                throw GradleException(
+                    "Release signing requires committed signing/keystore.properties " +
+                        "or environment overrides: ${missing.joinToString(", ")}. " +
+                        "Refusing to produce an unsigned or debug-signed APK.",
+                )
+            }
+            val keystorePath = signingValue("YOUVIEW_KEYSTORE", "storeFile")!!
+            val keystore = file(keystorePath).let { candidate ->
+                if (candidate.isAbsolute) candidate else rootProject.file(keystorePath)
+            }
+            if (!keystore.isFile) {
+                throw GradleException("Release keystore does not exist: ${keystore.absolutePath}")
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.material:material:1.12.0")
+    implementation("androidx.constraintlayout:constraintlayout:2.2.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("androidx.media:media:1.7.0")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
+    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:162.0.20261218144139")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
+
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        if (requested.group == "org.jetbrains.kotlin" && requested.name.startsWith("kotlin-stdlib")) {
+            useVersion("2.2.10")
+        }
+    }
+}

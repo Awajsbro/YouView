@@ -1,0 +1,60 @@
+name: Hourly YouTube health check
+
+on:
+  schedule:
+    # Off-the-hour minute to avoid the top-of-hour GitHub Actions stampede.
+    - cron: "17 * * * *"
+    # Biweekly keepalive only — public repos disable scheduled workflows after
+    # 60 days without repository activity. Avoid hourly side-branch noise.
+    - cron: "41 5 1,15 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: youtube-healthcheck
+  cancel-in-progress: false
+
+jobs:
+  healthcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Hourly schedule + manual runs; skip the biweekly keepalive-only cron.
+    if: github.event_name != 'schedule' || github.event.schedule == '17 * * * *'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tools/healthcheck/package-lock.json
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tools/healthcheck/package-lock.json') }}
+
+      - name: Install health check dependencies
+        working-directory: tools/healthcheck
+        run: npm ci --no-fund --no-audit
+
+      - name: Run live compatibility check
+        run: ./scripts/ci-healthcheck.sh
+
+  keepalive:
+    # Side-branch commit counts as activity and does not trigger a release on main.
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' && github.event.schedule == '41 5 1,15 * *'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record repository activity
+        run: ./scripts/ci-keepalive.sh

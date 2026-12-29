@@ -1,0 +1,19 @@
+youView
+Copyright (C) 2026 youView contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, version 3.
+
+Third-party components bundled in the APK:
+
+- GeckoView, Mozilla, MPL-2.0
+- uBlock Origin, Raymond Hill and contributors, GPL-3.0-only
+  Source: https://github.com/gorhill/uBlock
+  Bundled XPI: third_party/xpi/ublock_origin-1.78.2.xpi
+- Video Background Play Fix, Mozilla / JanH, MIT
+  Source: https://github.com/mozilla/video-bg-play
+- YCS - YouTube Comment Search (Continued), Pymaster, MIT
+  Source: https://github.com/pc035860/YCS-cont
+
+License texts: LICENSE and third_party/licenses/

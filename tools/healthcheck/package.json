@@ -1,0 +1,12 @@
+{
+  "name": "youview-healthcheck",
+  "private": true,
+  "type": "module",
+  "description": "Live YouTube compatibility checks for youView",
+  "scripts": {
+    "healthcheck": "node run.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.49.1"
+  }
+}
