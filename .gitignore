@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.cxx/
+keystore/
+*.jks
+*.keystore
+tools/healthcheck/node_modules/
+tools/healthcheck/playwright-report/
+tools/healthcheck/test-results/

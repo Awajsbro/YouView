@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="yt_black">#0F0F0F</color>
+    <color name="yt_surface">#212121</color>
+    <color name="yt_red">#FF0000</color>
+    <color name="yt_text">#F1F1F1</color>
+    <color name="yt_muted">#AAAAAA</color>
+    <color name="yt_divider">#303030</color>
+</resources>

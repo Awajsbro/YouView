@@ -1,0 +1,41 @@
+#youview-comment-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 8px 12px 4px;
+  padding: 8px 10px;
+  background: #212121;
+  border-radius: 18px;
+}
+#youview-comment-search input {
+  flex: 1;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #f1f1f1;
+  font-size: 14px;
+}
+#youview-comment-search span {
+  color: #aaa;
+  font-size: 12px;
+  white-space: nowrap;
+}
+html.youview-mini ytm-mobile-topbar-renderer,
+html.youview-mini ytm-pivot-bar-renderer,
+html.youview-mini ytm-watch-metadata,
+html.youview-mini ytm-slim-video-metadata-renderer,
+html.youview-mini .related-items-container,
+html.youview-mini ytm-item-section-renderer,
+html.youview-mini #youview-comment-search,
+html.youview-pip ytm-mobile-topbar-renderer,
+html.youview-pip ytm-pivot-bar-renderer,
+html.youview-pip ytm-watch-metadata,
+html.youview-pip .related-items-container,
+html.youview-pip #youview-comment-search {
+  display: none !important;
+}
+html.youview-mini video,
+html.youview-pip video,
+html.youview-fullscreen video {
+  object-fit: contain !important;
+}
