@@ -4,6 +4,8 @@ Application Android personnelle, à installer hors store. youView affiche YouTub
 
 L’interface de l’application est en français.
 
+Le dépôt public de référence est [Awajsbro/YouView](https://github.com/Awajsbro/YouView). Les mises à jour sont distribuées par les GitHub Releases.
+
 ## Moteur et extensions
 
 | Élément | Choix | Licence | Pourquoi |
@@ -44,7 +46,7 @@ Pour créer un keystore local (ne pas le committer) :
 keytool -genkeypair -keystore youview-release.jks -alias youview -keyalg RSA -keysize 2048 -validity 10000
 ```
 
-`version.properties` contient `VERSION_CODE`, qui doit augmenter à chaque publication. `./scripts/bump-version.sh` l’incrémente.
+En local, `version.properties` fournit `VERSION_CODE`. En CI, le workflow de release calcule un `versionCode` croissant à partir de l’historique git, donc un commit de correctif n’exige pas de bump manuel. `./scripts/bump-version.sh` reste disponible pour un build local.
 
 ## Installer
 
@@ -70,22 +72,59 @@ Codes de sortie :
 
 Les sélecteurs et le script injecté vivent dans `compat/`. Le build Android les copie dans l’extension helper. Une correction se fait donc à un seul endroit, et le test lit les mêmes fichiers.
 
+Le workflow GitHub Actions `Hourly YouTube health check` lance `./scripts/healthcheck.sh` toutes les heures à la minute 17, et aussi à la demande. Le code `1` fait échouer le workflow. Le code `2` produit un avertissement et laisse le workflow réussir. Un commit horaire sur la branche `ci-keepalive` empêche GitHub de désactiver le planning après 60 jours sans activité.
+
 ## Mises à jour OTA
 
-Renseigner `UPDATE_MANIFEST_URL` dans `version.properties`, ou la variable `YOUVIEW_UPDATE_MANIFEST_URL`. Le manifeste attendu :
+`UPDATE_MANIFEST_URL` pointe vers le manifeste de la dernière release GitHub :
+
+`https://github.com/Awajsbro/YouView/releases/latest/download/update-manifest.json`
+
+L’application suit les redirections HTTPS de GitHub, y compris vers `release-assets.githubusercontent.com`. Le manifeste attendu :
 
 ```json
 {
   "versionCode": 2,
   "versionName": "1.0.1",
-  "apkUrl": "https://exemple.test/youview.apk",
+  "apkUrl": "https://github.com/Awajsbro/YouView/releases/latest/download/youview-arm64-release.apk",
   "sha256": "…"
 }
 ```
 
 Voir `update-manifest.example.json`. L’application compare `versionCode`, télécharge l’APK, vérifie le SHA-256, puis ouvre l’installateur Android.
 
-Tant que l’URL du manifeste est vide, la vérification automatique ne fait rien. L’hébergement du manifeste et de l’APK reste à brancher.
+Le workflow `Release signed APK` s’exécute à chaque push sur `main`, et à la demande. Il lance les tests unitaires et le contrôle YouTube, construit l’APK signé, puis publie une GitHub Release avec `youview-arm64-release.apk` et `update-manifest.json`.
+
+## Secrets GitHub Actions
+
+Créer exactement ces quatre secrets dans le dépôt `Awajsbro/YouView`. Ne jamais committer le keystore, sa version base64, ni les mots de passe.
+
+| Secret | Contenu |
+| --- | --- |
+| `YOUVIEW_KEYSTORE_BASE64` | Keystore de release encodé en base64 |
+| `YOUVIEW_STORE_PASSWORD` | Mot de passe du keystore |
+| `YOUVIEW_KEY_ALIAS` | Alias de la clé, par exemple `youview` |
+| `YOUVIEW_KEY_PASSWORD` | Mot de passe de la clé |
+
+Si l’un de ces secrets manque, le workflow de release s’arrête et ne publie pas d’APK.
+
+Générer le keystore, puis enregistrer les secrets avec GitHub CLI :
+
+```bash
+keytool -genkeypair -keystore youview-release.jks -alias youview -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS
+
+# Encoder le keystore sans retour à la ligne.
+base64 -w 0 youview-release.jks > youview-release.jks.b64
+
+gh secret set YOUVIEW_KEYSTORE_BASE64 --repo Awajsbro/YouView < youview-release.jks.b64
+gh secret set YOUVIEW_STORE_PASSWORD --repo Awajsbro/YouView
+gh secret set YOUVIEW_KEY_ALIAS --repo Awajsbro/YouView
+gh secret set YOUVIEW_KEY_PASSWORD --repo Awajsbro/YouView
+```
+
+Les trois dernières commandes demandent la valeur de façon interactive. Conserver le fichier `youview-release.jks` hors du dépôt : toutes les mises à jour doivent être signées avec la même clé.
+
+Sur macOS, remplacer `base64 -w 0` par `base64 -b 0` ou `base64 < youview-release.jks | tr -d '\n'`.
 
 ## Mettre à jour les extensions
 

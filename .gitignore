@@ -10,6 +10,8 @@ captures/
 keystore/
 *.jks
 *.keystore
+*.jks.b64
+*.b64
 tools/healthcheck/node_modules/
 tools/healthcheck/playwright-report/
 tools/healthcheck/test-results/

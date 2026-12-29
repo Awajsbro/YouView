@@ -9,8 +9,6 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.FileProvider
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 import kotlin.concurrent.thread
 
@@ -93,22 +91,22 @@ class UpdateChecker(private val activity: Activity) {
     }
 
     private fun httpGet(url: String): String {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15000
-            readTimeout = 15000
-            instanceFollowRedirects = true
+        val connection = HttpRedirects.open(url, connectTimeoutMs = 15000, readTimeoutMs = 15000)
+        try {
+            connection.inputStream.bufferedReader().use { return it.readText() }
+        } finally {
+            connection.disconnect()
         }
-        connection.inputStream.bufferedReader().use { return it.readText() }
     }
 
     private fun download(url: String, dest: File) {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20000
-            readTimeout = 60000
-            instanceFollowRedirects = true
-        }
-        connection.inputStream.use { input ->
-            dest.outputStream().use { output -> input.copyTo(output) }
+        val connection = HttpRedirects.open(url, connectTimeoutMs = 20000, readTimeoutMs = 60000)
+        try {
+            connection.inputStream.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            }
+        } finally {
+            connection.disconnect()
         }
     }
 

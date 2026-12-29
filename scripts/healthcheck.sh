@@ -6,5 +6,9 @@ cd "$ROOT/tools/healthcheck"
 if [ ! -d node_modules/playwright ]; then
   npm install --no-fund --no-audit
 fi
-npx playwright install firefox
+if [ "${CI:-}" = "true" ]; then
+  npx playwright install --with-deps firefox
+else
+  npx playwright install firefox
+fi
 node run.mjs "$@"

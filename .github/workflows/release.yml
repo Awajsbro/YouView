@@ -1,0 +1,152 @@
+name: Release signed APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android packages
+        run: |
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest
+
+  healthcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tools/healthcheck/package-lock.json
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tools/healthcheck/package-lock.json') }}
+
+      - name: Install health check dependencies
+        working-directory: tools/healthcheck
+        run: npm ci --no-fund --no-audit
+
+      - name: Run live compatibility check
+        run: ./scripts/ci-healthcheck.sh
+
+  release:
+    needs: [unit-tests, healthcheck]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require signing secrets
+        env:
+          YOUVIEW_KEYSTORE_BASE64: ${{ secrets.YOUVIEW_KEYSTORE_BASE64 }}
+          YOUVIEW_STORE_PASSWORD: ${{ secrets.YOUVIEW_STORE_PASSWORD }}
+          YOUVIEW_KEY_ALIAS: ${{ secrets.YOUVIEW_KEY_ALIAS }}
+          YOUVIEW_KEY_PASSWORD: ${{ secrets.YOUVIEW_KEY_PASSWORD }}
+        run: ./scripts/ci-prepare-signing.sh
+
+      - name: Derive version
+        id: version
+        run: |
+          ./scripts/ci-release-version.sh | tee /tmp/version.env
+          cat /tmp/version.env >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android packages
+        run: |
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed release APK
+        env:
+          YOUVIEW_STORE_PASSWORD: ${{ secrets.YOUVIEW_STORE_PASSWORD }}
+          YOUVIEW_KEY_ALIAS: ${{ secrets.YOUVIEW_KEY_ALIAS }}
+          YOUVIEW_KEY_PASSWORD: ${{ secrets.YOUVIEW_KEY_PASSWORD }}
+          YOUVIEW_VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
+          YOUVIEW_VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
+          YOUVIEW_UPDATE_MANIFEST_URL: https://github.com/Awajsbro/YouView/releases/latest/download/update-manifest.json
+        run: ./scripts/build-release.sh
+
+      - name: Write update manifest
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
+          VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/youview-arm64-release.apk
+          SHA256="$(sha256sum dist/youview-arm64-release.apk | awk '{print $1}')"
+          cat > dist/update-manifest.json <<EOF
+          {
+            "versionCode": ${VERSION_CODE},
+            "versionName": "${VERSION_NAME}",
+            "apkUrl": "https://github.com/Awajsbro/YouView/releases/latest/download/youview-arm64-release.apk",
+            "sha256": "${SHA256}"
+          }
+          EOF
+          cat dist/update-manifest.json
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.TAG }}
+          VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
+          VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/youview-arm64-release.apk dist/update-manifest.json --clobber
+          else
+            gh release create "$TAG" \
+              --title "youView ${VERSION_NAME} (${VERSION_CODE})" \
+              --notes "Signed ARM64 APK and OTA update manifest." \
+              dist/youview-arm64-release.apk \
+              dist/update-manifest.json
+          fi

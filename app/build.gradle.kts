@@ -76,6 +76,34 @@ val syncCompat = tasks.register<Copy>("syncCompat") {
 
 tasks.named("preBuild").configure { dependsOn(syncCompat) }
 
+fun missingReleaseSigning(): List<String> {
+    val required = listOf(
+        "YOUVIEW_KEYSTORE",
+        "YOUVIEW_STORE_PASSWORD",
+        "YOUVIEW_KEY_ALIAS",
+        "YOUVIEW_KEY_PASSWORD",
+    )
+    return required.filter { System.getenv(it).isNullOrBlank() }
+}
+
+tasks.configureEach {
+    if (name == "assembleRelease" || name == "packageRelease" || name == "bundleRelease") {
+        doFirst {
+            val missing = missingReleaseSigning()
+            if (missing.isNotEmpty()) {
+                throw GradleException(
+                    "Release signing requires environment variables: ${missing.joinToString(", ")}. " +
+                        "Refusing to produce an unsigned or debug-signed APK.",
+                )
+            }
+            val keystore = file(System.getenv("YOUVIEW_KEYSTORE")!!)
+            if (!keystore.isFile) {
+                throw GradleException("YOUVIEW_KEYSTORE does not exist: ${keystore.absolutePath}")
+            }
+        }
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
