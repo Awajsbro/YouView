@@ -13,6 +13,17 @@ val updateManifestUrl = System.getenv("YOUVIEW_UPDATE_MANIFEST_URL")
     ?: versionProps.getProperty("UPDATE_MANIFEST_URL")
     ?: ""
 
+val signingPropsFile = rootProject.file("signing/keystore.properties")
+val signingProps = Properties().apply {
+    if (signingPropsFile.isFile) {
+        signingPropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingValue(envName: String, propName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: signingProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "app.youview"
     compileSdk = 37
@@ -31,12 +42,15 @@ android {
 
     signingConfigs {
         create("release") {
-            val keystorePath = System.getenv("YOUVIEW_KEYSTORE")
-            val storePassword = System.getenv("YOUVIEW_STORE_PASSWORD")
-            val keyAlias = System.getenv("YOUVIEW_KEY_ALIAS")
-            val keyPassword = System.getenv("YOUVIEW_KEY_PASSWORD")
+            val keystorePath = signingValue("YOUVIEW_KEYSTORE", "storeFile")
+            val storePassword = signingValue("YOUVIEW_STORE_PASSWORD", "storePassword")
+            val keyAlias = signingValue("YOUVIEW_KEY_ALIAS", "keyAlias")
+            val keyPassword = signingValue("YOUVIEW_KEY_PASSWORD", "keyPassword")
             if (!keystorePath.isNullOrBlank()) {
-                storeFile = file(keystorePath)
+                val keystoreFile = file(keystorePath).let { candidate ->
+                    if (candidate.isAbsolute) candidate else rootProject.file(keystorePath)
+                }
+                storeFile = keystoreFile
                 this.storePassword = storePassword
                 this.keyAlias = keyAlias
                 this.keyPassword = keyPassword
@@ -78,12 +92,14 @@ tasks.named("preBuild").configure { dependsOn(syncCompat) }
 
 fun missingReleaseSigning(): List<String> {
     val required = listOf(
-        "YOUVIEW_KEYSTORE",
-        "YOUVIEW_STORE_PASSWORD",
-        "YOUVIEW_KEY_ALIAS",
-        "YOUVIEW_KEY_PASSWORD",
+        "YOUVIEW_KEYSTORE" to "storeFile",
+        "YOUVIEW_STORE_PASSWORD" to "storePassword",
+        "YOUVIEW_KEY_ALIAS" to "keyAlias",
+        "YOUVIEW_KEY_PASSWORD" to "keyPassword",
     )
-    return required.filter { System.getenv(it).isNullOrBlank() }
+    return required
+        .filter { (envName, propName) -> signingValue(envName, propName).isNullOrBlank() }
+        .map { it.first }
 }
 
 tasks.configureEach {
@@ -92,13 +108,17 @@ tasks.configureEach {
             val missing = missingReleaseSigning()
             if (missing.isNotEmpty()) {
                 throw GradleException(
-                    "Release signing requires environment variables: ${missing.joinToString(", ")}. " +
+                    "Release signing requires committed signing/keystore.properties " +
+                        "or environment overrides: ${missing.joinToString(", ")}. " +
                         "Refusing to produce an unsigned or debug-signed APK.",
                 )
             }
-            val keystore = file(System.getenv("YOUVIEW_KEYSTORE")!!)
+            val keystorePath = signingValue("YOUVIEW_KEYSTORE", "storeFile")!!
+            val keystore = file(keystorePath).let { candidate ->
+                if (candidate.isAbsolute) candidate else rootProject.file(keystorePath)
+            }
             if (!keystore.isFile) {
-                throw GradleException("YOUVIEW_KEYSTORE does not exist: ${keystore.absolutePath}")
+                throw GradleException("Release keystore does not exist: ${keystore.absolutePath}")
             }
         }
     }

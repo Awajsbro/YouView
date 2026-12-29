@@ -30,21 +30,12 @@ Les fonctions suivantes restent natives : mini-lecteur, rotation / plein écran,
 
 ```bash
 export ANDROID_HOME=/chemin/vers/android-sdk
-# La signature release lit uniquement l’environnement, jamais un fichier versionné.
-export YOUVIEW_KEYSTORE=/chemin/vers/youview-release.jks
-export YOUVIEW_STORE_PASSWORD='…'
-export YOUVIEW_KEY_ALIAS=youview
-export YOUVIEW_KEY_PASSWORD='…'
 ./scripts/build-release.sh
 ```
 
+Par défaut, la signature release lit le keystore versionné `signing/youview-release.jks` et les valeurs de `signing/keystore.properties`. Les variables d’environnement `YOUVIEW_KEYSTORE`, `YOUVIEW_STORE_PASSWORD`, `YOUVIEW_KEY_ALIAS` et `YOUVIEW_KEY_PASSWORD` restent disponibles pour forcer un autre keystore en local.
+
 L’APK signé est produit dans `app/build/outputs/apk/release/app-release.apk`.
-
-Pour créer un keystore local (ne pas le committer) :
-
-```bash
-keytool -genkeypair -keystore youview-release.jks -alias youview -keyalg RSA -keysize 2048 -validity 10000
-```
 
 En local, `version.properties` fournit `VERSION_CODE`. En CI, le workflow de release calcule un `versionCode` croissant à partir de l’historique git, donc un commit de correctif n’exige pas de bump manuel. `./scripts/bump-version.sh` reste disponible pour un build local.
 
@@ -72,7 +63,7 @@ Codes de sortie :
 
 Les sélecteurs et le script injecté vivent dans `compat/`. Le build Android les copie dans l’extension helper. Une correction se fait donc à un seul endroit, et le test lit les mêmes fichiers.
 
-Le workflow GitHub Actions `Hourly YouTube health check` lance `./scripts/healthcheck.sh` toutes les heures à la minute 17, et aussi à la demande. Le code `1` fait échouer le workflow. Le code `2` produit un avertissement et laisse le workflow réussir. Un commit horaire sur la branche `ci-keepalive` empêche GitHub de désactiver le planning après 60 jours sans activité.
+Le workflow GitHub Actions `Hourly YouTube health check` lance `./scripts/healthcheck.sh` toutes les heures à la minute 17, et aussi à la demande. Le code `1` fait échouer le workflow. Le code `2` produit un avertissement et laisse le workflow réussir. Un commit keepalive sur la branche `ci-keepalive` tourne le 1er et le 15 de chaque mois (avec un minimum de 14 jours entre deux commits) pour empêcher GitHub de désactiver le planning après 60 jours sans activité.
 
 ## Mises à jour OTA
 
@@ -86,45 +77,25 @@ L’application suit les redirections HTTPS de GitHub, y compris vers `release-a
 {
   "versionCode": 2,
   "versionName": "1.0.1",
-  "apkUrl": "https://github.com/Awajsbro/YouView/releases/latest/download/youview-arm64-release.apk",
+  "apkUrl": "https://github.com/Awajsbro/YouView/releases/download/v2/youview-arm64-release.apk",
   "sha256": "…"
 }
 ```
 
-Voir `update-manifest.example.json`. L’application compare `versionCode`, télécharge l’APK, vérifie le SHA-256, puis ouvre l’installateur Android.
+`apkUrl` pointe vers l’asset de la release taguée (pas `latest`), pour que le manifeste et l’APK correspondent toujours. Voir `update-manifest.example.json`. L’application compare `versionCode`, télécharge l’APK, vérifie le SHA-256, puis ouvre l’installateur Android.
 
-Le workflow `Release signed APK` s’exécute à chaque push sur `main`, et à la demande. Il lance les tests unitaires et le contrôle YouTube, construit l’APK signé, puis publie une GitHub Release avec `youview-arm64-release.apk` et `update-manifest.json`.
+Le workflow `Release signed APK` s’exécute à chaque push sur `main`, et à la demande. Il lance les tests unitaires et le contrôle YouTube, construit l’APK signé avec le keystore versionné, puis publie une GitHub Release avec `youview-arm64-release.apk` et `update-manifest.json`. Aucun secret GitHub Actions n’est requis pour la signature.
 
-## Secrets GitHub Actions
+## Signature release
 
-Créer exactement ces quatre secrets dans le dépôt `Awajsbro/YouView`. Ne jamais committer le keystore, sa version base64, ni les mots de passe.
+La clé de signature APK est volontairement stockée dans le dépôt public :
 
-| Secret | Contenu |
+| Fichier | Rôle |
 | --- | --- |
-| `YOUVIEW_KEYSTORE_BASE64` | Keystore de release encodé en base64 |
-| `YOUVIEW_STORE_PASSWORD` | Mot de passe du keystore |
-| `YOUVIEW_KEY_ALIAS` | Alias de la clé, par exemple `youview` |
-| `YOUVIEW_KEY_PASSWORD` | Mot de passe de la clé |
+| `signing/youview-release.jks` | Keystore de release (RSA 2048) |
+| `signing/keystore.properties` | Alias et mots de passe |
 
-Si l’un de ces secrets manque, le workflow de release s’arrête et ne publie pas d’APK.
-
-Générer le keystore, puis enregistrer les secrets avec GitHub CLI :
-
-```bash
-keytool -genkeypair -keystore youview-release.jks -alias youview -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS
-
-# Encoder le keystore sans retour à la ligne.
-base64 -w 0 youview-release.jks > youview-release.jks.b64
-
-gh secret set YOUVIEW_KEYSTORE_BASE64 --repo Awajsbro/YouView < youview-release.jks.b64
-gh secret set YOUVIEW_STORE_PASSWORD --repo Awajsbro/YouView
-gh secret set YOUVIEW_KEY_ALIAS --repo Awajsbro/YouView
-gh secret set YOUVIEW_KEY_PASSWORD --repo Awajsbro/YouView
-```
-
-Les trois dernières commandes demandent la valeur de façon interactive. Conserver le fichier `youview-release.jks` hors du dépôt : toutes les mises à jour doivent être signées avec la même clé.
-
-Sur macOS, remplacer `base64 -w 0` par `base64 -b 0` ou `base64 < youview-release.jks | tr -d '\n'`.
+Toute personne qui clone le dépôt peut reconstruire le même APK signé. C’est un choix assumé pour une application personnelle hors store. Pour un build local avec une autre clé, exporter les variables `YOUVIEW_*` avant `./scripts/build-release.sh`.
 
 ## Mettre à jour les extensions
 

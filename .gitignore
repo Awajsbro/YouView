@@ -7,9 +7,11 @@ local.properties
 *.iml
 captures/
 .cxx/
+# Ignore ad-hoc keystores; the committed release keystore is tracked explicitly.
 keystore/
 *.jks
 *.keystore
+!signing/youview-release.jks
 *.jks.b64
 *.b64
 tools/healthcheck/node_modules/
