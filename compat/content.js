@@ -28,6 +28,12 @@
   let armPlayUntil = 0;
   let lastArmLogKey = "";
   let lastArmLogAt = 0;
+  /**
+   * Runtime nav/play strategy (test builds override via DEBUG_STRATEGY).
+   * chain = spa → loadbyid → linkclick → pushstate, then playbtn (native may
+   * finish with trustedtap). Release always uses chain.
+   */
+  let navStrategy = "chain";
   const NEAR_END_SECONDS = 0.75;
   // Seeking the scrubber to the end often lands 1–2s early before YT shows Up next.
   const SEEK_END_SECONDS = 2.5;
@@ -881,6 +887,49 @@
     return true;
   }
 
+  /** Reach page-defined expandos hidden from Xray content-script wrappers. */
+  function unwrap(node) {
+    if (!node) return null;
+    try {
+      return node.wrappedJSObject || node;
+    } catch (_) {
+      return node;
+    }
+  }
+
+  function pageWindow() {
+    try {
+      return window.wrappedJSObject || window;
+    } catch (_) {
+      return window;
+    }
+  }
+
+  function methodNames(obj, limit) {
+    const out = [];
+    if (!obj) return out;
+    try {
+      let cur = obj;
+      let depth = 0;
+      while (cur && depth < 4 && out.length < (limit || 40)) {
+        const names = Object.getOwnPropertyNames(cur);
+        for (const name of names) {
+          if (out.length >= (limit || 40)) break;
+          try {
+            if (typeof cur[name] === "function") out.push(name);
+          } catch (_) {}
+        }
+        try {
+          cur = Object.getPrototypeOf(cur);
+        } catch (_) {
+          break;
+        }
+        depth += 1;
+      }
+    } catch (_) {}
+    return out;
+  }
+
   function ytPlayerApi() {
     const nodes = [
       document.querySelector("#movie_player"),
@@ -888,56 +937,395 @@
       document.querySelector("ytm-player"),
     ].filter(Boolean);
     for (const node of nodes) {
-      if (node && typeof node.loadVideoById === "function") return node;
-      if (node && node.player_ && typeof node.player_.loadVideoById === "function") return node.player_;
-    }
-    try {
-      if (window.ytplayer && window.ytplayer.config && window.ytplayer.player_response) {
-        /* keep looking */
+      const page = unwrap(node);
+      if (page && typeof page.loadVideoById === "function") return page;
+      if (page && page.player_ && typeof page.player_.loadVideoById === "function") {
+        return page.player_;
       }
-    } catch (_) {}
+      if (typeof node.loadVideoById === "function") return node;
+      if (node.player_ && typeof node.player_.loadVideoById === "function") return node.player_;
+    }
     return null;
   }
 
+  function playButtonNodes() {
+    const sels = [
+      ".ytp-large-play-button",
+      ".ytm-large-play-button",
+      "button.ytp-large-play-button",
+      "button.ytp-play-button",
+      ".ytp-play-button",
+      "button[aria-label*='Play' i]",
+      "button[aria-label*='Lecture' i]",
+      ".player-controls-play-pause-icon",
+      "ytm-player button.icon-button",
+    ];
+    const found = [];
+    for (const sel of sels) {
+      try {
+        document.querySelectorAll(sel).forEach((node) => found.push({ sel, node }));
+      } catch (_) {}
+    }
+    return found;
+  }
+
+  function playButtonRect() {
+    const candidates = playButtonNodes();
+    for (const item of candidates) {
+      try {
+        const rect = item.node.getBoundingClientRect();
+        if (rect.width >= 8 && rect.height >= 8) {
+          return {
+            sel: item.sel,
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+            centerX: rect.left + rect.width / 2,
+            centerY: rect.top + rect.height / 2,
+          };
+        }
+      } catch (_) {}
+    }
+    // Fall back to the video element's center (large poster play sits there).
+    const video = videoEl();
+    if (video) {
+      try {
+        const rect = video.getBoundingClientRect();
+        if (rect.width >= 8 && rect.height >= 8) {
+          return {
+            sel: "video-center",
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+            centerX: rect.left + rect.width / 2,
+            centerY: rect.top + rect.height / 2,
+          };
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function logStrategy(step, detail) {
+    send({
+      type: "strategyLog",
+      strategy: navStrategy,
+      step: step || "",
+      detail: detail || "",
+      videoId: videoIdFromLocation(),
+      url: location.href,
+    });
+  }
+
+  function watchEndpoint(videoId) {
+    return {
+      clickTrackingParams: "",
+      commandMetadata: {
+        webCommandMetadata: {
+          url: "/watch?v=" + videoId,
+          webPageType: "WEB_PAGE_TYPE_WATCH",
+          rootVe: 3832,
+        },
+      },
+      watchEndpoint: { videoId: videoId },
+    };
+  }
+
+  function trySpaNavigate(videoId) {
+    if (!videoId) return { ok: false, method: "spa", error: "no-id" };
+    const appNode = document.querySelector("ytm-app, ytd-app");
+    const app = unwrap(appNode);
+    const endpoint = watchEndpoint(videoId);
+    const attempts = [];
+
+    const tryCall = (label, fn) => {
+      try {
+        fn();
+        attempts.push(label + ":ok");
+        return true;
+      } catch (err) {
+        attempts.push(label + ":" + String(err && err.message ? err.message : err));
+        return false;
+      }
+    };
+
+    if (app) {
+      if (typeof app.resolveCommand === "function" &&
+          tryCall("app.resolveCommand", () => app.resolveCommand(endpoint))) {
+        return { ok: true, method: "spa:resolveCommand", detail: attempts.join("|") };
+      }
+      if (typeof app.navigate === "function" &&
+          tryCall("app.navigate", () => app.navigate(endpoint))) {
+        return { ok: true, method: "spa:navigate", detail: attempts.join("|") };
+      }
+      if (typeof app.onYtNavigate_ === "function" &&
+          tryCall("app.onYtNavigate_", () => app.onYtNavigate_({ detail: { endpoint } }))) {
+        return { ok: true, method: "spa:onYtNavigate_", detail: attempts.join("|") };
+      }
+      if (typeof app.handleCommand === "function" &&
+          tryCall("app.handleCommand", () => app.handleCommand(endpoint))) {
+        return { ok: true, method: "spa:handleCommand", detail: attempts.join("|") };
+      }
+    }
+
+    // Fire yt-navigate / yt-navigate-start in page context with a cloned detail.
+    try {
+      const win = pageWindow();
+      const detail = { endpoint, pageType: "watch", reload: false };
+      let pageDetail = detail;
+      try {
+        if (typeof cloneInto === "function") pageDetail = cloneInto(detail, win, { cloneFunctions: false });
+      } catch (_) {}
+      const Evt = win.CustomEvent || CustomEvent;
+      const names = ["yt-navigate", "yt-navigate-start", "yt-navigate-finish"];
+      for (const name of names) {
+        try {
+          const evt = new Evt(name, { bubbles: true, cancelable: true, composed: true, detail: pageDetail });
+          (unwrap(document) || document).dispatchEvent(evt);
+          attempts.push(name + ":dispatched");
+        } catch (err) {
+          attempts.push(name + ":" + String(err && err.message ? err.message : err));
+        }
+      }
+      // If URL already reflects the id shortly after, treat as success.
+      if (videoIdFromLocation() === videoId) {
+        return { ok: true, method: "spa:event", detail: attempts.join("|") };
+      }
+      // Optimistic: events were dispatched; caller verifies id later.
+      if (attempts.some((a) => a.indexOf(":dispatched") >= 0)) {
+        return { ok: true, method: "spa:event", detail: attempts.join("|") };
+      }
+    } catch (err) {
+      attempts.push("events:" + String(err && err.message ? err.message : err));
+    }
+
+    return { ok: false, method: "spa", error: attempts.join("|") || "no-api" };
+  }
+
   function tryLoadVideoById(nextId) {
-    if (!nextId) return false;
+    if (!nextId) return { ok: false, method: "loadbyid", error: "no-id" };
     const player = ytPlayerApi();
-    if (!player) return false;
+    if (!player) return { ok: false, method: "loadbyid", error: "no-player-api" };
     try {
       player.loadVideoById(nextId);
-      send({
-        type: "playAttempt",
-        method: "loadVideoById",
-        videoId: nextId,
-        currentTime: 0,
-        paused: false,
-        error: "",
-      });
-      return true;
+      return { ok: true, method: "loadbyid:string" };
     } catch (err) {
       try {
         player.loadVideoById({ videoId: nextId });
-        send({
-          type: "playAttempt",
-          method: "loadVideoByIdObject",
-          videoId: nextId,
-          currentTime: 0,
-          paused: false,
-          error: "",
-        });
-        return true;
+        return { ok: true, method: "loadbyid:object" };
       } catch (err2) {
-        send({
-          type: "playAttempt",
-          method: "loadVideoById",
-          videoId: nextId,
-          currentTime: 0,
-          paused: true,
+        return {
+          ok: false,
+          method: "loadbyid",
           error: String(err2 && err2.message ? err2.message : err2),
-        });
-        return false;
+        };
       }
     }
+  }
+
+  function tryLinkClick(videoId) {
+    if (!videoId) return { ok: false, method: "linkclick", error: "no-id" };
+    const href = "/watch?v=" + videoId;
+    const full = "https://m.youtube.com/watch?v=" + videoId;
+    const preferred = Array.from(document.querySelectorAll(
+      "ytm-video-with-context-renderer a[href*='watch'], " +
+      "ytm-compact-video-renderer a[href*='watch'], " +
+      "ytm-item-section-renderer a[href*='watch'], " +
+      "a[href*='/watch']",
+    ));
+    let link = preferred.find((a) => {
+      try {
+        return !!a.closest(
+          "ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-item-section-renderer",
+        );
+      } catch (_) {
+        return false;
+      }
+    }) || preferred[0] || null;
+
+    let created = false;
+    if (!link) {
+      link = document.createElement("a");
+      link.href = href;
+      link.style.cssText = "position:fixed;left:-1000px;top:0;width:1px;height:1px;opacity:0;";
+      document.documentElement.appendChild(link);
+      created = true;
+    }
+
+    try {
+      link.setAttribute("href", href);
+      try { link.href = full; } catch (_) {}
+      const pageLink = unwrap(link);
+      if (pageLink) {
+        try {
+          if (pageLink.data) {
+            if (pageLink.data.watchEndpoint) pageLink.data.watchEndpoint.videoId = videoId;
+            else pageLink.data.watchEndpoint = { videoId };
+          }
+        } catch (_) {}
+        try {
+          if (pageLink.__data && pageLink.__data.command) {
+            pageLink.__data.command = watchEndpoint(videoId);
+          }
+        } catch (_) {}
+        try {
+          if (pageLink.commandData) pageLink.commandData = watchEndpoint(videoId);
+        } catch (_) {}
+      }
+      link.click();
+      if (created) {
+        setTimeout(() => {
+          try { link.remove(); } catch (_) {}
+        }, 2000);
+      }
+      return { ok: true, method: created ? "linkclick:synthetic" : "linkclick:rewrite" };
+    } catch (err) {
+      return {
+        ok: false,
+        method: "linkclick",
+        error: String(err && err.message ? err.message : err),
+      };
+    }
+  }
+
+  function tryPushState(videoId) {
+    if (!videoId) return { ok: false, method: "pushstate", error: "no-id" };
+    const url = "/watch?v=" + videoId;
+    const attempts = [];
+    try {
+      const win = pageWindow();
+      const hist = unwrap(win.history) || win.history || history;
+      const state = { youview: true, videoId };
+      let pageState = state;
+      try {
+        if (typeof cloneInto === "function") pageState = cloneInto(state, win);
+      } catch (_) {}
+      hist.pushState(pageState, "", url);
+      attempts.push("pushState:ok");
+      try {
+        const Evt = win.PopStateEvent || PopStateEvent || Event;
+        const pop = new Evt("popstate", { state: pageState, bubbles: true });
+        win.dispatchEvent(pop);
+        attempts.push("popstate:ok");
+      } catch (err) {
+        attempts.push("popstate:" + String(err && err.message ? err.message : err));
+      }
+      // Also poke yt-navigate so Polymer routers notice the URL.
+      const spa = trySpaNavigate(videoId);
+      attempts.push(spa.method + (spa.ok ? ":ok" : ":" + (spa.error || "fail")));
+      return { ok: true, method: "pushstate", detail: attempts.join("|") };
+    } catch (err) {
+      return {
+        ok: false,
+        method: "pushstate",
+        error: String(err && err.message ? err.message : err),
+      };
+    }
+  }
+
+  function clickPlayControls() {
+    let clicked = 0;
+    playButtonNodes().forEach((item) => {
+      try {
+        item.node.click();
+        clicked += 1;
+      } catch (_) {}
+    });
+    return clicked;
+  }
+
+  function attemptPlayImmediate(method) {
+    const expected = armPlayExpected || "";
+    const video = videoEl();
+    const id = videoIdFromLocation();
+    const report = (error, extra) => {
+      send(Object.assign({
+        type: "playAttempt",
+        method: method || "play",
+        videoId: id,
+        currentTime: video ? video.currentTime : 0,
+        paused: video ? !!video.paused : true,
+        error: error || "",
+        expectedVideoId: expected,
+        videoWidth: video ? video.videoWidth : 0,
+        readyState: video ? video.readyState : 0,
+      }, extra || {}));
+    };
+    if (expected && id && id !== expected) {
+      report("wrong-id");
+      return false;
+    }
+    // Intentionally no videoWidth/readyState gate: cold m.youtube loads stay at
+    // rs=0 until YouTube's own player is told to play.
+    let usedApi = false;
+    try {
+      const api = ytPlayerApi();
+      if (api && typeof api.playVideo === "function") {
+        api.playVideo();
+        usedApi = true;
+      }
+    } catch (_) {}
+    const clicked = clickPlayControls();
+    let rejected = "";
+    if (video) {
+      try { video.muted = false; } catch (_) {}
+      try {
+        const result = video.play();
+        if (result && typeof result.then === "function") {
+          result.then(() => {
+            report("");
+            if (video && !video.paused) clearArmPlay("playing");
+          }).catch((err) => {
+            rejected = String(err && err.message ? err.message : err);
+            report(rejected, { playButtons: clicked, usedApi });
+          });
+          report(usedApi || clicked ? "" : "play-pending", { playButtons: clicked, usedApi });
+          return true;
+        }
+      } catch (err) {
+        rejected = String(err && err.message ? err.message : err);
+      }
+    } else if (!usedApi && !clicked) {
+      report("no-video");
+      return false;
+    }
+    report(rejected, { playButtons: clicked, usedApi });
+    if (video && !video.paused) clearArmPlay("playing");
+    return usedApi || clicked > 0 || !rejected;
+  }
+
+  function runNavStrategy(nextId, strategyName) {
+    const strategy = strategyName || navStrategy || "chain";
+    const results = [];
+    const run = (name, fn) => {
+      logStrategy("try:" + name, nextId);
+      const result = fn(nextId);
+      results.push(result);
+      logStrategy(result.ok ? "ok:" + result.method : "fail:" + result.method, result.error || result.detail || "");
+      return result;
+    };
+
+    if (strategy === "spa") return run("spa", trySpaNavigate);
+    if (strategy === "loadbyid") return run("loadbyid", tryLoadVideoById);
+    if (strategy === "linkclick") return run("linkclick", tryLinkClick);
+    if (strategy === "pushstate") return run("pushstate", tryPushState);
+    if (strategy === "playbtn" || strategy === "trustedtap" || strategy === "loaduri") {
+      // Navigation is loadUri (native); helper only kicks play afterwards.
+      return { ok: false, method: strategy, error: "native-loaduri", skipNav: true };
+    }
+    // chain (default): same-document YouTube navigation, first success wins.
+    const order = [trySpaNavigate, tryLoadVideoById, tryLinkClick, tryPushState];
+    for (const fn of order) {
+      const result = run(fn.name || "step", fn);
+      if (result.ok) return result;
+    }
+    return {
+      ok: false,
+      method: "chain",
+      error: results.map((r) => r.method + ":" + (r.error || "fail")).join(";"),
+    };
   }
 
   function armPlay(expectedId, windowMs) {
@@ -961,7 +1349,10 @@
     } catch (_) {}
   }
 
-  function clearArmPlay() {
+  function clearArmPlay(reason) {
+    if (armPlayExpected || armPlayUntil) {
+      logStrategy("disarm", reason || "clear");
+    }
     armPlayExpected = "";
     armPlayUntil = 0;
     try {
@@ -995,32 +1386,8 @@
       return false;
     }
     const video = videoEl();
-    if (!video) {
-      logArmPlay({
-        type: "playAttempt",
-        method: reason || "armed",
-        videoId: id,
-        currentTime: 0,
-        paused: true,
-        error: "no-video",
-        expectedVideoId: armPlayExpected,
-      });
-      return false;
-    }
-    if (video.videoWidth <= 0 || video.readyState < 2) {
-      logArmPlay({
-        type: "playAttempt",
-        method: reason || "armed",
-        videoId: id,
-        currentTime: video.currentTime || 0,
-        paused: !!video.paused,
-        error: "not-ready w=" + video.videoWidth + " rs=" + video.readyState,
-        expectedVideoId: armPlayExpected,
-      });
-      return false;
-    }
-    if (!video.paused && !video.ended) {
-      clearArmPlay();
+    if (video && !video.paused && !video.ended) {
+      clearArmPlay("already-playing");
       logArmPlay({
         type: "playAttempt",
         method: reason || "armed",
@@ -1032,74 +1399,58 @@
       });
       return true;
     }
-    attemptPlay(reason || "armed-play");
-    return true;
+    // No readiness gate — tell YouTube's player to play immediately.
+    return attemptPlayImmediate(reason || "armed-play");
   }
 
-  function attemptPlay(method) {
-    const expected = armPlayExpected || "";
+  function collectDebugProbe() {
+    const appNode = document.querySelector("ytm-app, ytd-app");
+    const app = unwrap(appNode);
+    const playerNode = document.querySelector("#movie_player, .html5-video-player, ytm-player");
+    const player = unwrap(playerNode);
     const video = videoEl();
-    const id = videoIdFromLocation();
-    const report = (error) => {
-      send({
-        type: "playAttempt",
-        method: method || "play",
-        videoId: id,
-        currentTime: video ? video.currentTime : 0,
-        paused: video ? !!video.paused : true,
-        error: error || "",
-        expectedVideoId: expected,
-        videoWidth: video ? video.videoWidth : 0,
-        readyState: video ? video.readyState : 0,
-      });
-    };
-    // Never play() against the wrong document or an unready element — that
-    // aborts YouTube's media fetch (see playAttempt aborted @ videoWidth=0).
-    if (expected && id && id !== expected) {
-      report("wrong-id");
-      return;
-    }
-    if (!video) {
-      report("no-video");
-      return;
-    }
-    if (video.videoWidth <= 0 || video.readyState < 2) {
-      report("not-ready w=" + video.videoWidth + " rs=" + video.readyState);
-      return;
-    }
-    try { video.muted = false; } catch (_) {}
-    let usedApi = false;
+    const buttons = playButtonNodes().map((item) => {
+      let rect = null;
+      try {
+        const r = item.node.getBoundingClientRect();
+        rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      } catch (_) {}
+      return { sel: item.sel, rect };
+    });
+    const playerState = {};
     try {
-      const api = ytPlayerApi();
-      if (api && typeof api.playVideo === "function") {
-        api.playVideo();
-        usedApi = true;
+      if (player && typeof player.getPlayerState === "function") {
+        playerState.getPlayerState = player.getPlayerState();
       }
     } catch (_) {}
-    let rejected = "";
     try {
-      const result = video.play();
-      if (result && typeof result.then === "function") {
-        result.then(() => {
-          report(usedApi ? "" : "");
-          if (!video.paused) clearArmPlay();
-        }).catch((err) => {
-          rejected = String(err && err.message ? err.message : err);
-          report(rejected);
-          try {
-            const btn = document.querySelector(
-              ".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button",
-            );
-            if (btn && video.paused) btn.click();
-          } catch (_) {}
-        });
-        return;
+      if (player && typeof player.getVideoData === "function") {
+        playerState.getVideoData = player.getVideoData();
       }
-    } catch (err) {
-      rejected = String(err && err.message ? err.message : err);
-    }
-    report(rejected);
-    if (!video.paused) clearArmPlay();
+    } catch (_) {}
+    return {
+      type: "debugProbe",
+      strategy: navStrategy,
+      href: location.href,
+      videoId: videoIdFromLocation(),
+      hasApp: !!appNode,
+      appMethods: methodNames(app, 50),
+      hasPlayer: !!playerNode,
+      playerMethods: methodNames(player, 50),
+      hasLoadVideoById: !!(player && typeof player.loadVideoById === "function"),
+      hasPlayVideo: !!(player && typeof player.playVideo === "function"),
+      playerState,
+      video: video ? {
+        paused: !!video.paused,
+        ended: !!video.ended,
+        readyState: video.readyState,
+        videoWidth: video.videoWidth,
+        currentTime: video.currentTime,
+      } : null,
+      playButtons: buttons,
+      playButtonRect: playButtonRect(),
+      relatedLinks: document.querySelectorAll("a[href*='/watch']").length,
+    };
   }
 
   function handleMessage(message) {
@@ -1115,16 +1466,25 @@
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
     }
+    if (message.type === "setNavStrategy") {
+      const name = String(message.name || "chain").toLowerCase();
+      navStrategy = name || "chain";
+      logStrategy("set", navStrategy);
+    }
+    if (message.type === "clearArmPlay") {
+      clearArmPlay(message.reason || "native");
+    }
     if (message.type === "armPlay") {
       const onWatch =
         !!videoIdFromLocation() ||
         location.pathname.indexOf("/watch") >= 0 ||
         /[?&]v=/.test(location.search);
       if (!onWatch) return;
+      if (message.strategy) navStrategy = String(message.strategy).toLowerCase();
       armPlay(message.expectedVideoId || "", message.windowMs || 20000);
     }
     if (message.type === "navigateWatch") {
-      // Kept for debugging; advance now uses native loadUri. Browse must ignore.
+      // Same-document transition on the player session only.
       const onWatch =
         !!videoIdFromLocation() ||
         location.pathname.indexOf("/watch") >= 0 ||
@@ -1133,19 +1493,33 @@
       const nextUrl = message.url || "";
       const nextId = message.videoId || videoIdFromHref(nextUrl);
       if (!nextUrl && !nextId) return;
+      if (message.strategy) navStrategy = String(message.strategy).toLowerCase();
       endedSentFor = "";
       lastVideoId = nextId || "";
-      armPlay(nextId, 20000);
-      const loaded = tryLoadVideoById(nextId);
-      if (!loaded) {
-        const target = nextUrl || ("https://m.youtube.com/watch?v=" + nextId);
-        try {
-          location.assign(target);
-        } catch (_) {
-          try { location.href = target; } catch (__) {}
-        }
+      armPlay(nextId, message.windowMs || 20000);
+      const result = runNavStrategy(nextId, navStrategy);
+      send({
+        type: "navOutcome",
+        ok: !!result.ok,
+        method: result.method || navStrategy,
+        error: result.error || "",
+        detail: result.detail || "",
+        skipNav: !!result.skipNav,
+        videoId: nextId,
+        currentId: videoIdFromLocation(),
+        strategy: navStrategy,
+        playButtonRect: playButtonRect(),
+      });
+      if (result.ok) {
+        // Kick play without waiting for readiness; SPA nav keeps user activation.
+        setTimeout(() => attemptPlayImmediate("post-nav"), 200);
+        setTimeout(() => attemptPlayImmediate("post-nav@800"), 800);
+        setTimeout(() => attemptPlayImmediate("post-nav@2000"), 2000);
       }
       setTimeout(() => reportState({ type: "videoChanged" }), 500);
+    }
+    if (message.type === "debugProbe") {
+      send(collectDebugProbe());
     }
     if (message.type === "debugSeekNearEnd") {
       const video = videoEl();
@@ -1172,6 +1546,14 @@
         });
       }
     }
+    if (message.type === "requestPlayButtonRect") {
+      send({
+        type: "playButtonRect",
+        videoId: videoIdFromLocation(),
+        expectedVideoId: armPlayExpected || message.expectedVideoId || "",
+        rect: playButtonRect(),
+      });
+    }
     if (message.type === "focusCommentSearch") {
       openComments();
       ensureCommentSearch();
@@ -1182,10 +1564,11 @@
       }
     }
     if (message.type === "play") {
+      if (message.strategy) navStrategy = String(message.strategy).toLowerCase();
       if (message.expectedVideoId) {
         armPlay(message.expectedVideoId, Math.max(1000, armPlayUntil - Date.now()));
       }
-      tryArmedPlay(message.reason || "nativePlay");
+      attemptPlayImmediate(message.reason || "nativePlay");
     }
     if (message.type === "pause") {
       const video = videoEl();
@@ -1246,28 +1629,7 @@
     videoIdFromLocation,
     handleMessage,
     probe() {
-      const video = videoEl();
-      return {
-        hasVideo: !!video,
-        hasPlayer: !!$(selectors && selectors.player),
-        hasTitle: !!$(selectors && selectors.title),
-        hasHomeLinks: $all(selectors && selectors.homeVideoLinks).length,
-        hasCommentsRoot: !!$(selectors && selectors.commentsRoot),
-        hasPivotBar: !!firstMatch(selectors && selectors.pivotBar),
-        pivotHidden: (() => {
-          const node = firstMatch(selectors && selectors.pivotBar);
-          if (!node) return true;
-          return getComputedStyle(node).display === "none";
-        })(),
-        hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
-        hasPullHandle: !!document.getElementById("youview-pull-handle"),
-        commentCount: commentNodes().length,
-        commentSearch: !!document.getElementById("youview-comment-search"),
-        videoId: videoIdFromLocation(),
-        paused: video ? video.paused : null,
-        ended: video ? video.ended : null,
-        readyState: video ? video.readyState : 0,
-      };
+      return collectDebugProbe();
     },
   };
 
