@@ -63,6 +63,11 @@ class PageStealthContractTest {
         assertTrue(js.contains("attachShadow({ mode: \"closed\" })"))
         assertTrue(js.contains("wrappedJSObject"))
         assertTrue(js.contains("WeakSet"))
+        assertFalse(
+            "library settings pill must not be injected into the page",
+            js.contains("btn.id = \"ls-entry\"") || js.contains("btn.id = 'ls-entry'"),
+        )
+        assertTrue("content script must request prefs after load", js.contains("helperReady"))
     }
 
     @Test

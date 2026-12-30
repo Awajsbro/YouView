@@ -36,15 +36,20 @@ class QueueAdapter(
             override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
                 val a = old[oldItemPosition]
                 val b = next[newItemPosition]
-                val oldPlaying = oldItemPosition == 0
-                val newPlaying = newItemPosition == 0
-                return a == b && oldPlaying == newPlaying
+                // Index labels ("En cours", 2, 3…) depend on absolute position.
+                // After auto-advance, items shift up but DiffUtil would otherwise
+                // skip rebinds and leave stale numbers (En cours, 3, 4…).
+                return a == b && oldItemPosition == newItemPosition
             }
         })
         items.clear()
         items.addAll(next)
         currentIndex = current
         diff.dispatchUpdatesTo(this)
+        // Ensure every visible row refreshes its index label after structural moves.
+        if (items.isNotEmpty()) {
+            notifyItemRangeChanged(0, items.size, PAYLOAD_INDEX)
+        }
     }
 
     /** In-drag reorder without a full list refresh. */

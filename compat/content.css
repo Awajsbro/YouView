@@ -111,40 +111,29 @@ ytm-app {
   background: rgba(128, 128, 128, 0.18);
 }
 
-/* Discreet fallback on the library tab when the gear cannot be hooked. */
-#ls-entry {
-  position: absolute;
-  top: 10px;
-  right: 12px;
-  z-index: 2147482500;
-  border: 0;
-  border-radius: 16px;
-  padding: 6px 12px;
-  background: rgba(33, 33, 33, 0.88);
-  color: #f1f1f1;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.2;
-  cursor: pointer;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-}
-html:not([dark]) #ls-entry,
-html[lighter] #ls-entry {
-  background: rgba(255, 255, 255, 0.92);
-  color: #0f0f0f;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
-}
-#ls-entry:active {
-  opacity: 0.85;
-}
-
-/* Hide Shorts shelves / carousels in the home feed when enabled in prefs. */
+/* Hide Shorts shelves / carousels in the home feed when enabled in prefs.
+   JS also marks matching shelf roots with [data-hs="1"]; keep CSS broad for
+   lockups / grids that omit classic /shorts/ hrefs. Never target the Shorts player. */
 html.hide-shorts-rails ytm-reel-shelf-renderer,
+html.hide-shorts-rails ytm-rich-shelf-renderer,
 html.hide-shorts-rails ytm-shorts-lockup-view-model,
+html.hide-shorts-rails ytm-shorts-lockup-view-model-v2,
+html.hide-shorts-rails ytm-reel-item-renderer,
 html.hide-shorts-rails ytm-rich-section-renderer:has(a[href*="/shorts/"]),
+html.hide-shorts-rails ytm-rich-section-renderer:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails ytm-rich-section-renderer:has(ytm-shorts-lockup-view-model-v2),
+html.hide-shorts-rails ytm-rich-section-renderer:has(ytm-reel-item-renderer),
 html.hide-shorts-rails ytm-horizontal-card-list-renderer:has(a[href*="/shorts/"]),
+html.hide-shorts-rails ytm-horizontal-card-list-renderer:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails ytm-horizontal-card-list-renderer:has(ytm-reel-item-renderer),
 html.hide-shorts-rails grid-shelf-view-model:has(a[href*="/shorts/"]),
-html.hide-shorts-rails ytm-rich-section-renderer:has([href*="/shorts"]) {
+html.hide-shorts-rails grid-shelf-view-model:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails grid-shelf-view-model:has(ytm-shorts-lockup-view-model-v2),
+html.hide-shorts-rails grid-shelf-view-model:has(ytm-reel-item-renderer),
+html.hide-shorts-rails ytm-item-section-renderer:has(a[href*="/shorts/"]),
+html.hide-shorts-rails ytm-item-section-renderer:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails ytm-item-section-renderer:has(ytm-reel-item-renderer),
+html.hide-shorts-rails [data-hs="1"] {
   display: none !important;
   height: 0 !important;
   max-height: 0 !important;

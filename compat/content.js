@@ -1113,38 +1113,15 @@
   }
 
   function ensureLibrarySettingsFallback() {
+    // Injected library pill removed: it covered YouTube search/gear and stole taps.
+    // Settings stay reachable via the gear-menu entry and a native You-tab long-press.
     const existing = document.getElementById("ls-entry");
-    // Keep a discreet entry on the Vous / library surface so settings stay
-    // reachable when the YouTube gear cannot be hooked.
-    if (!isLibraryPage() || videoIdFromLocation()) {
-      if (existing) existing.remove();
-      return false;
-    }
-    if (existing) {
-      const label = appSettingsLabel();
-      if (existing.textContent !== label) existing.textContent = label;
-      return true;
-    }
-    const btn = document.createElement("button");
-    btn.id = "ls-entry";
-    btn.type = "button";
-    btn.textContent = appSettingsLabel();
-    btn.setAttribute("aria-label", appSettingsLabel());
-    btn.addEventListener("click", openNativeYouViewSettings, true);
-    const topbar =
-      document.querySelector("ytm-mobile-topbar-renderer, ytm-header-bar, header, ytm-browse") ||
-      document.body;
-    try {
-      if (topbar === document.body) {
-        document.body.appendChild(btn);
-      } else {
-        topbar.appendChild(btn);
-      }
-    } catch (_) {
-      document.body.appendChild(btn);
-    }
-    return true;
+    if (existing) existing.remove();
+    return false;
   }
+
+  let lastPrefsAckKey = "";
+  let lastPrefsAckAt = 0;
 
   function applyHelperPrefs(message) {
     helperPrefs = {
@@ -1156,13 +1133,94 @@
         helperPrefs.hideShortsShelves,
       );
     } catch (_) {}
+    const hidden = hideShortsShelvesTick(true);
+    const key = String(!!helperPrefs.hideShortsShelves) + ":" + hidden;
+    const now = Date.now();
+    if (key !== lastPrefsAckKey || now - lastPrefsAckAt > 2000) {
+      lastPrefsAckKey = key;
+      lastPrefsAckAt = now;
+      send({
+        type: "prefsAck",
+        hideShortsShelves: !!helperPrefs.hideShortsShelves,
+        hiddenShelves: hidden,
+      });
+    }
   }
 
-  function hideShortsShelvesTick() {
-    if (!helperPrefs.hideShortsShelves) return;
+  function isShortsPlayerPage() {
     try {
-      document.documentElement.classList.add("hide-shorts-rails");
-    } catch (_) {}
+      return (location.pathname || "").indexOf("/shorts/") === 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function shortsShelfRoot(node) {
+    if (!node || !node.closest) return null;
+    // Never treat the watch/Shorts player chrome as a feed shelf.
+    if (node.closest("#player, ytm-player, .html5-video-player, ytm-watch, #movie_player")) {
+      return null;
+    }
+    return (
+      node.closest(
+        "ytm-reel-shelf-renderer, ytm-rich-shelf-renderer, ytm-rich-section-renderer, " +
+          "grid-shelf-view-model, ytm-horizontal-card-list-renderer, ytm-item-section-renderer, " +
+          "ytm-shelf-renderer",
+      ) || null
+    );
+  }
+
+  function findShortsShelves() {
+    if (isShortsPlayerPage()) return [];
+    const found = new Set();
+    const lockups =
+      "ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2, ytm-reel-item-renderer";
+    $all(lockups).forEach((el) => {
+      const root = shortsShelfRoot(el) || el;
+      if (root) found.add(root);
+    });
+    $all('a[href*="/shorts/"]').forEach((a) => {
+      if (a.closest("#player, ytm-player, .html5-video-player, ytm-pivot-bar-renderer")) return;
+      const root = shortsShelfRoot(a);
+      if (root) found.add(root);
+    });
+    // Header-only shelves (2x2 grids) sometimes omit classic /shorts/ hrefs.
+    $all("h1, h2, h3, span, yt-formatted-string, a").forEach((node) => {
+      const text = ((node.textContent || "") + "").trim();
+      if (!/^shorts$/i.test(text)) return;
+      if (node.closest("ytm-pivot-bar-renderer, ytm-pivot-bar-item-renderer, nav")) return;
+      const root = shortsShelfRoot(node);
+      if (root) found.add(root);
+    });
+    return Array.from(found);
+  }
+
+  function restoreHiddenShortsShelves() {
+    $all('[data-hs="1"]').forEach((el) => {
+      try {
+        el.style.removeProperty("display");
+        el.removeAttribute("data-hs");
+      } catch (_) {}
+    });
+  }
+
+  /** Hide matching shelves; returns how many roots are currently marked hidden. */
+  function hideShortsShelvesTick(forceCount) {
+    if (!helperPrefs.hideShortsShelves) {
+      restoreHiddenShortsShelves();
+      try { document.documentElement.classList.remove("hide-shorts-rails"); } catch (_) {}
+      return 0;
+    }
+    try { document.documentElement.classList.add("hide-shorts-rails"); } catch (_) {}
+    findShortsShelves().forEach((el) => {
+      try {
+        el.setAttribute("data-hs", "1");
+        el.style.setProperty("display", "none", "important");
+      } catch (_) {}
+    });
+    const count = $all('[data-hs="1"]').length;
+    if (forceCount) return count;
+    return count;
   }
 
   function detectAccountAvatarUrl() {
@@ -1801,7 +1859,20 @@
     hidePivotBar();
     clickSkipAds();
     hideFeedAds();
-    hideShortsShelvesTick();
+    const hiddenNow = hideShortsShelvesTick();
+    if (helperPrefs.hideShortsShelves) {
+      const key = "true:" + hiddenNow;
+      const now = Date.now();
+      if (key !== lastPrefsAckKey && (hiddenNow > 0 || now - lastPrefsAckAt > 5000)) {
+        lastPrefsAckKey = key;
+        lastPrefsAckAt = now;
+        send({
+          type: "prefsAck",
+          hideShortsShelves: true,
+          hiddenShelves: hiddenNow,
+        });
+      }
+    }
     hookVideo();
     maybeAdvanceFromUpNext();
     ensureCommentSearch();
@@ -1901,6 +1972,16 @@
     rt.onMessage.addListener(handleMessage);
   }
 
+  function requestHelperPrefs() {
+    // Pull cached prefs from background (covers the race where native pushed
+    // before this document's listener existed), and ask native via helperReady.
+    try {
+      if (rt && rt.sendMessage) rt.sendMessage({ type: "requestPrefs" });
+    } catch (_) {}
+    send({ type: "helperReady" });
+  }
+  requestHelperPrefs();
+
   document.addEventListener("click", (event) => {
     // On feed/search pages, intercept watch taps so browse never navigates —
     // scroll position and loaded items stay put; native opens playerSession.
@@ -1974,6 +2055,7 @@
         startPlayWatchdog("bridge-ready");
       }
     });
+    requestHelperPrefs();
     setInterval(tick, 400);
     tick();
     reportState();

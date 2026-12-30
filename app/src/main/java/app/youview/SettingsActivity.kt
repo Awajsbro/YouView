@@ -8,6 +8,9 @@ import android.widget.ImageButton
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.materialswitch.MaterialSwitch
 
 /**
@@ -20,6 +23,7 @@ class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
+        applySystemBarInsets()
         prefs = YouViewPrefs(this)
 
         findViewById<ImageButton>(R.id.btnSettingsBack).setOnClickListener { finish() }
@@ -68,6 +72,21 @@ class SettingsActivity : AppCompatActivity() {
             .setOnClickListener {
                 UpdateChecker(this).check(interactiveIfNone = true)
             }
+    }
+
+    private fun applySystemBarInsets() {
+        // Theme.YouView / Android 15 edge-to-edge draws under the status bar;
+        // pad the root so the back arrow stays tappable below the clock/cutout.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val root = findViewById<View>(R.id.settingsRoot)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun bindLanguageSpinner() {

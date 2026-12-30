@@ -599,6 +599,8 @@ class MainActivity : AppCompatActivity() {
             if (playerOpen && !miniPlayer && item.itemId != R.id.tab_queue) collapsePlayer()
             true
         }
+        // Native fallback (no page DOM): long-press Vous / You opens settings.
+        bottomBar.post { bindLibraryTabLongPress() }
         findViewById<ImageButton>(R.id.btnMiniClose).setOnClickListener { closePlayer() }
         btnMiniPlay.setOnClickListener {
             if (playing) pauseFromNotification() else playFromNotification()
@@ -777,6 +779,7 @@ class MainActivity : AppCompatActivity() {
                 "browseScrollRestore",
                 "openYouViewSettings",
                 "helperReady",
+                "prefsAck",
                 "accountAvatar",
             )
         ) {
@@ -787,7 +790,17 @@ class MainActivity : AppCompatActivity() {
                 Log.i(TAG, "helper openYouViewSettings")
                 openYouViewSettings()
             }
-            "helperReady" -> pushPrefsToHelper()
+            "helperReady" -> {
+                Log.i(TAG, "helperReady — pushing prefs")
+                pushPrefsToHelper()
+            }
+            "prefsAck" -> {
+                Log.i(
+                    TAG,
+                    "prefsAck hideShortsShelves=${json.optBoolean("hideShortsShelves")} " +
+                        "hiddenShelves=${json.optInt("hiddenShelves", -1)}",
+                )
+            }
             "accountAvatar" -> {
                 val url = json.optString("url")
                 val signedIn = json.optBoolean("signedIn", url.isNotBlank())
@@ -1055,7 +1068,18 @@ class MainActivity : AppCompatActivity() {
         // Keep the mini dock above the queue sheet so collapse stays usable.
         if (playerOpen && miniPlayer) playerHost.bringToFront()
         bottomBar.bringToFront()
+        // Always sync from QueueStore before display — avoid a one-frame stale list.
         refreshQueue()
+    }
+
+    private fun bindLibraryTabLongPress() {
+        if (!::bottomBar.isInitialized) return
+        val itemView = bottomBar.findViewById<View>(R.id.tab_library) ?: return
+        itemView.setOnLongClickListener {
+            Log.i(TAG, "library tab long-press → settings")
+            openYouViewSettings()
+            true
+        }
     }
 
     private fun rememberVideoDiag(json: JSONObject) {
@@ -1989,6 +2013,7 @@ class MainActivity : AppCompatActivity() {
                 bottomBar.selectedItemId = firstId
             }
         }
+        bindLibraryTabLongPress()
     }
 
     private fun applyCachedLibraryAvatar() {
