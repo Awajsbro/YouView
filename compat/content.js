@@ -25,6 +25,8 @@
   let savedBrowseScrollY = 0;
   let savedBrowseScrollUrl = "";
   const NEAR_END_SECONDS = 0.75;
+  // Seeking the scrubber to the end often lands 1–2s early before YT shows Up next.
+  const SEEK_END_SECONDS = 2.5;
 
   function runtime() {
     try {
@@ -412,14 +414,39 @@
     return true;
   }
 
-  function maybeEmitNearEnd(video) {
+  function maybeEmitNearEnd(video, thresholdSeconds) {
     if (!video || isAdPlaying()) return;
     const duration = video.duration;
     const currentTime = video.currentTime;
     if (!isFinite(duration) || duration < 5) return;
     if (!isFinite(currentTime)) return;
-    if (currentTime < duration - NEAR_END_SECONDS) return;
+    const threshold = thresholdSeconds == null ? NEAR_END_SECONDS : thresholdSeconds;
+    if (currentTime < duration - threshold) return;
     emitEnded(video.ended ? "ended" : "nearEnd", video);
+  }
+
+  function upNextVisible() {
+    const nodes = [
+      ...$all(".ytp-upnext, .ytp-suggestion-set, ytm-autonav-toast-renderer, .autonav-endscreen"),
+      ...$all("[class*='upnext' i], [class*='UpNext']"),
+    ];
+    for (const node of nodes) {
+      try {
+        const style = window.getComputedStyle(node);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") continue;
+        if (node.offsetParent === null && style.position !== "fixed") continue;
+        return true;
+      } catch (_) {}
+    }
+    const bodyText = (document.body && document.body.innerText) || "";
+    return /Up next in\s*\d/i.test(bodyText) || /À suivre dans\s*\d/i.test(bodyText);
+  }
+
+  function maybeAdvanceFromUpNext() {
+    if (!videoIdFromLocation()) return;
+    if (!upNextVisible()) return;
+    const video = videoEl();
+    emitEnded("upNext", video);
   }
 
   function hookVideo() {
@@ -427,14 +454,22 @@
     if (!video) return;
     if (!video.__youviewHooked) {
       video.__youviewHooked = true;
-      ["play", "pause", "ended", "timeupdate", "emptied", "loadedmetadata"].forEach((name) => {
+      ["play", "pause", "ended", "timeupdate", "seeked", "emptied", "loadedmetadata"].forEach((name) => {
         video.addEventListener(name, () => {
           const id = videoIdFromLocation();
           if (name === "ended") emitEnded("ended", video);
-          if (name === "timeupdate") maybeEmitNearEnd(video);
+          if (name === "seeked") {
+            maybeEmitNearEnd(video, SEEK_END_SECONDS);
+            maybeAdvanceFromUpNext();
+          }
+          if (name === "timeupdate") {
+            maybeEmitNearEnd(video);
+            maybeAdvanceFromUpNext();
+          }
           if (name === "pause") {
             // Paused at/near the end is another path YouTube uses instead of ended.
-            maybeEmitNearEnd(video);
+            maybeEmitNearEnd(video, SEEK_END_SECONDS);
+            maybeAdvanceFromUpNext();
             send({
               type: "pauseDiag",
               videoId: id,
@@ -447,6 +482,7 @@
       });
     }
     maybeEmitNearEnd(video);
+    maybeAdvanceFromUpNext();
   }
 
   function ensurePullHandle() {
@@ -508,19 +544,39 @@
     return !!(sample && sample.tagName && /YTM-MENU|YT-LIST-ITEM|MENU-ITEM/i.test(sample.tagName));
   }
 
-  function sampleMenuColors(sample) {
-    // Inherit whatever ink YouTube uses for the open sheet (light or dark).
+  function sampleMenuStyle(sample) {
+    // Match neighboring row ink + typography so light/dark sheets look native.
     let textColor = "";
     let iconColor = "";
+    let fontSize = "";
+    let fontWeight = "";
+    let lineHeight = "";
+    let pad = "";
+    let gap = "";
+    let iconSize = 24;
     try {
       if (sample) {
         const textEl =
           sample.querySelector("yt-formatted-string, .yt-core-attributed-string, span") || sample;
-        const iconEl = sample.querySelector("c3-icon, yt-icon, svg, img") || sample;
-        textColor = window.getComputedStyle(textEl).color || "";
-        iconColor = window.getComputedStyle(iconEl).color || textColor;
-        if ((!iconColor || iconColor === "rgba(0, 0, 0, 0)") && iconEl && iconEl.tagName === "IMG") {
-          iconColor = textColor;
+        const iconEl = sample.querySelector("c3-icon, yt-icon, svg, img") || null;
+        const textStyle = window.getComputedStyle(textEl);
+        textColor = textStyle.color || "";
+        fontSize = textStyle.fontSize || "";
+        fontWeight = textStyle.fontWeight || "";
+        lineHeight = textStyle.lineHeight || "";
+        const rowStyle = window.getComputedStyle(sample);
+        pad = rowStyle.padding || "";
+        if (iconEl) {
+          const iconStyle = window.getComputedStyle(iconEl);
+          iconColor = iconStyle.color || textColor;
+          const w = parseFloat(iconStyle.width) || iconEl.getBoundingClientRect().width;
+          if (w > 0) iconSize = Math.round(w);
+        }
+        const sampleRow = sample.querySelector("[class*='item'], [class*='Item'], div");
+        if (sampleRow) {
+          try {
+            gap = window.getComputedStyle(sampleRow).gap || "";
+          } catch (_) {}
         }
       }
     } catch (_) {}
@@ -531,7 +587,12 @@
     }
     if (!textColor) textColor = "#f1f1f1";
     if (!iconColor) iconColor = textColor;
-    return { textColor, iconColor };
+    if (!fontSize) fontSize = "16px";
+    if (!fontWeight) fontWeight = "400";
+    if (!lineHeight || lineHeight === "normal") lineHeight = "22px";
+    if (!pad) pad = "12px 16px";
+    if (!gap) gap = "16px";
+    return { textColor, iconColor, fontSize, fontWeight, lineHeight, pad, gap, iconSize };
   }
 
   function buildQueueMenuItem(info, sample) {
@@ -541,24 +602,36 @@
     item.setAttribute("aria-label", "Ajouter à la file");
     item.setAttribute("title", "Ajouter à la file");
     item.className = (sample && sample.className) || "youview-menu-queue-item";
-    const colors = sampleMenuColors(sample);
+    const style = sampleMenuStyle(sample);
     item.style.cssText =
       "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;";
-    item.style.color = colors.textColor;
+    item.style.color = style.textColor;
     item.innerHTML =
-      '<div class="youview-menu-queue-row" style="display:flex;align-items:center;gap:18px;padding:12px 16px;min-height:48px;">' +
+      '<div class="youview-menu-queue-row">' +
       '<span class="youview-menu-queue-icon" aria-hidden="true">' +
-      '<svg viewBox="0 0 24 24" width="24" height="24">' +
+      '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
       '<path fill="currentColor" d="M3 6h14v2H3V6zm0 5h14v2H3v-2zm0 5h10v2H3v-2zm14 0v-4h-2v2h-2v2h2v2h2v-2h2v-2h-2z"/>' +
       "</svg></span>" +
-      '<span class="youview-menu-queue-label" style="font-size:14px;font-weight:500;">Ajouter à la file</span>' +
+      '<span class="youview-menu-queue-label">Ajouter à la file</span>' +
       "</div>";
     const row = item.querySelector(".youview-menu-queue-row");
     const icon = item.querySelector(".youview-menu-queue-icon");
     const label = item.querySelector(".youview-menu-queue-label");
-    if (row) row.style.color = colors.textColor;
-    if (icon) icon.style.color = colors.iconColor;
-    if (label) label.style.color = colors.textColor;
+    if (row) {
+      row.style.cssText =
+        "display:flex;align-items:center;box-sizing:border-box;min-height:48px;" +
+        "gap:" + style.gap + ";padding:" + style.pad + ";color:" + style.textColor + ";";
+    }
+    if (icon) {
+      icon.style.cssText =
+        "display:inline-flex;flex:0 0 auto;width:" + style.iconSize + "px;height:" +
+        style.iconSize + "px;color:" + style.iconColor + ";";
+    }
+    if (label) {
+      label.style.cssText =
+        "color:" + style.textColor + ";font-size:" + style.fontSize +
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
+    }
     item.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -683,7 +756,19 @@
   function saveBrowseScroll(reason) {
     if (videoIdFromLocation()) return;
     const y = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
-    if (y > 0) {
+    // Never clobber a good saved position with a post-divert 0/partial y.
+    if (y <= 0) return;
+    if (reason === "scroll" && savedBrowseScrollY > 0 && y + 80 < savedBrowseScrollY) {
+      // Likely a transient reset after history.back — keep the higher value.
+      send({
+        type: "browseScroll",
+        y: savedBrowseScrollY,
+        url: location.href,
+        reason: "keep:" + reason,
+      });
+      return;
+    }
+    if (y >= savedBrowseScrollY || reason === "watchClick" || reason === "openWatch") {
       savedBrowseScrollY = y;
       savedBrowseScrollUrl = location.href;
       try {
@@ -693,7 +778,7 @@
     }
     send({
       type: "browseScroll",
-      y: savedBrowseScrollY || y,
+      y: savedBrowseScrollY,
       url: location.href,
       reason: reason || "save",
     });
@@ -742,6 +827,29 @@
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
     }
+    if (message.type === "navigateWatch") {
+      const nextUrl = message.url || "";
+      const nextId = message.videoId || videoIdFromHref(nextUrl);
+      if (!nextUrl && !nextId) return;
+      endedSentFor = "";
+      lastVideoId = nextId || "";
+      const target = nextUrl || ("https://m.youtube.com/watch?v=" + nextId);
+      try {
+        // Navigate inside the existing player session (not a native loadUri).
+        location.assign(target);
+      } catch (_) {
+        try { location.href = target; } catch (__) {}
+      }
+      const kickPlay = () => {
+        const video = videoEl();
+        if (!video) return;
+        try { video.muted = false; } catch (_) {}
+        const result = video.play();
+        if (result && typeof result.catch === "function") result.catch(() => {});
+      };
+      [300, 800, 1600, 3000].forEach((ms) => setTimeout(kickPlay, ms));
+      setTimeout(() => reportState({ type: "videoChanged" }), 500);
+    }
     if (message.type === "focusCommentSearch") {
       openComments();
       ensureCommentSearch();
@@ -754,9 +862,15 @@
     if (message.type === "play") {
       const video = videoEl();
       if (video) {
+        try { video.muted = false; } catch (_) {}
         const result = video.play();
         if (result && typeof result.catch === "function") result.catch(() => {});
       }
+      // Fallback: tap YT's big play button if HTML5 play() was blocked.
+      try {
+        const btn = document.querySelector(".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button");
+        if (btn && video && video.paused) btn.click();
+      } catch (_) {}
     }
     if (message.type === "pause") {
       const video = videoEl();
@@ -777,6 +891,7 @@
     clickSkipAds();
     hideFeedAds();
     hookVideo();
+    maybeAdvanceFromUpNext();
     ensureCommentSearch();
     ensureWatchQueueButton();
     ensurePullHandle();
@@ -846,11 +961,38 @@
   }
 
   document.addEventListener("click", (event) => {
+    // On feed/search pages, intercept watch taps so browse never navigates —
+    // scroll position and loaded items stay put; native opens playerSession.
+    if (videoIdFromLocation()) return;
+    if (event.defaultPrevented) return;
+    if (event.button != null && event.button !== 0) return;
     const anchor = event.target && event.target.closest ? event.target.closest("a") : null;
     if (!anchor) return;
-    if (videoIdFromHref(anchor.href || anchor.getAttribute("href"))) {
-      saveBrowseScroll("watchClick");
+    const href = anchor.href || anchor.getAttribute("href") || "";
+    const id = videoIdFromHref(href);
+    if (!id) return;
+    // Let the ⋮ menu button / long-press paths alone.
+    if (anchor.closest("ytm-menu-renderer, button, [role='button']") &&
+        !/watch|shorts|live|youtu\.be/i.test(href)) {
+      return;
     }
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+    saveBrowseScroll("openWatch");
+    let title = "";
+    try {
+      const card = anchor.closest("ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytd-rich-item-renderer") || anchor;
+      const titleNode = card.querySelector("h3, h4, .media-item-headline, yt-formatted-string");
+      title = (titleNode && titleNode.textContent ? titleNode.textContent : "").trim();
+    } catch (_) {}
+    send({
+      type: "openWatch",
+      url: "https://m.youtube.com/watch?v=" + id,
+      videoId: id,
+      title: title,
+      scrollY: savedBrowseScrollY,
+    });
   }, true);
 
   let scrollSaveTimer = null;
@@ -882,7 +1024,7 @@
       savedBrowseScrollY = parseInt(sessionStorage.getItem("youviewScrollY") || "0", 10) || 0;
       savedBrowseScrollUrl = sessionStorage.getItem("youviewScrollUrl") || "";
     } catch (_) {}
-    setInterval(tick, 700);
+    setInterval(tick, 400);
     tick();
     reportState();
   }).catch((err) => {
