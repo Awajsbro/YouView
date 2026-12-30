@@ -5,6 +5,8 @@
         <item name="android:statusBarColor">@color/yt_black</item>
         <item name="android:navigationBarColor">@color/yt_black</item>
         <item name="colorPrimary">@color/yt_red</item>
+        <!-- Material3 defaults onPrimary to dark ink on bright red — unreadable. -->
+        <item name="colorOnPrimary">@android:color/white</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

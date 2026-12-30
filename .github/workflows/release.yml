@@ -40,7 +40,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest
+        run: ./gradlew :app:testArm64DebugUnitTest
 
   healthcheck:
     runs-on: ubuntu-latest
@@ -121,7 +121,9 @@ jobs:
           TAG: ${{ steps.version.outputs.TAG }}
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/youview-arm64-release.apk
+          APK="app/build/outputs/apk/arm64/release/app-arm64-release.apk"
+          if [ ! -f "$APK" ]; then APK="app/build/outputs/apk/release/app-arm64-release.apk"; fi
+          cp "$APK" dist/youview-arm64-release.apk
           SHA256="$(sha256sum dist/youview-arm64-release.apk | awk '{print $1}')"
           cat > dist/update-manifest.json <<EOF
           {
@@ -140,12 +142,34 @@ jobs:
           VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
           VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
         run: |
+          set -euo pipefail
+          # Production releases only — never touch test prereleases (e.g. pr5-test).
+          case "$TAG" in
+            pr5-test|pr*-test|*-test)
+              echo "Refusing to publish test prerelease tag from main: $TAG" >&2
+              exit 1
+              ;;
+          esac
+          if ! [[ "$TAG" =~ ^v[0-9]+$ ]]; then
+            echo "Refusing non-version tag from main release: $TAG" >&2
+            exit 1
+          fi
+          if [ "${VERSION_CODE}" -le 16 ]; then
+            echo "versionCode ${VERSION_CODE} must be above the last published (16)" >&2
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # Never flip an existing prerelease/test asset into Latest via main.
+            if gh release view "$TAG" --json isPrerelease -q .isPrerelease | grep -qi true; then
+              echo "Refusing to upload onto prerelease tag $TAG from main" >&2
+              exit 1
+            fi
             gh release upload "$TAG" dist/youview-arm64-release.apk dist/update-manifest.json --clobber
           else
             gh release create "$TAG" \
               --title "youView ${VERSION_NAME} (${VERSION_CODE})" \
               --notes "Signed ARM64 APK and OTA update manifest." \
+              --latest \
               dist/youview-arm64-release.apk \
               dist/update-manifest.json
           fi

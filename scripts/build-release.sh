@@ -7,8 +7,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/ci-prepare-signing.sh"
 export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
 cd "$ROOT"
-./gradlew :app:assembleRelease :app:testDebugUnitTest
-APK="$ROOT/app/build/outputs/apk/release/app-release.apk"
+./gradlew :app:assembleArm64Release :app:testArm64DebugUnitTest
+APK="$ROOT/app/build/outputs/apk/arm64/release/app-arm64-release.apk"
+if [ ! -f "$APK" ]; then
+  # Older AGP path fallback
+  APK="$ROOT/app/build/outputs/apk/release/app-arm64-release.apk"
+fi
 if [ ! -f "$APK" ]; then
   echo "Release APK was not produced."
   exit 1

@@ -1,0 +1,139 @@
+name: Emulator smoke
+
+# Manual only: YouTube's bot/captcha wall makes PR smoke fail on datacenter IPs.
+# Do not publish GitHub Releases from this workflow (artifacts only).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emulator-smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android packages
+        run: |
+          sdkmanager \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "platform-tools" \
+            "emulator" \
+            "system-images;android-35;google_apis;x86_64"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Load committed release signing
+        run: ./scripts/ci-prepare-signing.sh
+
+      - name: Build signed arm64 release APK
+        run: |
+          ./gradlew :app:assembleArm64Release
+          test -f app/build/outputs/apk/arm64/release/app-arm64-release.apk
+
+      - name: Build x86_64 debug APK
+        env:
+          # Keep the emulator build above the published OTA versionCode so the
+          # update dialog does not cover the UI under test.
+          YOUVIEW_VERSION_CODE: "99"
+        run: |
+          ./gradlew :app:assembleX86_64Debug
+          test -f app/build/outputs/apk/x86_64/debug/app-x86_64-debug.apk \
+            || test -f app/build/outputs/apk/x86_64/debug/app-x86_64-debug-unsigned.apk \
+            || find app/build/outputs/apk/x86_64 -name '*.apk'
+
+      - name: Stage APK artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find_apk() {
+            local flavor="$1" build_type="$2"
+            local match
+            match="$(find "app/build/outputs/apk/${flavor}/${build_type}" -type f -name '*.apk' | head -n 1 || true)"
+            if [ -z "$match" ]; then
+              match="$(find app/build/outputs/apk -type f -name '*.apk' | grep -Ei "${flavor}.*${build_type}|${build_type}.*${flavor}" | head -n 1 || true)"
+            fi
+            if [ -z "$match" ]; then
+              echo "No ${flavor}/${build_type} APK" >&2
+              find app/build/outputs/apk -type f -name '*.apk' >&2 || true
+              exit 1
+            fi
+            printf '%s\n' "$match"
+          }
+          ARM64_APK="$(find_apk arm64 release)"
+          X86_APK="$(find_apk x86_64 debug)"
+          cp "$ARM64_APK" dist/youview-arm64-pr.apk
+          cp "$X86_APK" dist/youview-x86_64-debug.apk
+          ls -l dist
+          sha256sum dist/*.apk | tee dist/SHA256SUMS
+
+      - name: Upload arm64 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: youview-arm64-pr
+          path: |
+            dist/youview-arm64-pr.apk
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload x86_64 debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: youview-x86_64-debug
+          path: dist/youview-x86_64-debug.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run emulator smoke
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          force-avd-creation: true
+          disable-animations: true
+          emulator-options: >-
+            -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+            -prop persist.sys.locale=fr-FR -prop ro.product.locale=fr-FR
+          script: |
+            adb shell settings put system system_locales fr-FR || true
+            adb shell "settings put system accelerometer_rotation 1" || true
+            chmod +x ./scripts/emulator-smoke.sh
+            ./scripts/emulator-smoke.sh dist/youview-x86_64-debug.apk
+
+      - name: Upload emulator evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-screenshots
+          path: artifacts/emulator/
+          retention-days: 14
+          if-no-files-found: warn

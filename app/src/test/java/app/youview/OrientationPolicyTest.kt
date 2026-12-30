@@ -6,17 +6,49 @@ import org.junit.Test
 
 class OrientationPolicyTest {
     @Test
-    fun landscapeOpensFullscreenOnlyWhenPlayerIsOpen() {
+    fun landscapeOpensFullscreenOnlyWhenPlayerIsExpanded() {
         assertTrue(OrientationPolicy.shouldEnterFullscreen(true, true))
         assertFalse(OrientationPolicy.shouldEnterFullscreen(true, false))
-        assertTrue(OrientationPolicy.shouldExitFullscreen(false, true))
-        assertFalse(OrientationPolicy.shouldExitFullscreen(true, true))
+        assertFalse(OrientationPolicy.shouldEnterFullscreen(false, true))
     }
 
     @Test
-    fun portraitAndReversePortraitLeaveFullscreen() {
-        // Reverse portrait is reported as ORIENTATION_PORTRAIT by Android.
-        assertTrue(OrientationPolicy.shouldExitFullscreen(isLandscape = false, fullscreen = true))
-        assertFalse(OrientationPolicy.shouldEnterFullscreen(isLandscape = false, playerOpen = true))
+    fun sensorPortraitExitsFullscreen() {
+        assertTrue(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = false,
+                fullscreen = true,
+                holdPortraitFullscreen = false,
+            ),
+        )
+    }
+
+    @Test
+    fun buttonPortraitFullscreenDoesNotExitViaOrientation() {
+        assertFalse(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = false,
+                fullscreen = true,
+                holdPortraitFullscreen = true,
+            ),
+        )
+    }
+
+    @Test
+    fun landscapeNeverExitsViaOrientationPolicy() {
+        assertFalse(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = true,
+                fullscreen = true,
+                holdPortraitFullscreen = false,
+            ),
+        )
+        assertFalse(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = true,
+                fullscreen = true,
+                holdPortraitFullscreen = true,
+            ),
+        )
     }
 }

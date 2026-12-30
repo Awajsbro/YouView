@@ -85,16 +85,52 @@
 
   function currentTitle() {
     const title = $(selectors && selectors.title);
-    const text = (title && title.textContent ? title.textContent : document.title || "").trim();
-    return text.replace(/ - YouTube$/, "");
+    let text = (title && title.textContent ? title.textContent : document.title || "").trim();
+    text = text.replace(/ - YouTube$/, "");
+    // Never report the document placeholder — native queue would store "YouTube".
+    if (!text || /^youtube$/i.test(text)) return "";
+    return text;
   }
 
   function videoEl() {
     return $(selectors && selectors.video) || document.querySelector("video");
   }
 
+  function videoDiag(video) {
+    if (!video) {
+      return {
+        hasVideo: false,
+        hidden: document.hidden,
+        fullscreen: !!document.fullscreenElement,
+      };
+    }
+    const rect = video.getBoundingClientRect();
+    const style = window.getComputedStyle(video);
+    return {
+      hasVideo: true,
+      paused: !!video.paused,
+      ended: !!video.ended,
+      rect: {
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      visibility: style.visibility,
+      display: style.display,
+      opacity: style.opacity,
+      videoWidth: video.videoWidth || 0,
+      videoHeight: video.videoHeight || 0,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      hidden: document.hidden,
+      fullscreen: !!document.fullscreenElement,
+    };
+  }
+
   function reportState(extra) {
     const video = videoEl();
+    const diag = videoDiag(video);
     send({
       type: extra && extra.type ? extra.type : "videoState",
       videoId: videoIdFromLocation(),
@@ -104,6 +140,7 @@
       ended: !!(video && video.ended),
       currentTime: video ? video.currentTime : 0,
       duration: video ? video.duration : 0,
+      diag,
     });
   }
 
@@ -163,7 +200,20 @@
   function cardFromNode(node) {
     if (!node || !node.closest) return null;
     const sel = (selectors && selectors.videoCard) || "ytm-video-with-context-renderer";
-    try { return node.closest(sel); } catch (_) { return null; }
+    try {
+      const direct = node.closest(sel);
+      if (direct) return direct;
+    } catch (_) {}
+    // Logged-in lockups sometimes nest the menu outside the media-item; walk up
+    // until we find a container that holds a watch link.
+    let cur = node.parentElement;
+    for (let i = 0; i < 8 && cur; i++) {
+      if (cur.querySelector && cur.querySelector("a[href*='/watch'], a[href*='/shorts/']")) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
   }
 
   function videoInfoFromCard(card) {
@@ -173,7 +223,7 @@
     const id = videoIdFromHref(href);
     if (!id) return null;
     const titleNode = card.querySelector(
-      ".media-item-headline, h3, h4, .yt-core-attributed-string, .video-title, .ytLockupViewModelHostMetadataTitle",
+      ".media-item-headline, h3, h4, .yt-core-attributed-string, .video-title, .ytLockupViewModelHostMetadataTitle, .yt-lockup-metadata-view-model-wiz__title",
     );
     const title = ((titleNode && titleNode.textContent) || id).trim().replace(/\s+/g, " ");
     return {
@@ -264,11 +314,15 @@
 
   document.addEventListener("click", (event) => {
     const btn = event.target && event.target.closest && event.target.closest(
-      (selectors && selectors.menuButton) || "button[aria-label*=\"Menu\"]",
+      (selectors && selectors.menuButton) || "button[aria-label*=\"Menu\"], button[aria-label*=\"Autres\"]",
     );
     if (!btn) return;
     const card = cardFromNode(btn);
     lastMenuVideo = videoInfoFromCard(card);
+    // Retry injection after YouTube paints the bottom sheet (timing varies).
+    [80, 200, 450, 900, 1600, 2400].forEach((ms) => {
+      setTimeout(() => ensureMenuQueueItem(), ms);
+    });
   }, true);
 
   function commentNodes() {
@@ -337,6 +391,14 @@
           endedSentFor = id;
           send({ type: "ended", videoId: id, title: currentTitle(), url: location.href });
         }
+        if (name === "pause") {
+          send({
+            type: "pauseDiag",
+            videoId: id,
+            uiMode,
+            diag: videoDiag(video),
+          });
+        }
         if (name !== "timeupdate") reportState();
       });
     });
@@ -380,35 +442,10 @@
   }
 
   function ensureWatchQueueButton() {
-    const id = videoIdFromLocation();
-    if (!id || uiMode === "mini" || uiMode === "pip") {
-      const existing = document.getElementById("youview-watch-queue");
-      if (existing) existing.remove();
-      return false;
-    }
-    if (document.getElementById("youview-watch-queue")) return true;
-    const btn = document.createElement("button");
-    btn.id = "youview-watch-queue";
-    btn.type = "button";
-    btn.textContent = "Ajouter à la file";
-    btn.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const payload = queuePayload({
-        videoId: id,
-        title: currentTitle(),
-        url: location.href,
-      });
-      if (payload) send(payload);
-    });
-    const anchor = firstMatch(selectors && selectors.watchActions) || firstMatch(selectors && selectors.player);
-    if (anchor && anchor.parentNode) {
-      if (anchor.nextSibling) anchor.parentNode.insertBefore(btn, anchor.nextSibling);
-      else anchor.parentNode.appendChild(btn);
-    } else if (document.body) {
-      document.body.insertBefore(btn, document.body.firstChild);
-    }
-    return true;
+    // Current-video "add to queue" UI removed: now-playing is auto-queued.
+    const existing = document.getElementById("youview-watch-queue");
+    if (existing) existing.remove();
+    return false;
   }
 
   function findOpenMenuHost() {
@@ -422,36 +459,55 @@
     return visible.parentElement || visible.closest(".ytSpecBottomSheetLayoutHost, bottom-sheet-container, [role='dialog']");
   }
 
-  function ensureMenuQueueItem() {
-    const host = findOpenMenuHost();
-    if (!host) return false;
-    if (document.getElementById("youview-menu-queue")) return true;
-    const info = lastMenuVideo || (videoIdFromLocation() ? {
-      videoId: videoIdFromLocation(),
-      title: currentTitle(),
-      url: location.href,
-    } : null);
-    if (!info || !info.videoId) return false;
+  function menuItemLooksLikeYouTube(sample) {
+    return !!(sample && sample.tagName && /YTM-MENU|YT-LIST-ITEM|MENU-ITEM/i.test(sample.tagName));
+  }
 
-    const item = document.createElement("button");
+  function buildQueueMenuItem(info, sample) {
+    const item = document.createElement(menuItemLooksLikeYouTube(sample) ? sample.tagName.toLowerCase() : "button");
     item.id = "youview-menu-queue";
-    item.type = "button";
-    item.textContent = "Ajouter à la file";
+    item.setAttribute("role", "menuitem");
+    item.setAttribute("aria-label", "Ajouter à la file");
+    item.setAttribute("title", "Ajouter à la file");
+    item.className = (sample && sample.className) || "youview-menu-queue-item";
+    // Inline colors beat YT sheet themes that inherit white ink on light bg.
+    item.style.cssText = "display:block;width:100%;border:0;background:transparent;color:#0f0f0f;text-align:left;padding:0;margin:0;";
+    item.innerHTML =
+      '<div class="youview-menu-queue-row" style="display:flex;align-items:center;gap:18px;padding:12px 16px;min-height:48px;color:#0f0f0f;">' +
+      '<span class="youview-menu-queue-icon" aria-hidden="true" style="color:#0f0f0f;">' +
+      '<svg viewBox="0 0 24 24" width="24" height="24">' +
+      '<path fill="currentColor" d="M3 6h14v2H3V6zm0 5h14v2H3v-2zm0 5h10v2H3v-2zm14 0v-4h-2v2h-2v2h2v2h2v-2h2v-2h-2z"/>' +
+      "</svg></span>" +
+      '<span class="youview-menu-queue-label" style="color:#0f0f0f;font-size:14px;font-weight:500;">Ajouter à la file</span>' +
+      "</div>";
     item.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       const payload = queuePayload(info);
       if (payload) send(payload);
-      // Close the sheet if possible.
       const scrim = document.querySelector("ytw-scrim, .ytWebScrimHost");
       if (scrim) {
         try { scrim.click(); } catch (_) {}
       }
     });
+    return item;
+  }
 
-    const firstItem = host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item");
-    if (firstItem && firstItem.parentNode) {
-      firstItem.parentNode.insertBefore(item, firstItem);
+  function ensureMenuQueueItem() {
+    const existing = document.getElementById("youview-menu-queue");
+    if (existing) existing.remove();
+    const host = findOpenMenuHost();
+    if (!host) return false;
+    const info = lastMenuVideo;
+    if (!info || !info.videoId) return false;
+    // Do not offer "add to queue" for the video that is already playing.
+    const playingId = videoIdFromLocation();
+    if (playingId && info.videoId === playingId) return false;
+
+    const sample = host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem']");
+    const item = buildQueueMenuItem(info, sample);
+    if (sample && sample.parentNode) {
+      sample.parentNode.insertBefore(item, sample);
     } else {
       host.insertBefore(item, host.firstChild);
     }
@@ -469,7 +525,21 @@
     }
   }
 
+  function isYoutubeFullscreen() {
+    if (document.fullscreenElement) return true;
+    const player = firstMatch(selectors && selectors.player);
+    if (!player) return false;
+    try {
+      if (player.classList && (
+        player.classList.contains("ytp-fullscreen") ||
+        player.classList.contains("ytp-fullscreen-window")
+      )) return true;
+    } catch (_) {}
+    return false;
+  }
+
   function requestPlayerFullscreen() {
+    if (isYoutubeFullscreen()) return true;
     const video = videoEl();
     const player = firstMatch(selectors && selectors.player);
     const targets = [player, video].filter(Boolean);
@@ -493,24 +563,53 @@
     } catch (_) {}
   }
 
-  function setUiMode(mode) {
+  function setUiMode(mode, opts) {
+    // Native may broadcast to every tab. Never restyle the browse page.
+    // Mini is a native clip/scale — do not add fill CSS that blacks the surface.
+    // Fullscreen: ask YouTube to paint FS; only hide our pull-handle via class.
+    const options = opts || {};
+    document.documentElement.classList.remove(
+      "youview-mini",
+      "youview-pip",
+      "youview-fullscreen",
+      "youview-watch",
+    );
+    if (!videoIdFromLocation()) {
+      uiMode = "expanded";
+      ensurePullHandle();
+      ensureWatchQueueButton();
+      return;
+    }
     uiMode = mode || "expanded";
-    document.documentElement.classList.toggle("youview-mini", uiMode === "mini");
-    document.documentElement.classList.toggle("youview-pip", uiMode === "pip");
-    document.documentElement.classList.toggle("youview-fullscreen", uiMode === "fullscreen");
     if (uiMode === "fullscreen") {
-      requestPlayerFullscreen();
+      document.documentElement.classList.add("youview-fullscreen");
+      const already = options.alreadyFullscreen || isYoutubeFullscreen();
+      if (options.requestYoutube !== false && !already) {
+        requestPlayerFullscreen();
+      }
+    } else if (uiMode === "pip") {
+      document.documentElement.classList.add("youview-pip");
+      if (document.fullscreenElement) exitPlayerFullscreen();
+    } else if (uiMode === "mini") {
+      document.documentElement.classList.add("youview-mini");
+      if (document.fullscreenElement) exitPlayerFullscreen();
     } else {
-      exitPlayerFullscreen();
+      if (document.fullscreenElement) exitPlayerFullscreen();
     }
     ensurePullHandle();
     ensureWatchQueueButton();
+    reportState({ type: "videoState" });
   }
 
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
-    if (message.type === "enterFullscreen") setUiMode("fullscreen");
+    if (message.type === "enterFullscreen") {
+      setUiMode("fullscreen", {
+        requestYoutube: message.requestYoutube !== false,
+        alreadyFullscreen: !!message.alreadyFullscreen,
+      });
+    }
     if (message.type === "exitFullscreen") setUiMode("expanded");
     if (message.type === "focusCommentSearch") {
       openComments();
@@ -575,7 +674,6 @@
     openComments,
     ensureCommentSearch,
     filterComments,
-    ensureWatchQueueButton,
     ensureMenuQueueItem,
     hidePivotBar,
     requestPlayerFullscreen,
@@ -596,7 +694,6 @@
           if (!node) return true;
           return getComputedStyle(node).display === "none";
         })(),
-        hasWatchQueueButton: !!document.getElementById("youview-watch-queue"),
         hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
         hasPullHandle: !!document.getElementById("youview-pull-handle"),
         commentCount: commentNodes().length,

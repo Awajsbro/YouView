@@ -20,6 +20,8 @@
         android:layout_width="0dp"
         android:layout_height="0dp"
         android:background="@color/yt_black"
+        android:clipChildren="true"
+        android:clipToPadding="true"
         android:visibility="gone"
         app:layout_constraintBottom_toTopOf="@id/bottomBar"
         app:layout_constraintEnd_toEndOf="parent"
@@ -31,43 +33,7 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
-        <LinearLayout
-            android:id="@+id/playerActions"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top"
-            android:layout_marginTop="28dp"
-            android:background="#CC0F0F0F"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:padding="8dp">
-
-            <Button
-                android:id="@+id/btnAddQueue"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="@string/player_add_queue"
-                android:textAllCaps="false" />
-
-            <Button
-                android:id="@+id/btnOpenQueue"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="@string/player_open_queue"
-                android:textAllCaps="false" />
-
-            <Button
-                android:id="@+id/btnCommentSearch"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="@string/player_search_comments"
-                android:textAllCaps="false" />
-        </LinearLayout>
-
-        <!-- Above playerActions so pull-down works even when GeckoView eats touches. -->
+        <!-- Thin native pull-down hit target above the GeckoView. Hidden in fullscreen. -->
         <View
             android:id="@+id/playerDragHandle"
             android:layout_width="match_parent"
@@ -78,14 +44,17 @@
             android:elevation="8dp"
             android:visibility="gone" />
 
+        <!-- Sits to the right of the docked 16:9 playerView in mini mode. -->
         <LinearLayout
             android:id="@+id/miniChrome"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:layout_gravity="end"
+            android:background="@color/yt_surface"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="88dp"
-            android:paddingEnd="8dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="4dp"
             android:visibility="gone">
 
             <TextView
@@ -97,6 +66,14 @@
                 android:maxLines="2"
                 android:textColor="@color/yt_text"
                 android:textSize="13sp" />
+
+            <ImageButton
+                android:id="@+id/btnMiniPlay"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/notification_playing"
+                android:src="@android:drawable/ic_media_pause" />
 
             <ImageButton
                 android:id="@+id/btnMiniClose"
@@ -136,12 +113,14 @@
                 android:textSize="18sp"
                 android:textStyle="bold" />
 
-            <Button
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnClearQueue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="@string/queue_clear"
-                android:textAllCaps="false" />
+                android:textAllCaps="false"
+                android:textColor="@android:color/white"
+                app:backgroundTint="@color/yt_red" />
         </LinearLayout>
 
         <TextView
