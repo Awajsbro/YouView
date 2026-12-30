@@ -11,6 +11,7 @@
     <string name="player_add_queue">Ajouter à la file</string>
     <string name="player_open_queue">File de lecture</string>
     <string name="player_search_comments">Commentaires</string>
+    <string name="player_pull_down">Glisser vers le bas pour réduire le lecteur</string>
     <string name="queue_title">File de lecture</string>
     <string name="queue_empty">Aucune vidéo dans la file. Ouvrez une vidéo puis touchez « Ajouter à la file ».</string>
     <string name="queue_clear">Vider</string>

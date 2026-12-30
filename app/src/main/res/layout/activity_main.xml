@@ -35,6 +35,8 @@
             android:id="@+id/playerActions"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_gravity="top"
+            android:layout_marginTop="28dp"
             android:background="#CC0F0F0F"
             android:gravity="center_vertical"
             android:orientation="horizontal"
@@ -64,6 +66,17 @@
                 android:text="@string/player_search_comments"
                 android:textAllCaps="false" />
         </LinearLayout>
+
+        <!-- Above playerActions so pull-down works even when GeckoView eats touches. -->
+        <View
+            android:id="@+id/playerDragHandle"
+            android:layout_width="match_parent"
+            android:layout_height="28dp"
+            android:layout_gravity="top"
+            android:background="#66000000"
+            android:contentDescription="@string/player_pull_down"
+            android:elevation="8dp"
+            android:visibility="gone" />
 
         <LinearLayout
             android:id="@+id/miniChrome"

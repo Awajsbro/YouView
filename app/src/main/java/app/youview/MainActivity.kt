@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageButton
@@ -39,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var playerView: GeckoView
     private lateinit var playerHost: View
     private lateinit var playerActions: View
+    private lateinit var playerDragHandle: View
     private lateinit var miniChrome: View
     private lateinit var miniTitle: TextView
     private lateinit var bottomBar: BottomNavigationView
@@ -48,6 +50,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var queueAdapter: QueueAdapter
     private lateinit var updateChecker: UpdateChecker
 
+    /**
+     * Two GeckoSessions: [browseSession] keeps Accueil / Abonnements / Historique /
+     * search results while [playerSession] loads the watch page. Pull-down docks
+     * the player and reveals the untouched browse session — no history.back().
+     */
     private lateinit var browseSession: GeckoSession
     private lateinit var playerSession: GeckoSession
     private var popupSession: GeckoSession? = null
@@ -62,6 +69,8 @@ class MainActivity : AppCompatActivity() {
     private var playerCanGoBack = false
     private var geckoMedia: MediaSession? = null
     private var helperPort: WebExtension.Port? = null
+    private var dragStartY = 0f
+    private var dragArmed = false
 
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -95,6 +104,7 @@ class MainActivity : AppCompatActivity() {
         playerView = findViewById(R.id.playerView)
         playerHost = findViewById(R.id.playerHost)
         playerActions = findViewById(R.id.playerActions)
+        playerDragHandle = findViewById(R.id.playerDragHandle)
         miniChrome = findViewById(R.id.miniChrome)
         miniTitle = findViewById(R.id.miniTitle)
         bottomBar = findViewById(R.id.bottomBar)
@@ -233,7 +243,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
-                if (fullScreen) enterFullscreen() else if (!isLandscape()) exitFullscreen()
+                // Only the watch session drives immersive chrome; browse/Shorts fullscreen
+                // must not hide the native bottom bar.
+                if (session != playerSession) return
+                if (fullScreen) {
+                    enterFullscreen()
+                } else if (!isLandscape() && !isInPictureInPictureMode) {
+                    exitFullscreen()
+                }
             }
         }
         session.mediaSessionDelegate = object : MediaSession.Delegate {
@@ -303,6 +320,33 @@ class MainActivity : AppCompatActivity() {
         playerHost.setOnClickListener {
             if (miniPlayer) expandPlayer()
         }
+        setupPlayerDragHandle()
+    }
+
+    private fun setupPlayerDragHandle() {
+        playerDragHandle.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragArmed = playerOpen && !miniPlayer
+                    dragStartY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (dragArmed && event.rawY - dragStartY > 72f * resources.displayMetrics.density) {
+                        dragArmed = false
+                        requestCollapsePlayer()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dragged = dragArmed && event.rawY - dragStartY > 72f * resources.displayMetrics.density
+                    dragArmed = false
+                    if (dragged) requestCollapsePlayer()
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun setupQueue() {
@@ -348,9 +392,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleHelperMessage(session: GeckoSession, message: Any) {
         val json = message as? JSONObject ?: return
-        if (session != playerSession && json.optString("type") != "videoChanged") return
-        when (json.optString("type")) {
-            "collapse" -> if (playerOpen && !miniPlayer && !fullscreen) collapsePlayer()
+        val type = json.optString("type")
+        // Feed/search pages run in browseSession and may emit queue / collapse hooks.
+        val fromBrowse = session != playerSession
+        if (fromBrowse && type !in setOf("videoChanged", "addToQueue", "collapse")) return
+        when (type) {
+            "collapse" -> requestCollapsePlayer()
+            "addToQueue" -> {
+                val id = json.optString("videoId")
+                if (id.isBlank()) return
+                val title = json.optString("title").ifBlank { id }
+                val url = json.optString("url").ifBlank { UrlPolicy.watchUrl(id) }
+                val added = queueStore.add(QueueItem(id, title, url))
+                Toast.makeText(
+                    this,
+                    if (added) R.string.queue_added else R.string.queue_already,
+                    Toast.LENGTH_SHORT,
+                ).show()
+                refreshQueue()
+            }
             "ended" -> playNextFromQueue()
             "videoChanged", "videoState" -> {
                 val id = json.optString("videoId")
@@ -363,6 +423,12 @@ class MainActivity : AppCompatActivity() {
                 playing = json.optBoolean("playing", playing)
             }
         }
+    }
+
+    private fun requestCollapsePlayer() {
+        if (!playerOpen || miniPlayer) return
+        if (fullscreen) exitFullscreen()
+        collapsePlayer()
     }
 
     private fun sendHelper(session: GeckoSession, payload: JSONObject) {
@@ -381,12 +447,15 @@ class MainActivity : AppCompatActivity() {
         playerSession.setActive(true)
         applyPlayerLayout()
         bindHelper(playerSession)
+        // Enter immersive fullscreen immediately when already landscape.
+        applyOrientation(resources.configuration)
     }
 
     private fun collapsePlayer() {
         if (!playerOpen) return
         miniPlayer = true
         fullscreen = false
+        showSystemBars()
         applyPlayerLayout()
         sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "mini"))
     }
@@ -405,6 +474,7 @@ class MainActivity : AppCompatActivity() {
         miniPlayer = false
         playing = false
         fullscreen = false
+        showSystemBars()
         playerSession.loadUri("about:blank")
         applyPlayerLayout()
         stopService(Intent(this, PlaybackService::class.java))
@@ -414,33 +484,51 @@ class MainActivity : AppCompatActivity() {
         val params = playerHost.layoutParams as ConstraintLayout.LayoutParams
         if (!playerOpen) {
             playerHost.visibility = View.GONE
+            playerDragHandle.visibility = View.GONE
             browseView.visibility = View.VISIBLE
             bottomBar.visibility = View.VISIBLE
+            miniChrome.visibility = View.GONE
+            playerActions.visibility = View.GONE
             return
         }
         playerHost.visibility = View.VISIBLE
-        if (miniPlayer) {
+        if (fullscreen) {
+            // Immersive: hide custom chrome for both manual and landscape fullscreen.
+            browseView.visibility = View.GONE
+            bottomBar.visibility = View.GONE
+            queuePanel.visibility = View.GONE
+            playerActions.visibility = View.GONE
+            miniChrome.visibility = View.GONE
+            playerDragHandle.visibility = View.GONE
+            params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
+            params.height = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
+            params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
+            params.bottomToTop = ConstraintLayout.LayoutParams.UNSET
+            params.bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
+            playerHost.bringToFront()
+        } else if (miniPlayer) {
             browseView.visibility = View.VISIBLE
             bottomBar.visibility = View.VISIBLE
             playerActions.visibility = View.GONE
             miniChrome.visibility = View.VISIBLE
+            playerDragHandle.visibility = View.GONE
             params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
             params.height = (72 * resources.displayMetrics.density).toInt()
-            params.bottomToTop = R.id.bottomBar
             params.topToTop = ConstraintLayout.LayoutParams.UNSET
+            params.bottomToTop = R.id.bottomBar
             params.bottomToBottom = ConstraintLayout.LayoutParams.UNSET
             miniTitle.text = currentTitle
         } else {
-            browseView.visibility = if (fullscreen) View.GONE else View.GONE
-            bottomBar.visibility = if (fullscreen) View.GONE else View.GONE
-            playerActions.visibility = if (fullscreen) View.GONE else View.VISIBLE
+            browseView.visibility = View.GONE
+            bottomBar.visibility = View.VISIBLE
+            playerActions.visibility = View.VISIBLE
             miniChrome.visibility = View.GONE
+            playerDragHandle.visibility = View.VISIBLE
             params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
             params.height = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
             params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
-            params.bottomToTop = if (fullscreen) ConstraintLayout.LayoutParams.UNSET else R.id.bottomBar
-            params.bottomToBottom = if (fullscreen) ConstraintLayout.LayoutParams.PARENT_ID else ConstraintLayout.LayoutParams.UNSET
-            browseView.visibility = View.GONE
+            params.bottomToTop = R.id.bottomBar
+            params.bottomToBottom = ConstraintLayout.LayoutParams.UNSET
         }
         playerHost.layoutParams = params
     }
@@ -499,12 +587,16 @@ class MainActivity : AppCompatActivity() {
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "pip"))
         } else if (playerOpen) {
             fullscreen = false
+            showSystemBars()
             applyPlayerLayout()
+            applyOrientation(newConfig)
         }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        // Orientation is delivered here (configChanges includes orientation|screenSize).
+        // Reverse portrait reports ORIENTATION_PORTRAIT and correctly leaves fullscreen.
         applyOrientation(newConfig)
     }
 
@@ -520,24 +612,42 @@ class MainActivity : AppCompatActivity() {
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    private fun enterFullscreen() {
-        fullscreen = true
-        miniPlayer = false
+    private fun hideSystemBars() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, window.decorView).hide(WindowInsetsCompat.Type.systemBars())
-        applyPlayerLayout()
-        sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "fullscreen"))
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
-    private fun exitFullscreen() {
-        fullscreen = false
+    private fun showSystemBars() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, true)
         WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun enterFullscreen() {
+        if (!playerOpen) return
+        fullscreen = true
+        miniPlayer = false
+        hideSystemBars()
+        applyPlayerLayout()
+        // Prefer the privileged helper path (CSS fill + fullscreen button / requestFullscreen).
+        sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "fullscreen"))
+        sendHelper(playerSession, JSONObject().put("type", "enterFullscreen"))
+    }
+
+    private fun exitFullscreen() {
+        val wasFullscreen = fullscreen
+        fullscreen = false
+        showSystemBars()
         try { playerSession.exitFullScreen() } catch (_: Exception) {}
         applyPlayerLayout()
-        sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
+        if (wasFullscreen || playerOpen) {
+            sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
+            sendHelper(playerSession, JSONObject().put("type", "exitFullscreen"))
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
