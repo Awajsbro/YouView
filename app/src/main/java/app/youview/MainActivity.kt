@@ -81,6 +81,12 @@ class MainActivity : AppCompatActivity() {
     private var suppressFullscreenUntilElapsed = 0L
     /** True after we captured a portrait watch-page video rect suitable for mini crop. */
     private var hasStableMiniCrop = false
+    /**
+     * Sensor landscape / PiP: fit the watch-page video with the same native
+     * scale/clip as mini. DOM fullscreen needs a user gesture and fails here.
+     * Manual YouTube FS (fromGecko) leaves this false so YT paints itself.
+     */
+    private var nativeVideoFit = false
     private var playing = false
     private var currentVideoId: String? = null
     private var currentTitle: String = ""
@@ -361,7 +367,21 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
                 if (session != playerSession) return
-                Log.i(TAG, "mediaSession pause mini=$miniPlayer diag=$lastVideoDiag")
+                Log.i(
+                    TAG,
+                    "mediaSession pause mini=$miniPlayer pip=${isInPictureInPictureMode} diag=$lastVideoDiag",
+                )
+                // Home→PiP often pauses the media session; keep playback going.
+                if (isInPictureInPictureMode) {
+                    playing = true
+                    try {
+                        mediaSession.play()
+                    } catch (_: Exception) {
+                    }
+                    sendHelper(playerSession, JSONObject().put("type", "play"))
+                    startPlaybackService()
+                    return
+                }
                 playing = false
                 updateMiniPlayButton()
                 startPlaybackService()
@@ -564,6 +584,7 @@ class MainActivity : AppCompatActivity() {
                 rememberVideoDiag(json)
                 Log.i(TAG, "playerState playing=$playing mini=$miniPlayer id=$currentVideoId $lastVideoDiag")
                 if (miniPlayer) scheduleMiniTransform()
+                else if (nativeVideoFit && fullscreen) scheduleVideoFitTransform()
             }
         }
     }
@@ -713,6 +734,7 @@ class MainActivity : AppCompatActivity() {
         suppressFullscreenUntilElapsed = android.os.SystemClock.elapsedRealtime() + 1500L
         if (fullscreen) {
             fullscreen = false
+            nativeVideoFit = false
             fullscreenReachedLandscape = false
             holdPortraitFullscreen = false
             showSystemBars()
@@ -747,6 +769,7 @@ class MainActivity : AppCompatActivity() {
         geckoFullscreen = false
         fullscreenReachedLandscape = false
         holdPortraitFullscreen = false
+        nativeVideoFit = false
         suppressFullscreenUntilElapsed = 0L
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         showSystemBars()
@@ -776,12 +799,30 @@ class MainActivity : AppCompatActivity() {
             queuePanel.visibility = View.GONE
             miniChrome.visibility = View.GONE
             playerDragHandle.visibility = View.GONE
-            resetPlayerViewLayout()
             params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
             params.height = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
             params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
             params.bottomToTop = ConstraintLayout.LayoutParams.UNSET
             params.bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
+            if (nativeVideoFit) {
+                // Same trick as mini: keep the watch GeckoView at expanded size and
+                // scale/clip the video rect into the immersive host (no DOM FS).
+                if (playerView.width > 0 && expandedPlayerW <= 0) {
+                    expandedPlayerW = playerView.width
+                    expandedPlayerH = playerView.height
+                }
+                val keepW = if (expandedPlayerW > 0) expandedPlayerW else ViewGroup.LayoutParams.MATCH_PARENT
+                val keepH = if (expandedPlayerH > 0) expandedPlayerH else ViewGroup.LayoutParams.MATCH_PARENT
+                val pvLp = (playerView.layoutParams as? FrameLayout.LayoutParams)
+                    ?: FrameLayout.LayoutParams(keepW, keepH)
+                pvLp.width = keepW
+                pvLp.height = keepH
+                pvLp.gravity = Gravity.TOP or Gravity.START
+                playerView.layoutParams = pvLp
+                scheduleVideoFitTransform()
+            } else {
+                resetPlayerViewLayout()
+            }
             playerHost.bringToFront()
         } else if (miniPlayer) {
             browseView.visibility = View.VISIBLE
@@ -866,13 +907,18 @@ class MainActivity : AppCompatActivity() {
         playerHost.postDelayed({ applyMiniTransform() }, 900L)
     }
 
-    private fun applyMiniTransform() {
-        if (!miniPlayer || !playerOpen) return
-        val hostH = playerHost.height.takeIf { it > 0 } ?: return
+    private fun scheduleVideoFitTransform() {
+        if (!nativeVideoFit || !fullscreen || !playerOpen) return
+        playerHost.post { applyVideoFitTransform() }
+        playerHost.postDelayed({ applyVideoFitTransform() }, 120L)
+        playerHost.postDelayed({ applyVideoFitTransform() }, 400L)
+        playerHost.postDelayed({ applyVideoFitTransform() }, 900L)
+    }
+
+    private fun videoCropCss(): FloatArray {
+        // left, top, w, h, innerW, innerH
         val viewW = (if (expandedPlayerW > 0) expandedPlayerW else playerView.width).toFloat()
         val viewH = (if (expandedPlayerH > 0) expandedPlayerH else playerView.height).toFloat()
-        if (viewW <= 1f || viewH <= 1f) return
-        // Prefer the last stable portrait crop; otherwise assume a top-aligned 16:9 strip.
         val innerW = when {
             hasStableMiniCrop && videoInnerW > 1f -> videoInnerW
             else -> viewW
@@ -891,6 +937,22 @@ class MainActivity : AppCompatActivity() {
             hasStableMiniCrop && videoCssH > 1f -> videoCssH
             else -> cssW * 9f / 16f
         }
+        return floatArrayOf(cssLeft, cssTop, cssW, cssH, innerW, innerH, viewW, viewH)
+    }
+
+    private fun applyMiniTransform() {
+        if (!miniPlayer || !playerOpen) return
+        val hostH = playerHost.height.takeIf { it > 0 } ?: return
+        val crop = videoCropCss()
+        val cssLeft = crop[0]
+        val cssTop = crop[1]
+        val cssW = crop[2]
+        val cssH = crop[3]
+        val innerW = crop[4]
+        val innerH = crop[5]
+        val viewW = crop[6]
+        val viewH = crop[7]
+        if (viewW <= 1f || viewH <= 1f) return
         val leftPx = cssLeft * (viewW / innerW)
         val topPx = cssTop * (viewH / innerH)
         val videoPxH = (cssH * (viewH / innerH)).coerceAtLeast(1f)
@@ -916,6 +978,44 @@ class MainActivity : AppCompatActivity() {
             TAG,
             "miniTransform scale=$scale strip=$stripW hostH=$hostH stable=$hasStableMiniCrop " +
                 "video=${cssW}x$cssH@$cssLeft,$cssTop $lastVideoDiag",
+        )
+    }
+
+    private fun applyVideoFitTransform() {
+        if (!nativeVideoFit || !fullscreen || !playerOpen || miniPlayer) return
+        val hostW = playerHost.width.takeIf { it > 0 } ?: return
+        val hostH = playerHost.height.takeIf { it > 0 } ?: return
+        val crop = videoCropCss()
+        val cssLeft = crop[0]
+        val cssTop = crop[1]
+        val cssW = crop[2]
+        val cssH = crop[3]
+        val innerW = crop[4]
+        val innerH = crop[5]
+        val viewW = crop[6]
+        val viewH = crop[7]
+        if (viewW <= 1f || viewH <= 1f) return
+        val leftPx = cssLeft * (viewW / innerW)
+        val topPx = cssTop * (viewH / innerH)
+        val videoPxW = (cssW * (viewW / innerW)).coerceAtLeast(1f)
+        val videoPxH = (cssH * (viewH / innerH)).coerceAtLeast(1f)
+        // PiP: fill the window (cover). Sensor landscape: show the full video centered (contain).
+        val cover = isInPictureInPictureMode
+        val scale = if (cover) {
+            maxOf(hostW / videoPxW, hostH / videoPxH)
+        } else {
+            minOf(hostW / videoPxW, hostH / videoPxH)
+        }
+        playerView.pivotX = 0f
+        playerView.pivotY = 0f
+        playerView.scaleX = scale
+        playerView.scaleY = scale
+        playerView.translationX = (hostW - videoPxW * scale) / 2f - leftPx * scale
+        playerView.translationY = (hostH - videoPxH * scale) / 2f - topPx * scale
+        Log.i(
+            TAG,
+            "videoFit cover=$cover scale=$scale host=${hostW}x$hostH " +
+                "video=${cssW}x$cssH@$cssLeft,$cssTop stable=$hasStableMiniCrop $lastVideoDiag",
         )
     }
 
@@ -957,6 +1057,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterPip() {
         if (Build.VERSION.SDK_INT < 26) return
+        // Capture expanded size before the system shrinks the activity.
+        if (playerView.width > 0) {
+            expandedPlayerW = playerView.width
+            expandedPlayerH = playerView.height
+        }
         val params = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
             .build()
@@ -968,15 +1073,24 @@ class MainActivity : AppCompatActivity() {
         if (isInPictureInPictureMode) {
             miniPlayer = false
             fullscreen = true
+            nativeVideoFit = true
             applyPlayerLayout()
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "pip"))
+            // Ensure playback continues after the Home-triggered pause race.
+            playing = true
+            geckoMedia?.play()
+            sendHelper(playerSession, JSONObject().put("type", "play"))
+            startPlaybackService()
+            scheduleVideoFitTransform()
         } else if (playerOpen) {
             fullscreen = false
+            nativeVideoFit = false
             fullscreenReachedLandscape = false
             holdPortraitFullscreen = false
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             showSystemBars()
             applyPlayerLayout()
+            sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
             applyOrientation(newConfig)
         }
     }
@@ -999,6 +1113,7 @@ class MainActivity : AppCompatActivity() {
             ) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             }
+            if (nativeVideoFit) scheduleVideoFitTransform()
         }
         if (
             !fullscreen &&
@@ -1044,21 +1159,36 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val already = fullscreen
+        // Sensor rotation cannot satisfy DOM fullscreen's user-gesture requirement.
+        // Fit the video with the native scale/clip used for mini instead.
+        val sensorNative = !fromGecko && isLandscape() && !geckoFullscreen
         Log.i(
             TAG,
             "enterFullscreen requestYoutube=$requestYoutube fromGecko=$fromGecko " +
-                "already=$already landscape=${isLandscape()} horizontal=${horizontalVideo()} diag=$lastVideoDiag",
+                "sensorNative=$sensorNative already=$already landscape=${isLandscape()} " +
+                "horizontal=${horizontalVideo()} diag=$lastVideoDiag",
         )
         fullscreen = true
         miniPlayer = false
-        if (isLandscape()) {
-            // Sensor path: allow rotate-back to portrait to exit.
+        if (fromGecko) {
+            // Manual YouTube FS paints the video; do not apply native fit.
+            nativeVideoFit = false
+            holdPortraitFullscreen = true
+            if (!already) fullscreenReachedLandscape = false
+            if (horizontalVideo() && !isLandscape()) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+        } else if (sensorNative || isLandscape()) {
+            nativeVideoFit = true
             fullscreenReachedLandscape = true
             holdPortraitFullscreen = false
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            if (playerView.width > 0 && expandedPlayerW <= 0) {
+                expandedPlayerW = playerView.width
+                expandedPlayerH = playerView.height
+            }
         } else {
-            // Button path from portrait: force + keep landscape lock so we do not
-            // unlock→sensor-portrait→auto-exit within ~1s.
+            nativeVideoFit = false
             holdPortraitFullscreen = true
             if (!already) fullscreenReachedLandscape = false
             if (horizontalVideo()) {
@@ -1068,36 +1198,22 @@ class MainActivity : AppCompatActivity() {
         hideSystemBars()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
-        // Tell the helper to hide the pull-handle. Only click YT FS when needed —
-        // re-clicking while already fullscreen toggles it off (sensor path bug).
-        val wantYoutube = requestYoutube && !geckoFullscreen && !fromGecko
+        // Hide pull-handle only. Never request YouTube FS for sensor (gesture fails).
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "enterFullscreen")
-                .put("requestYoutube", wantYoutube)
+                .put("requestYoutube", fromGecko.not() && requestYoutube && !geckoFullscreen && !nativeVideoFit)
                 .put("alreadyFullscreen", fromGecko || geckoFullscreen),
         )
-        // Sensor landscape sometimes misses the first FS click; retry once.
-        if (wantYoutube && isLandscape()) {
-            playerHost.postDelayed({
-                if (fullscreen && !geckoFullscreen && !miniPlayer) {
-                    sendHelper(
-                        playerSession,
-                        JSONObject()
-                            .put("type", "enterFullscreen")
-                            .put("requestYoutube", true)
-                            .put("alreadyFullscreen", false),
-                    )
-                }
-            }, 600L)
-        }
+        if (nativeVideoFit) scheduleVideoFitTransform()
     }
 
     private fun exitFullscreen() {
         val wasFullscreen = fullscreen
         Log.i(TAG, "exitFullscreen was=$wasFullscreen geckoFs=$geckoFullscreen landscape=${isLandscape()}")
         fullscreen = false
+        nativeVideoFit = false
         fullscreenReachedLandscape = false
         holdPortraitFullscreen = false
         // Force portrait chrome when leaving FS so YT's exit button cannot leave us
