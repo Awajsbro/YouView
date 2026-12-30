@@ -27,7 +27,10 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          # Google removed the legacy "tools" package; v3 still requests it by default.
+          packages: platform-tools
 
       - name: Install Android packages
         run: |
@@ -92,7 +95,10 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          # Google removed the legacy "tools" package; v3 still requests it by default.
+          packages: platform-tools
 
       - name: Install Android packages
         run: |
