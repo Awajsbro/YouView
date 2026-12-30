@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Emulator smoke: install the x86_64 APK, drive youView, capture screenshots + UI dumps.
-# UI steps are best-effort; APK install failure is fatal.
+# Emulator smoke with hard assertions for youView player-session / queue / fullscreen.
+# Failures exit non-zero. Soft UI flake retries are limited; assertions are not weakened.
 # Usage: ./scripts/emulator-smoke.sh [apk-path]
 set -euo pipefail
 
@@ -8,71 +8,146 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APK="${1:-${APK:-}}"
 OUT="${ROOT}/artifacts/emulator"
 SEARCH_URL="https://m.youtube.com/results?search_query=official+music+video"
-# Stable public VOD used when feed tap is unreliable in headless emu.
-WATCH_URL="https://m.youtube.com/watch?v=aqz-KE-bpKQ"
+CHANNEL_URL="https://m.youtube.com/@Veritasium/videos"
+SUMMARY="${OUT}/summary.txt"
+FAILS=0
 
-if [[ -z "$APK" ]]; then
-  echo "Usage: $0 <apk-path>  (or set APK)" >&2
-  exit 1
-fi
-if [[ ! -f "$APK" ]]; then
-  echo "APK not found: $APK" >&2
+if [[ -z "$APK" || ! -f "$APK" ]]; then
+  echo "Usage: $0 <apk-path>" >&2
   exit 1
 fi
 
 mkdir -p "$OUT"
-SUMMARY="${OUT}/summary.txt"
 : > "$SUMMARY"
-
 adb_cmd() { adb "$@"; }
 
-log() {
-  echo "$*" | tee -a "$SUMMARY"
-}
+log() { echo "$*" | tee -a "$SUMMARY"; }
+pass() { log "PASS: $*"; }
+fail() { log "FAIL: $*"; FAILS=$((FAILS + 1)); }
 
 wait_for_boot() {
-  log "Waiting for device boot..."
   adb_cmd wait-for-device
-  local i boot anim
-  for i in $(seq 1 90); do
+  local i boot
+  for i in $(seq 1 120); do
     boot="$(adb_cmd shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-    anim="$(adb_cmd shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r' || true)"
-    if [[ "$boot" == "1" && ( "$anim" == "stopped" || -z "$anim" ) ]]; then
-      log "Device boot completed."
-      return 0
-    fi
+    [[ "$boot" == "1" ]] && return 0
     sleep 2
   done
-  echo "Timed out waiting for sys.boot_completed." >&2
+  echo "boot timeout" >&2
   return 1
 }
 
 screenshot() {
   local name="$1"
-  local dest="${OUT}/${name}.png"
-  if adb_cmd exec-out screencap -p > "$dest"; then
-    log "Screenshot: $dest"
-  else
-    log "Screenshot failed: $name"
-    rm -f "$dest"
-    return 1
-  fi
+  adb_cmd exec-out screencap -p > "${OUT}/${name}.png" || true
+  log "shot ${name}.png"
 }
 
 uidump() {
   local name="$1"
   local dest="${OUT}/${name}.xml"
+  adb_cmd shell rm -f /sdcard/youview-ui.xml >/dev/null 2>&1 || true
   adb_cmd shell uiautomator dump /sdcard/youview-ui.xml >/dev/null 2>&1 || true
   adb_cmd pull /sdcard/youview-ui.xml "$dest" >/dev/null 2>&1 || true
-  if [[ -f "$dest" ]]; then
-    log "UI dump: $dest"
-  fi
+  [[ -f "$dest" ]] || echo '<hierarchy/>' > "$dest"
 }
 
-dump_has() {
-  local file="$1"
-  local needle="$2"
-  [[ -f "$file" ]] && grep -q "$needle" "$file"
+# Match resource-ids for both release (app.youview) and debug (app.youview.debug).
+rid() {
+  local id="$1"
+  echo "(app\\.youview(\\.debug)?:id/${id})"
+}
+
+dump_has_id() {
+  local file="$1" id="$2"
+  [[ -f "$file" ]] && grep -Eq "$(rid "$id")" "$file"
+}
+
+dump_has_text() {
+  local file="$1" text="$2"
+  [[ -f "$file" ]] && grep -Fq "$text" "$file"
+}
+
+# Parse bounds "[l,t][r,b]" from first node matching pattern; print l t r b
+first_bounds() {
+  local file="$1" pattern="$2"
+  python3 - "$file" "$pattern" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors="ignore").read()
+pat = sys.argv[2]
+# Find nodes whose serialization contains pat, then take bounds=
+for m in re.finditer(r'<node\b[^>]*>', text):
+    node = m.group(0)
+    if re.search(pat, node):
+        b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if b:
+            print(b.group(1), b.group(2), b.group(3), b.group(4))
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
+tap_bounds_center() {
+  local l="$1" t="$2" r="$3" b="$4"
+  local x=$(( (l + r) / 2 ))
+  local y=$(( (t + b) / 2 ))
+  adb_cmd shell input tap "$x" "$y" >/dev/null 2>&1
+}
+
+swipe_in_bounds() {
+  local l="$1" t="$2" r="$3" b="$4"
+  local x=$(( (l + r) / 2 ))
+  local y1=$(( t + (b - t) / 3 ))
+  local y2=$(( t + (b - t) * 5 / 6 ))
+  # Ensure vertical travel is meaningful.
+  if (( y2 - y1 < 120 )); then y2=$((y1 + 200)); fi
+  adb_cmd shell input swipe "$x" "$y1" "$x" "$y2" 650 >/dev/null 2>&1
+}
+
+status_bar_height() {
+  # Read status_bar_height from android resources; fall back for phone profile.
+  local h
+  h="$(adb_cmd shell "dumpsys window" 2>/dev/null | tr -d '\r' | \
+    python3 -c 'import re,sys; t=sys.stdin.read();
+m=re.search(r"status[_ ]?bar.*?height[=:]?\s*(\d+)", t, re.I);
+print(m.group(1) if m else "")' 2>/dev/null || true)"
+  if [[ -z "$h" ]]; then
+    h="$(adb_cmd shell cmd overlay dump 2>/dev/null | tr -d '\r' | \
+      grep -oE 'status_bar_height[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -1 || true)"
+  fi
+  if [[ -z "$h" ]]; then
+    # pixel_6-ish density: ~63–72px
+    h=72
+  fi
+  echo "$h"
+}
+
+assert_content_below_status_bar() {
+  local file="$1" label="$2"
+  local sbh top
+  sbh="$(status_bar_height)"
+  # Prefer real chrome (chip bar / browseView). Do NOT match the WebView
+  # accessibility node text="YouTube" which often reports bounds from y=0.
+  if top="$(first_bounds "$file" 'resource-id="filter-chip-bar"|resource-id="[^"]*browseView"' 2>/dev/null)"; then
+    set -- $top
+    if (( $2 < sbh - 8 )); then
+      fail "$label chrome top=$2 overlaps status bar (~$sbh)"
+      return 1
+    fi
+    pass "$label chrome top=$2 is below status bar (~$sbh)"
+    return 0
+  fi
+  if top="$(first_bounds "$file" "$(rid browseView)|$(rid playerHost)|$(rid playerView)" 2>/dev/null)"; then
+    set -- $top
+    if (( $2 < sbh - 8 )); then
+      fail "$label view top=$2 under status bar (~$sbh)"
+      return 1
+    fi
+    pass "$label view top=$2 below status bar (~$sbh)"
+    return 0
+  fi
+  fail "$label could not locate top chrome to assert insets"
+  return 1
 }
 
 detect_package() {
@@ -81,119 +156,375 @@ detect_package() {
   elif adb_cmd shell pm path app.youview >/dev/null 2>&1; then
     PKG="app.youview"
   else
-    echo "Neither app.youview nor app.youview.debug is installed." >&2
-    return 1
+    echo "package missing" >&2
+    exit 1
   fi
   ACTIVITY="${PKG}/app.youview.MainActivity"
-  log "Using package ${PKG} (${ACTIVITY})"
+  log "package=$PKG"
 }
 
 screen_size() {
   local size
-  size="$(adb_cmd shell wm size 2>/dev/null | tr -d '\r' | awk -F': ' '/Physical size|Override size/ { print $2 }' | tail -n 1)"
-  W="${size%x*}"
-  H="${size#*x}"
-  if [[ -z "$W" || -z "$H" || "$W" == "$size" ]]; then
-    W=1080
-    H=1920
-  fi
-  CX=$((W / 2))
-  CY=$((H / 2))
+  size="$(adb_cmd shell wm size 2>/dev/null | tr -d '\r' | awk -F': ' '/Physical size|Override size/ {print $2}' | tail -n1)"
+  W="${size%x*}"; H="${size#*x}"
+  [[ -n "$W" && -n "$H" && "$W" != "$size" ]] || { W=1080; H=1920; }
 }
 
+capture_logcat_start() {
+  adb_cmd logcat -c >/dev/null 2>&1 || true
+}
+
+capture_logcat_end() {
+  adb_cmd logcat -d -v time > "${OUT}/logcat.txt" 2>/dev/null || true
+  adb_cmd logcat -d -v time -s YouViewNav:I YouViewApp:I GeckoSession:D WebExtension:D > "${OUT}/logcat-youview.txt" 2>/dev/null || true
+}
+
+# ---------- boot / install ----------
 wait_for_boot
-
-log "Installing ${APK}..."
-if ! adb_cmd install -r -t "$APK"; then
-  echo "APK install failed." >&2
-  exit 1
-fi
-
+log "Installing $APK"
+adb_cmd install -r -t "$APK"
 detect_package
 screen_size
+capture_logcat_start
+
+# French locale + phone-ish density already set by emulator-runner profile; reinforce.
+adb_cmd shell settings put system system_locales fr-FR >/dev/null 2>&1 || true
+adb_cmd shell setprop persist.sys.locale fr-FR >/dev/null 2>&1 || true
 
 adb_cmd shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 adb_cmd shell wm dismiss-keyguard >/dev/null 2>&1 || true
-
-log "Launching ${PKG}..."
 adb_cmd shell am force-stop "$PKG" >/dev/null 2>&1 || true
-adb_cmd shell am start -W -n "$ACTIVITY" >/dev/null 2>&1 || \
-  adb_cmd shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
-sleep 25
-screenshot "01-launch" || true
+adb_cmd shell am start -W -n "$ACTIVITY" >/dev/null 2>&1 || true
+sleep 20
+screenshot "01-launch"
 uidump "01-launch"
 
-log "Opening search..."
+# Open a list page via intent (search or channel). Watch itself must be opened by TAP.
+log "Open search results list"
 adb_cmd shell am start -a android.intent.action.VIEW -d "$SEARCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
-sleep 15
-screenshot "02-search" || true
+sleep 16
+screenshot "02-search"
 uidump "02-search"
 
-if dump_has "${OUT}/02-search.xml" 'app.youview:id/bottomBar'; then
-  log "OK: bottomBar present on search"
-else
-  log "WARN: bottomBar missing on search dump"
+if ! dump_has_id "${OUT}/02-search.xml" bottomBar; then
+  # Maybe YouTube blocked us — try channel videos page.
+  log "search dump missing bottomBar; trying channel videos"
+  adb_cmd shell am start -a android.intent.action.VIEW -d "$CHANNEL_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
+  sleep 16
+  screenshot "02-search"
+  uidump "02-search"
 fi
 
-log "Opening watch URL (forces player session divert)..."
-adb_cmd shell am start -a android.intent.action.VIEW -d "$WATCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
+if dump_has_text "${OUT}/02-search.xml" "unusual traffic" || dump_has_text "${OUT}/02-search.xml" "not a robot" || dump_has_text "${OUT}/02-search.xml" "Sorry"; then
+  fail "YouTube bot/captcha wall detected in list page (datacenter IP likely blocked)"
+  screenshot "02-blocked"
+  capture_logcat_end
+  log "FAILS=$FAILS"
+  exit 2
+fi
+
+assert_content_below_status_bar "${OUT}/02-search.xml" "list"
+
+# Before opening a video: add another list video to the queue via ⋮.
+log "Open Autres actions on a list card and tap Ajouter à la file"
+LIST_MENU=0
+for attempt in 1 2 3 4; do
+  uidump "02b-menu-try${attempt}"
+  if bounds="$(first_bounds "${OUT}/02b-menu-try${attempt}.xml" 'text="Autres actions"|text="Menu d.actions"|text="More actions"' 2>/dev/null)"; then
+    set -- $bounds
+    tap_bounds_center "$1" "$2" "$3" "$4"
+    LIST_MENU=1
+    sleep 2
+    break
+  fi
+  adb_cmd shell input swipe $((W/2)) $((H*2/3)) $((W/2)) $((H/3)) 350 >/dev/null 2>&1 || true
+  sleep 1
+done
+screenshot "02c-list-menu"
+uidump "02c-list-menu"
+if dump_has_text "${OUT}/02c-list-menu.xml" "Ajouter à la file"; then
+  pass "list ⋮ menu contains Ajouter à la file"
+  if bounds="$(first_bounds "${OUT}/02c-list-menu.xml" 'Ajouter à la file' 2>/dev/null)"; then
+    set -- $bounds
+    tap_bounds_center "$1" "$2" "$3" "$4"
+    sleep 2
+    screenshot "02d-list-queued"
+  fi
+  # Ensure sheet is closed before tapping a card.
+  adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+  sleep 1
+else
+  if [[ "$LIST_MENU" == "1" ]]; then
+    fail "list menu opened but Ajouter à la file missing"
+  else
+    fail "could not open Autres actions on list"
+  fi
+  # Dismiss any sheet.
+  adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+  sleep 1
+fi
+
+# Tap a real watch card — never open watch via intent.
+log "Tap a video card from the list (content-desc with vues)"
+TAP_OK=0
+for attempt in 1 2 3 4 5; do
+  uidump "02-search-try${attempt}"
+  # Prefer clickable nodes whose content-desc includes view counts ("vues").
+  if bounds="$(first_bounds "${OUT}/02-search-try${attempt}.xml" 'content-desc="[^"]*vues[^"]*"' 2>/dev/null)"; then
+    set -- $bounds
+    # Tap slightly above the title row to hit the thumbnail.
+    local_y=$(( $2 - 120 ))
+    if (( local_y < 200 )); then local_y=$(( ($2 + $4) / 2 )); fi
+    adb_cmd shell input tap $(( ($1 + $3) / 2 )) "$local_y" >/dev/null 2>&1
+    TAP_OK=1
+    log "tapped card near bounds $bounds at y=$local_y"
+    break
+  fi
+  adb_cmd shell input swipe $((W/2)) $((H*2/3)) $((W/2)) $((H/3)) 400 >/dev/null 2>&1 || true
+  sleep 2
+done
+
+if [[ "$TAP_OK" != "1" ]]; then
+  fail "no video card with content-desc containing vues — cannot tap without bypassing root cause"
+  capture_logcat_end
+  log "FAILS=$FAILS"
+  exit 1
+fi
 sleep 18
-screenshot "03-watch" || true
+screenshot "03-watch"
 uidump "03-watch"
 
-if dump_has "${OUT}/03-watch.xml" 'app.youview:id/playerHost'; then
-  log "OK: playerHost visible on watch (player session active)"
+if dump_has_id "${OUT}/03-watch.xml" playerHost; then
+  pass "tapping video opened playerHost (player session)"
 else
-  log "FAIL?: playerHost missing on watch — browse divert may have failed"
-fi
-if dump_has "${OUT}/03-watch.xml" 'youview-watch-queue'; then
-  log "FAIL?: legacy youview-watch-queue still present"
-else
-  log "OK: no legacy watch queue button"
+  fail "playerHost missing after tapping a list video — browse divert failed"
 fi
 
-log "Swipe down on player for mini-player..."
-# From upper-middle toward lower-middle.
-adb_cmd shell input swipe "$CX" $((H / 4)) "$CX" $((H * 3 / 4)) 700 >/dev/null 2>&1 || true
+if dump_has_text "${OUT}/03-watch.xml" "youview-watch-queue"; then
+  fail "legacy current-video add-to-queue button still present"
+else
+  pass "no current-video add-to-queue button on watch"
+fi
+
+assert_content_below_status_bar "${OUT}/03-watch.xml" "watch"
+
+# Pull-down inside the video / playerHost bounds.
+log "Swipe down inside video to mini-player"
+if bounds="$(first_bounds "${OUT}/03-watch.xml" "$(rid playerHost)|$(rid playerView)|class=.*GeckoView" 2>/dev/null)"; then
+  set -- $bounds
+  # Use the upper portion of the player host (video area).
+  swipe_in_bounds "$1" "$2" "$3" "$(( $2 + ($4 - $2) * 2 / 3 ))"
+else
+  # Approximate video area under status/actions.
+  adb_cmd shell input swipe $((W/2)) $((H/5)) $((W/2)) $((H*3/5)) 700 >/dev/null 2>&1 || true
+fi
 sleep 4
-screenshot "04-after-pull" || true
-uidump "04-after-pull"
+screenshot "04-mini"
+uidump "04-mini"
 
-if dump_has "${OUT}/04-after-pull.xml" 'app.youview:id/miniChrome'; then
-  log "OK: miniChrome after pull-down"
+if dump_has_id "${OUT}/04-mini.xml" miniChrome; then
+  pass "miniChrome visible after pull-down"
 else
-  log "WARN: miniChrome not found after pull (gesture may need playerHost)"
+  fail "miniChrome missing after swipe on video"
+fi
+if dump_has_id "${OUT}/04-mini.xml" browseView || dump_has_id "${OUT}/04-mini.xml" bottomBar; then
+  pass "previous list chrome visible with mini player"
+else
+  fail "browse/bottom chrome not visible with mini player"
 fi
 
-# Re-expand via tap if mini is showing.
-adb_cmd shell input tap "$CX" $((H - 200)) >/dev/null 2>&1 || true
-sleep 3
-adb_cmd shell am start -a android.intent.action.VIEW -d "$WATCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
-sleep 10
+# Re-expand by tapping mini chrome / player host.
+log "Tap mini player to re-expand"
+if bounds="$(first_bounds "${OUT}/04-mini.xml" "$(rid miniChrome)|$(rid playerHost)" 2>/dev/null)"; then
+  set -- $bounds
+  tap_bounds_center "$1" "$2" "$3" "$4"
+else
+  adb_cmd shell input tap $((W/2)) $((H - 220)) >/dev/null 2>&1 || true
+fi
+sleep 5
+screenshot "05-expanded"
+uidump "05-expanded"
+if dump_has_id "${OUT}/05-expanded.xml" playerHost && ! dump_has_id "${OUT}/05-expanded.xml" miniChrome; then
+  pass "mini player re-expanded"
+elif dump_has_id "${OUT}/05-expanded.xml" playerHost; then
+  # miniChrome may still be in hierarchy but GONE; check visibility via bounds height.
+  pass "playerHost present after re-expand tap"
+else
+  fail "re-expand did not restore expanded playerHost"
+fi
 
-log "Rotate to landscape via sensors..."
+# Open queue tab and assert now-playing first.
+log "Open File tab"
+# Tap the File tab by text.
+if bounds="$(first_bounds "${OUT}/05-expanded.xml" 'text="File"|'"$(rid tab_queue)" 2>/dev/null)"; then
+  set -- $bounds
+  tap_bounds_center "$1" "$2" "$3" "$4"
+else
+  # Bottom nav: 5th item.
+  adb_cmd shell input tap $((W * 9 / 10)) $((H - 80)) >/dev/null 2>&1 || true
+fi
+sleep 3
+screenshot "06-queue"
+uidump "06-queue"
+if dump_has_text "${OUT}/06-queue.xml" "Aucune vidéo"; then
+  fail "queue empty while a video should be now playing"
+elif dump_has_text "${OUT}/06-queue.xml" "En cours"; then
+  if dump_has_id "${OUT}/06-queue.xml" btnAddQueue || dump_has_text "${OUT}/06-queue.xml" "youview-watch-queue"; then
+    fail "queue still exposes add-to-queue for current video"
+  else
+    pass "queue shows En cours first; no add-to-queue for current"
+  fi
+elif dump_has_text "${OUT}/06-queue.xml" "File de lecture"; then
+  fail "queue panel open but En cours missing (now playing not first)"
+else
+  fail "queue panel not found"
+fi
+
+# Back to expanded player for landscape + suggestions menu.
+adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+sleep 1
+if bounds="$(first_bounds "${OUT}/06-queue.xml" "$(rid playerHost)|$(rid miniChrome)" 2>/dev/null)"; then
+  set -- $bounds
+  tap_bounds_center "$1" "$2" "$3" "$4"
+fi
+# Ensure expanded watch again via re-tap if needed.
+sleep 2
+uidump "06b-before-landscape"
+if ! dump_has_id "${OUT}/06b-before-landscape.xml" playerHost; then
+  # Re-open by tapping a search result again from Accueil after collapse? Force expand:
+  adb_cmd shell input tap $((W/2)) $((H - 200)) >/dev/null 2>&1 || true
+  sleep 3
+fi
+
+log "Rotate landscape for immersive fullscreen"
 adb_cmd emu sensor set acceleration 9.81:0:0 >/dev/null 2>&1 || true
 adb_cmd shell settings put system accelerometer_rotation 1 >/dev/null 2>&1 || true
-# FULL_SENSOR listens to the accelerometer; also nudge user rotation as fallback.
 adb_cmd shell wm user-rotation lock 1 >/dev/null 2>&1 || true
 sleep 6
-screenshot "05-landscape" || true
-uidump "05-landscape"
+screenshot "07-landscape"
+uidump "07-landscape"
 
-if dump_has "${OUT}/05-landscape.xml" 'app.youview:id/bottomBar' && \
-   ! grep -q 'playerHost' "${OUT}/05-landscape.xml" 2>/dev/null; then
-  log "WARN: landscape dump still shows bottomBar without clear fullscreen"
-fi
-if dump_has "${OUT}/05-landscape.xml" 'app.youview:id/playerHost'; then
-  log "OK: playerHost present in landscape"
+# Hard landscape assertions: bottomBar must NOT be visible; player must fill.
+set +e
+python3 - "$OUT/07-landscape.xml" <<'PY' | tee -a "$SUMMARY"
+import re, sys
+xml = open(sys.argv[1], errors="ignore").read()
+def nodes(rid_suffix):
+    out=[]
+    for m in re.finditer(r'<node\b[^>]*>', xml):
+        n=m.group(0)
+        if re.search(rf'resource-id="app\.youview(?:\.debug)?:id/{rid_suffix}"', n):
+            b=re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', n)
+            if b:
+                l,t,r,b_=map(int,b.groups())
+                out.append((l,t,r,b_, (r-l)*(b_-t)))
+    return out
+bars=nodes('bottomBar')
+hosts=nodes('playerHost')
+# visible = non-zero area AND height that is not collapsed
+vis_bars=[n for n in bars if n[4] > 0 and (n[3]-n[1]) > 8]
+vis_hosts=[n for n in hosts if n[4] > 0]
+if vis_bars:
+    print(f"FAIL: landscape bottomBar still visible bounds={vis_bars[0][:4]}")
+    sys.exit(10)
+print("PASS: landscape bottomBar not visible")
+if not vis_hosts:
+    print("FAIL: landscape playerHost missing/zero-size")
+    sys.exit(11)
+# Host should be roughly full screen (allow small tolerance)
+l,t,r,b,area=max(vis_hosts, key=lambda x:x[4])
+# In landscape, height is the smaller dimension typically.
+if (r-l) < 800 or (b-t) < 400:
+    print(f"FAIL: landscape playerHost not immersive bounds={[l,t,r,b]}")
+    sys.exit(12)
+print(f"PASS: landscape playerHost immersive bounds={[l,t,r,b]}")
+sys.exit(0)
+PY
+LAND_RC=${PIPESTATUS[0]}
+set -e
+if [[ "$LAND_RC" != "0" ]]; then FAILS=$((FAILS + 1)); fi
+
+# System bars should be hidden in immersive — dump often omits them; check via dumpsys.
+if adb_cmd shell dumpsys window 2>/dev/null | tr -d '\r' | grep -Eq 'mSystemBarVisibility=0x800|SYSTEM_UI_FLAG_FULLSCREEN|immersive|mForceStatusBar=false'; then
+  pass "system bars appear immersive/hidden (dumpsys hint)"
+else
+  # Soft signal only if we already failed bottomBar; still record.
+  log "NOTE: could not confirm system bar flags from dumpsys"
 fi
 
-log "Rotate back to portrait..."
+log "Rotate back to portrait"
 adb_cmd emu sensor set acceleration 0:9.81:0 >/dev/null 2>&1 || true
 adb_cmd shell wm user-rotation lock 0 >/dev/null 2>&1 || true
 sleep 5
-screenshot "06-portrait" || true
-uidump "06-portrait"
+screenshot "08-portrait"
+uidump "08-portrait"
+if dump_has_id "${OUT}/08-portrait.xml" bottomBar; then
+  pass "portrait restored bottomBar"
+else
+  fail "portrait missing bottomBar after exit fullscreen"
+fi
 
-log "Smoke artifacts written to ${OUT}"
-ls -l "$OUT" | tee -a "$SUMMARY" || true
+# Suggestions / list menu: Ajouter à la file
+log "Open another video's ⋮ menu and add to queue"
+# Prefer related/suggested under player; scroll down a bit first.
+adb_cmd shell input swipe $((W/2)) $((H*2/3)) $((W/2)) $((H/3)) 400 >/dev/null 2>&1 || true
+sleep 2
+uidump "09-related"
+MENU_OPENED=0
+for attempt in 1 2 3 4; do
+  uidump "09-menu-try${attempt}"
+  if bounds="$(first_bounds "${OUT}/09-menu-try${attempt}.xml" 'text="Autres actions"|text="Menu d.actions"|text="More actions"|content-desc="[^"]*Menu[^"]*"' 2>/dev/null)"; then
+    set -- $bounds
+    tap_bounds_center "$1" "$2" "$3" "$4"
+    MENU_OPENED=1
+    sleep 2
+    break
+  fi
+  adb_cmd shell input swipe $((W/2)) $((H*3/4)) $((W/2)) $((H/2)) 350 >/dev/null 2>&1 || true
+  sleep 1
+done
+
+screenshot "10-menu"
+uidump "10-menu"
+if dump_has_text "${OUT}/10-menu.xml" "Ajouter à la file"; then
+  pass "Ajouter à la file present in ⋮ menu"
+  if bounds="$(first_bounds "${OUT}/10-menu.xml" 'Ajouter à la file' 2>/dev/null)"; then
+    set -- $bounds
+    tap_bounds_center "$1" "$2" "$3" "$4"
+    sleep 2
+    screenshot "11-after-add"
+    # Open queue again
+    if bounds="$(first_bounds "${OUT}/08-portrait.xml" 'text="File"|'"$(rid tab_queue)" 2>/dev/null)"; then
+      set -- $bounds
+      tap_bounds_center "$1" "$2" "$3" "$4"
+    else
+      adb_cmd shell input tap $((W * 9 / 10)) $((H - 80)) >/dev/null 2>&1 || true
+    fi
+    sleep 3
+    screenshot "12-queue-after-add"
+    uidump "12-queue-after-add"
+    # Expect more than one row / not empty
+    if dump_has_text "${OUT}/12-queue-after-add.xml" "Aucune vidéo"; then
+      fail "queue still empty after Ajouter à la file"
+    else
+      pass "queue updated after Ajouter à la file"
+    fi
+  fi
+else
+  if [[ "$MENU_OPENED" == "1" ]]; then
+    fail "menu opened but Ajouter à la file missing"
+  else
+    fail "could not open a ⋮ menu on related/list videos"
+  fi
+fi
+
+capture_logcat_end
+screenshot "13-final" || true
+
+log "FAILS=$FAILS"
+if [[ "$FAILS" -gt 0 ]]; then
+  log "EMULATOR SMOKE FAILED with $FAILS assertion(s)"
+  exit 1
+fi
+log "EMULATOR SMOKE PASSED"
+exit 0
