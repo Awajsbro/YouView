@@ -2,6 +2,7 @@ name: Emulator smoke
 
 # Manual only: YouTube's bot/captcha wall makes PR smoke fail on datacenter IPs.
 # Do not publish GitHub Releases from this workflow (artifacts only).
+# Uses the debug/test APK only — no release signing secret required.
 on:
   workflow_dispatch:
 
@@ -43,21 +44,10 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Load committed release signing
-        run: ./scripts/ci-prepare-signing.sh
-
-      - name: Build signed arm64 release APK
+      - name: Build x86_64 debug test APK
         run: |
-          ./gradlew :app:assembleArm64Release
-          test -f app/build/outputs/apk/arm64/release/app-arm64-release.apk
-
-      - name: Build x86_64 debug APK
-        env:
-          # Keep the emulator build above the published OTA versionCode so the
-          # update dialog does not cover the UI under test.
-          YOUVIEW_VERSION_CODE: "99"
-        run: |
-          ./gradlew :app:assembleX86_64Debug
+          chmod +x ./scripts/build-test-apk.sh
+          ./scripts/build-test-apk.sh x86_64
           test -f app/build/outputs/apk/x86_64/debug/app-x86_64-debug.apk \
             || test -f app/build/outputs/apk/x86_64/debug/app-x86_64-debug-unsigned.apk \
             || find app/build/outputs/apk/x86_64 -name '*.apk'
@@ -80,28 +70,18 @@ jobs:
             fi
             printf '%s\n' "$match"
           }
-          ARM64_APK="$(find_apk arm64 release)"
           X86_APK="$(find_apk x86_64 debug)"
-          cp "$ARM64_APK" dist/youview-arm64-pr.apk
           cp "$X86_APK" dist/youview-x86_64-debug.apk
           ls -l dist
           sha256sum dist/*.apk | tee dist/SHA256SUMS
-
-      - name: Upload arm64 APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: youview-arm64-pr
-          path: |
-            dist/youview-arm64-pr.apk
-            dist/SHA256SUMS
-          retention-days: 14
-          if-no-files-found: error
 
       - name: Upload x86_64 debug APK
         uses: actions/upload-artifact@v4
         with:
           name: youview-x86_64-debug
-          path: dist/youview-x86_64-debug.apk
+          path: |
+            dist/youview-x86_64-debug.apk
+            dist/SHA256SUMS
           retention-days: 14
           if-no-files-found: error
 

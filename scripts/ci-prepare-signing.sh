@@ -1,61 +1,95 @@
 #!/usr/bin/env bash
-# Load release signing from the committed keystore config.
-# YOUVIEW_* environment variables override the file for local builds.
+# Prepare release signing from YOUVIEW_SIGNING_BUNDLE or an explicit keystore path.
+# Bundle format: <hexPassword>:<base64 PKCS12> (password has no colon; alias youview).
+# Never falls back to a committed keystore. Writes the PKCS12 outside the workspace.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PROPS="$ROOT/signing/keystore.properties"
+YOUVIEW_KEY_ALIAS="${YOUVIEW_KEY_ALIAS:-youview}"
 
-load_prop() {
-  local key="$1"
-  grep -E "^${key}=" "$PROPS" | head -n 1 | cut -d= -f2-
+mask_value() {
+  local value="${1:-}"
+  if [[ -n "${GITHUB_ACTIONS:-}" && -n "$value" ]]; then
+    # Mask exact value and common whitespace-trimmed form.
+    printf '%s\n' "$value" | sed 's/^/::add-mask::/'
+  fi
 }
 
-if [[ ! -f "$PROPS" ]]; then
-  echo "Missing committed signing config: $PROPS"
+fail_missing() {
+  echo "Release signing is not configured." >&2
+  echo "Set repository secret YOUVIEW_SIGNING_BUNDLE as <hexPassword>:<base64PKCS12>," >&2
+  echo "or export YOUVIEW_KEYSTORE + YOUVIEW_STORE_PASSWORD + YOUVIEW_KEY_PASSWORD locally." >&2
   exit 1
-fi
+}
 
-STORE_FILE_REL="$(load_prop storeFile)"
-STORE_PASSWORD_DEFAULT="$(load_prop storePassword)"
-KEY_ALIAS_DEFAULT="$(load_prop keyAlias)"
-KEY_PASSWORD_DEFAULT="$(load_prop keyPassword)"
-
-if [[ -z "${YOUVIEW_KEYSTORE:-}" ]]; then
-  if [[ "$STORE_FILE_REL" = /* ]]; then
-    YOUVIEW_KEYSTORE="$STORE_FILE_REL"
-  else
-    YOUVIEW_KEYSTORE="$ROOT/$STORE_FILE_REL"
+# Prefer an already-exported keystore path (local builds / tests with a throwaway).
+if [[ -n "${YOUVIEW_KEYSTORE:-}" ]]; then
+  if [[ -z "${YOUVIEW_STORE_PASSWORD:-}" || -z "${YOUVIEW_KEY_PASSWORD:-}" ]]; then
+    echo "YOUVIEW_KEYSTORE is set but store/key passwords are missing." >&2
+    exit 1
   fi
-fi
-YOUVIEW_STORE_PASSWORD="${YOUVIEW_STORE_PASSWORD:-$STORE_PASSWORD_DEFAULT}"
-YOUVIEW_KEY_ALIAS="${YOUVIEW_KEY_ALIAS:-$KEY_ALIAS_DEFAULT}"
-YOUVIEW_KEY_PASSWORD="${YOUVIEW_KEY_PASSWORD:-$KEY_PASSWORD_DEFAULT}"
-
-missing=()
-for name in YOUVIEW_KEYSTORE YOUVIEW_STORE_PASSWORD YOUVIEW_KEY_ALIAS YOUVIEW_KEY_PASSWORD; do
-  if [[ -z "${!name:-}" ]]; then
-    missing+=("$name")
+  if [[ ! -s "$YOUVIEW_KEYSTORE" ]]; then
+    echo "Keystore file is missing or empty: $YOUVIEW_KEYSTORE" >&2
+    exit 1
   fi
-done
-if [[ "${#missing[@]}" -gt 0 ]]; then
-  echo "Missing signing values: ${missing[*]}"
+  mask_value "$YOUVIEW_STORE_PASSWORD"
+  mask_value "$YOUVIEW_KEY_PASSWORD"
+  export YOUVIEW_KEYSTORE YOUVIEW_STORE_PASSWORD YOUVIEW_KEY_ALIAS YOUVIEW_KEY_PASSWORD
+  echo "Release signing ready from keystore path (alias ${YOUVIEW_KEY_ALIAS})"
+  return 0 2>/dev/null || exit 0
+fi
+
+if [[ -z "${YOUVIEW_SIGNING_BUNDLE:-}" ]]; then
+  fail_missing
+fi
+
+mask_value "$YOUVIEW_SIGNING_BUNDLE"
+
+BUNDLE="$YOUVIEW_SIGNING_BUNDLE"
+PASSWORD="${BUNDLE%%:*}"
+B64="${BUNDLE#*:}"
+
+if [[ -z "$PASSWORD" || -z "$B64" || "$PASSWORD" == "$BUNDLE" ]]; then
+  echo "YOUVIEW_SIGNING_BUNDLE must be <hexPassword>:<base64PKCS12>." >&2
   exit 1
 fi
-if [[ ! -s "$YOUVIEW_KEYSTORE" ]]; then
-  echo "Keystore file is missing or empty: $YOUVIEW_KEYSTORE"
+
+# Hex password: no colon, only [0-9a-fA-F].
+if ! [[ "$PASSWORD" =~ ^[0-9a-fA-F]+$ ]]; then
+  echo "YOUVIEW_SIGNING_BUNDLE password must be hex (no colon)." >&2
   exit 1
 fi
 
-export YOUVIEW_KEYSTORE YOUVIEW_STORE_PASSWORD YOUVIEW_KEY_ALIAS YOUVIEW_KEY_PASSWORD
+mask_value "$PASSWORD"
+mask_value "$B64"
 
-if [[ -n "${GITHUB_ENV:-}" ]]; then
-  {
-    echo "YOUVIEW_KEYSTORE=${YOUVIEW_KEYSTORE}"
-    echo "YOUVIEW_STORE_PASSWORD=${YOUVIEW_STORE_PASSWORD}"
-    echo "YOUVIEW_KEY_ALIAS=${YOUVIEW_KEY_ALIAS}"
-    echo "YOUVIEW_KEY_PASSWORD=${YOUVIEW_KEY_PASSWORD}"
-  } >> "$GITHUB_ENV"
+TMP_ROOT="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+# Keep the keystore outside the repo checkout.
+KEYSTORE_DIR="$(mktemp -d "${TMP_ROOT}/youview-signing.XXXXXX")"
+KEYSTORE_PATH="${KEYSTORE_DIR}/youview-release.p12"
+
+cleanup_youview_signing() {
+  rm -rf "$KEYSTORE_DIR" 2>/dev/null || true
+}
+# Caller should also trap; export path for cleanup helpers.
+export YOUVIEW_SIGNING_CLEANUP_DIR="$KEYSTORE_DIR"
+
+if ! printf '%s' "$B64" | base64 -d > "$KEYSTORE_PATH" 2>/dev/null; then
+  cleanup_youview_signing
+  echo "Failed to base64-decode YOUVIEW_SIGNING_BUNDLE keystore." >&2
+  exit 1
 fi
 
-echo "Release signing ready from ${YOUVIEW_KEYSTORE} (alias ${YOUVIEW_KEY_ALIAS})"
+if [[ ! -s "$KEYSTORE_PATH" ]]; then
+  cleanup_youview_signing
+  echo "Decoded keystore is empty." >&2
+  exit 1
+fi
+
+# Never print password or path contents.
+export YOUVIEW_KEYSTORE="$KEYSTORE_PATH"
+export YOUVIEW_STORE_PASSWORD="$PASSWORD"
+export YOUVIEW_KEY_PASSWORD="$PASSWORD"
+export YOUVIEW_KEY_ALIAS
+
+echo "Release signing ready from YOUVIEW_SIGNING_BUNDLE (alias ${YOUVIEW_KEY_ALIAS})"

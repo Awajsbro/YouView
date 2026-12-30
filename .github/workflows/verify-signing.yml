@@ -1,0 +1,40 @@
+name: Verify signing secret
+
+# Manual check that YOUVIEW_SIGNING_BUNDLE decodes and matches release-cert-sha256.txt.
+# Does not build or publish an APK.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-signing
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Require YOUVIEW_SIGNING_BUNDLE
+        env:
+          YOUVIEW_SIGNING_BUNDLE: ${{ secrets.YOUVIEW_SIGNING_BUNDLE }}
+        run: |
+          if [ -z "${YOUVIEW_SIGNING_BUNDLE:-}" ]; then
+            echo "Repository secret YOUVIEW_SIGNING_BUNDLE is missing." >&2
+            echo "Set it to <hexPassword>:<base64PKCS12> (alias youview)." >&2
+            exit 1
+          fi
+          echo "::add-mask::${YOUVIEW_SIGNING_BUNDLE}"
+
+      - name: Verify bundle fingerprint
+        env:
+          YOUVIEW_SIGNING_BUNDLE: ${{ secrets.YOUVIEW_SIGNING_BUNDLE }}
+        run: |
+          set -euo pipefail
+          chmod +x ./scripts/ci-prepare-signing.sh ./scripts/verify-signing-bundle.sh
+          ./scripts/verify-signing-bundle.sh

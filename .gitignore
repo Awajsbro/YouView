@@ -7,13 +7,16 @@ local.properties
 *.iml
 captures/
 .cxx/
-# Ignore ad-hoc keystores; the committed release keystore is tracked explicitly.
+# Never commit keystores or signing material.
 keystore/
+signing/
 *.jks
 *.keystore
-!signing/youview-release.jks
+*.p12
+*.pfx
 *.jks.b64
 *.b64
+*.p12.b64
 tools/healthcheck/node_modules/
 tools/healthcheck/playwright-report/
 tools/healthcheck/test-results/

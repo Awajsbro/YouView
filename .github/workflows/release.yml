@@ -79,8 +79,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Load committed release signing
-        run: ./scripts/ci-prepare-signing.sh
+      - name: Require YOUVIEW_SIGNING_BUNDLE
+        env:
+          YOUVIEW_SIGNING_BUNDLE: ${{ secrets.YOUVIEW_SIGNING_BUNDLE }}
+        run: |
+          if [ -z "${YOUVIEW_SIGNING_BUNDLE:-}" ]; then
+            echo "Repository secret YOUVIEW_SIGNING_BUNDLE is missing." >&2
+            echo "Set it to <hexPassword>:<base64PKCS12> (alias youview, same store/key password)." >&2
+            exit 1
+          fi
+          echo "::add-mask::${YOUVIEW_SIGNING_BUNDLE}"
 
       - name: Derive version
         id: version
@@ -109,10 +117,14 @@ jobs:
 
       - name: Build signed release APK
         env:
+          YOUVIEW_SIGNING_BUNDLE: ${{ secrets.YOUVIEW_SIGNING_BUNDLE }}
           YOUVIEW_VERSION_CODE: ${{ steps.version.outputs.VERSION_CODE }}
           YOUVIEW_VERSION_NAME: ${{ steps.version.outputs.VERSION_NAME }}
           YOUVIEW_UPDATE_MANIFEST_URL: https://github.com/Awajsbro/YouView/releases/latest/download/update-manifest.json
-        run: ./scripts/build-release.sh
+        run: |
+          set -euo pipefail
+          chmod +x ./scripts/ci-prepare-signing.sh ./scripts/build-release.sh ./scripts/verify-apk-cert.sh
+          ./scripts/build-release.sh
 
       - name: Write update manifest
         env:
