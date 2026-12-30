@@ -93,160 +93,6 @@
     };
   }
 
-  function ownKeys(obj, limit) {
-    const out = [];
-    if (!obj) return out;
-    try {
-      const names = Object.getOwnPropertyNames(obj);
-      for (const name of names) {
-        if (out.length >= (limit || 60)) break;
-        let kind = "other";
-        try {
-          const val = obj[name];
-          kind = typeof val;
-        } catch (_) {
-          kind = "inaccessible";
-        }
-        out.push(name + ":" + kind);
-      }
-    } catch (_) {}
-    return out;
-  }
-
-  function visiblePlayerButtons() {
-    const root =
-      document.querySelector("#movie_player") ||
-      document.querySelector("ytm-player") ||
-      document.querySelector(".html5-video-player") ||
-      document.body;
-    if (!root) return [];
-    const nodes = root.querySelectorAll("button, [role='button'], a.ytp-button");
-    const out = [];
-    nodes.forEach((node) => {
-      try {
-        const rect = node.getBoundingClientRect();
-        if (rect.width < 4 || rect.height < 4) return;
-        if (rect.bottom < 0 || rect.right < 0) return;
-        if (rect.top > (window.innerHeight || 0) || rect.left > (window.innerWidth || 0)) return;
-        const style = window.getComputedStyle(node);
-        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
-          return;
-        }
-        out.push({
-          tag: node.tagName,
-          className: String(node.className || "").slice(0, 120),
-          ariaLabel: node.getAttribute("aria-label") || "",
-          title: node.getAttribute("title") || "",
-          rect: {
-            left: rect.left,
-            top: rect.top,
-            width: rect.width,
-            height: rect.height,
-          },
-        });
-      } catch (_) {}
-    });
-    return out.slice(0, 40);
-  }
-
-  function safeHistoryState() {
-    try {
-      return JSON.parse(JSON.stringify(history.state));
-    } catch (_) {
-      try {
-        return String(history.state);
-      } catch (__) {
-        return null;
-      }
-    }
-  }
-
-  function shapeWatchState(videoId, base) {
-    const url = "/watch?v=" + videoId;
-    const endpoint = {
-      clickTrackingParams: "",
-      commandMetadata: {
-        webCommandMetadata: {
-          url,
-          webPageType: "WEB_PAGE_TYPE_WATCH",
-          rootVe: 3832,
-        },
-      },
-      watchEndpoint: { videoId },
-    };
-    const state = base && typeof base === "object" ? Object.assign({}, base) : {};
-    // Preserve YouTube-ish keys when present; always stamp our watch target.
-    state.youviewNav = true;
-    state.videoId = videoId;
-    if (state.endpoint) {
-      try {
-        state.endpoint = Object.assign({}, state.endpoint, {
-          watchEndpoint: { videoId },
-          commandMetadata: endpoint.commandMetadata,
-        });
-      } catch (_) {
-        state.endpoint = endpoint;
-      }
-    } else {
-      state.endpoint = endpoint;
-    }
-    if (state.navigation) {
-      try {
-        state.navigation = Object.assign({}, state.navigation, { videoId, url });
-      } catch (_) {}
-    }
-    return { state, url, endpoint };
-  }
-
-  function tryPushState(videoId) {
-    const shaped = shapeWatchState(videoId, history.state);
-    const attempts = [];
-    try {
-      history.pushState(shaped.state, "", shaped.url);
-      attempts.push("pushState:ok");
-    } catch (err) {
-      return { ok: false, method: "pushstate", error: String(err && err.message ? err.message : err) };
-    }
-    try {
-      const evt = new PopStateEvent("popstate", { state: shaped.state, bubbles: true });
-      window.dispatchEvent(evt);
-      attempts.push("popstate:ok");
-    } catch (err) {
-      attempts.push("popstate:" + String(err && err.message ? err.message : err));
-      try {
-        window.dispatchEvent(new Event("popstate"));
-        attempts.push("popstate-event:ok");
-      } catch (err2) {
-        attempts.push("popstate-event:" + String(err2 && err2.message ? err2.message : err2));
-      }
-    }
-    return { ok: true, method: "pushstate", detail: attempts.join("|") };
-  }
-
-  function tryHistBack(videoId) {
-    const currentId = locationVideoId();
-    const attempts = [];
-    try {
-      const target = shapeWatchState(videoId, history.state);
-      history.pushState(target.state, "", target.url);
-      attempts.push("pushTarget:ok");
-      const current = shapeWatchState(currentId || videoId, history.state);
-      // Return URL to current so back() lands on target.
-      history.pushState(current.state, "", current.url);
-      attempts.push("pushCurrent:ok");
-      history.back();
-      attempts.push("back:ok");
-      return { ok: true, method: "histback", detail: attempts.join("|") };
-    } catch (err) {
-      return {
-        ok: false,
-        method: "histback",
-        error: String(err && err.message ? err.message : err),
-        detail: attempts.join("|"),
-      };
-    }
-  }
-
   function tryPlainLink(videoId) {
     const href = "/watch?v=" + videoId;
     const app = document.querySelector("ytm-app") || document.querySelector("ytd-app") || document.body;
@@ -265,89 +111,6 @@
     } catch (err) {
       return { ok: false, method: "plainlink", error: String(err && err.message ? err.message : err) };
     }
-  }
-
-  function trySpa(videoId) {
-    const app = document.querySelector("ytm-app") || document.querySelector("ytd-app");
-    const shaped = shapeWatchState(videoId, history.state);
-    const attempts = [];
-    const tryCall = (label, fn) => {
-      try {
-        fn();
-        attempts.push(label + ":ok");
-        return true;
-      } catch (err) {
-        attempts.push(label + ":" + String(err && err.message ? err.message : err));
-        return false;
-      }
-    };
-    if (app) {
-      if (typeof app.resolveCommand === "function" &&
-          tryCall("resolveCommand", () => app.resolveCommand(shaped.endpoint))) {
-        return { ok: true, method: "spa:resolveCommand", detail: attempts.join("|") };
-      }
-      if (typeof app.navigate === "function" &&
-          tryCall("navigate", () => app.navigate(shaped.endpoint))) {
-        return { ok: true, method: "spa:navigate", detail: attempts.join("|") };
-      }
-      if (typeof app.handleCommand === "function" &&
-          tryCall("handleCommand", () => app.handleCommand(shaped.endpoint))) {
-        return { ok: true, method: "spa:handleCommand", detail: attempts.join("|") };
-      }
-    }
-    for (const name of ["yt-navigate", "yt-navigate-start"]) {
-      try {
-        const evt = new CustomEvent(name, {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          detail: {
-            endpoint: shaped.endpoint,
-            pageType: "watch",
-            reload: false,
-          },
-        });
-        document.dispatchEvent(evt);
-        attempts.push(name + ":ok");
-      } catch (err) {
-        attempts.push(name + ":" + String(err && err.message ? err.message : err));
-      }
-    }
-    if (attempts.some((a) => a.endsWith(":ok"))) {
-      return { ok: true, method: "spa:event", detail: attempts.join("|") };
-    }
-    return { ok: false, method: "spa", error: attempts.join("|") || "no-api" };
-  }
-
-  function tryLoadById(videoId) {
-    const player = moviePlayer();
-    if (!player || typeof player.loadVideoById !== "function") {
-      return { ok: false, method: "loadbyid", error: "no-api" };
-    }
-    try {
-      player.loadVideoById(videoId);
-      return { ok: true, method: "loadbyid:string" };
-    } catch (err) {
-      try {
-        player.loadVideoById({ videoId });
-        return { ok: true, method: "loadbyid:object" };
-      } catch (err2) {
-        return {
-          ok: false,
-          method: "loadbyid",
-          error: String(err2 && err2.message ? err2.message : err2),
-        };
-      }
-    }
-  }
-
-  function runNavOnce(strategy, videoId) {
-    if (strategy === "pushstate") return tryPushState(videoId);
-    if (strategy === "histback") return tryHistBack(videoId);
-    if (strategy === "plainlink") return tryPlainLink(videoId);
-    if (strategy === "spa") return trySpa(videoId);
-    if (strategy === "loadbyid") return tryLoadById(videoId);
-    return { ok: false, method: strategy || "unknown", error: "unsupported" };
   }
 
   function verifyNav(expectedId, timeoutMs) {
@@ -386,57 +149,43 @@
     });
   }
 
-  async function navigate(strategy, videoId) {
-    const name = String(strategy || "chain").toLowerCase();
-    const order =
-      name === "chain"
-        ? ["pushstate", "histback", "plainlink", "spa"]
-        : [name];
-    const results = [];
-    for (const step of order) {
-      if (step === "playbtn" || step === "loaduri") {
-        results.push({ ok: false, method: step, error: "native-loaduri", skipNav: true });
-        continue;
-      }
-      log("try:" + step, videoId);
-      const fired = runNavOnce(step, videoId);
-      results.push(fired);
-      log(fired.ok ? "ok:" + fired.method : "fail:" + fired.method, fired.error || fired.detail || "");
-      if (!fired.ok) continue;
-      const verified = await verifyNav(videoId, 5000);
-      log(
-        verified.ok ? "verify:ok" : "verify:fail",
-        verified.error ||
-          (verified.snapshot &&
-            ("player=" +
-              (verified.snapshot.playerVideoId || "") +
-              " loc=" +
-              (verified.snapshot.locationId || "") +
-              " meta=" +
-              !!verified.snapshot.metaReady)) ||
-          "",
-      );
-      if (verified.ok) {
-        return {
-          ok: true,
-          method: fired.method,
-          detail: fired.detail || "",
-          snapshot: verified.snapshot,
-          results,
-        };
-      }
-      results.push(verified);
+  async function navigate(videoId) {
+    log("try:plainlink", videoId);
+    const fired = tryPlainLink(videoId);
+    log(fired.ok ? "ok:plainlink" : "fail:plainlink", fired.error || "");
+    if (!fired.ok) {
+      return {
+        ok: false,
+        method: "plainlink",
+        error: fired.error || "fail",
+        snapshot: playbackSnapshot(),
+      };
     }
-    const skip = results.find((r) => r.skipNav);
-    if (skip) return Object.assign({ results }, skip);
+    const verified = await verifyNav(videoId, 5000);
+    log(
+      verified.ok ? "verify:ok" : "verify:fail",
+      verified.error ||
+        (verified.snapshot &&
+          ("player=" +
+            (verified.snapshot.playerVideoId || "") +
+            " loc=" +
+            (verified.snapshot.locationId || "") +
+            " meta=" +
+            !!verified.snapshot.metaReady)) ||
+        "",
+    );
+    if (verified.ok) {
+      return {
+        ok: true,
+        method: "plainlink",
+        snapshot: verified.snapshot,
+      };
+    }
     return {
       ok: false,
-      method: name,
-      error: results
-        .map((r) => r.method + ":" + (r.error || (r.ok ? "unverified" : "fail")))
-        .join(";"),
-      results,
-      snapshot: playbackSnapshot(),
+      method: "plainlink",
+      error: "verify-timeout",
+      snapshot: verified.snapshot,
     };
   }
 
@@ -468,52 +217,6 @@
     }
   }
 
-  function collectProbe() {
-    const app = document.querySelector("ytm-app") || document.querySelector("ytd-app");
-    const player = moviePlayer();
-    const snap = playbackSnapshot();
-    return {
-      type: "debugProbe",
-      href: snap.href,
-      videoId: snap.locationId,
-      snapshot: snap,
-      historyState: safeHistoryState(),
-      hasApp: !!app,
-      appOwn: ownKeys(app, 80),
-      hasPlayer: !!player,
-      playerOwn: ownKeys(player, 80),
-      hasLoadVideoById: snap.hasLoadVideoById,
-      hasPlayVideo: snap.hasPlayVideo,
-      playerState: {
-        getPlayerState: snap.playerState,
-        getVideoData: playerState().data,
-      },
-      visibleButtons: visiblePlayerButtons(),
-      relatedLinks: document.querySelectorAll("a[href*='/watch']").length,
-    };
-  }
-
-  function runEval(code) {
-    try {
-      // eslint-disable-next-line no-new-func
-      const result = Function('"use strict"; return (async () => { ' + code + "\n })();")();
-      return Promise.resolve(result).then((value) => {
-        let text;
-        try {
-          text = typeof value === "string" ? value : JSON.stringify(value);
-        } catch (_) {
-          text = String(value);
-        }
-        return { ok: true, result: text == null ? "null" : String(text) };
-      });
-    } catch (err) {
-      return Promise.resolve({
-        ok: false,
-        error: String(err && err.message ? err.message : err),
-      });
-    }
-  }
-
   document.documentElement.addEventListener(REQ, (event) => {
     let msg = null;
     try {
@@ -529,7 +232,7 @@
         return;
       }
       if (op === "navigate") {
-        const result = await navigate(msg.strategy || "chain", msg.videoId || "");
+        const result = await navigate(msg.videoId || "");
         reply(reqId, result);
         return;
       }
@@ -539,15 +242,6 @@
       }
       if (op === "snapshot") {
         reply(reqId, { ok: true, result: playbackSnapshot() });
-        return;
-      }
-      if (op === "probe") {
-        reply(reqId, { ok: true, result: collectProbe() });
-        return;
-      }
-      if (op === "eval") {
-        const evaluated = await runEval(String(msg.code || ""));
-        reply(reqId, evaluated);
         return;
       }
       reply(reqId, { ok: false, error: "unknown-op:" + op });

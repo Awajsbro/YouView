@@ -124,11 +124,6 @@ class MainActivity : AppCompatActivity() {
     private var userPausedPlayback = false
     private var playAttemptGeneration = 0
     /**
-     * Same-document nav / play strategy. Default [STRATEGY_CHAIN]. Test builds
-     * may override via DEBUG_STRATEGY; release always stays on chain.
-     */
-    private var navStrategy: String = STRATEGY_CHAIN
-    /**
      * Set when the helper reports ended/nearEnd/upNext for the video we are
      * playing. ytPreempt is only allowed while this matches [currentVideoId].
      */
@@ -179,10 +174,7 @@ class MainActivity : AppCompatActivity() {
      *
      * ```
      * adb shell am broadcast -a app.youview.DEBUG_SEEK_NEAR_END -p app.youview
-     * adb shell am broadcast -a app.youview.DEBUG_STRATEGY -p app.youview --es name chain
      * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p app.youview --es ids "id1,id2,id3"
-     * adb shell am broadcast -a app.youview.DEBUG_PROBE -p app.youview
-     * adb shell am broadcast -a app.youview.DEBUG_EVAL -p app.youview --es b64 "$(echo -n 'return 1+1' | base64)"
      * ```
      */
     private fun registerDebugHooksIfEnabled() {
@@ -199,23 +191,6 @@ class MainActivity : AppCompatActivity() {
                             JSONObject()
                                 .put("type", "debugSeekNearEnd")
                                 .put("secondsBeforeEnd", before),
-                        )
-                    }
-                    ACTION_DEBUG_STRATEGY -> {
-                        val name = intent.getStringExtra("name")
-                            ?.trim()
-                            ?.lowercase()
-                            .orEmpty()
-                            .ifBlank { STRATEGY_CHAIN }
-                        navStrategy = name
-                        Log.i(TAG, "debugStrategy name=$navStrategy")
-                        sendHelper(
-                            playerSession,
-                            JSONObject().put("type", "setNavStrategy").put("name", navStrategy),
-                        )
-                        sendHelper(
-                            browseSession,
-                            JSONObject().put("type", "setNavStrategy").put("name", navStrategy),
                         )
                     }
                     ACTION_DEBUG_QUEUE -> {
@@ -238,41 +213,13 @@ class MainActivity : AppCompatActivity() {
                         }
                         refreshQueue()
                     }
-                    ACTION_DEBUG_PROBE -> {
-                        Log.i(TAG, "debugProbe requested strategy=$navStrategy")
-                        sendHelper(playerSession, JSONObject().put("type", "debugProbe"))
-                    }
-                    ACTION_DEBUG_EVAL -> {
-                        val b64 = intent.getStringExtra("b64")
-                            ?: intent.getStringExtra("code")
-                            ?: ""
-                        if (b64.isBlank()) {
-                            Log.i(TAG, "debugEval missing b64/code extra")
-                            return
-                        }
-                        val js = try {
-                            String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
-                        } catch (error: Exception) {
-                            Log.i(TAG, "debugEval bad base64: ${error.message}")
-                            return
-                        }
-                        Log.i(TAG, "debugEval bytes=${js.length} playerOpen=$playerOpen")
-                        if (!playerOpen) return
-                        sendHelper(
-                            playerSession,
-                            JSONObject().put("type", "debugEval").put("code", js),
-                        )
-                    }
                 }
             }
         }
         debugHookReceiver = receiver
         val filter = android.content.IntentFilter().apply {
             addAction(ACTION_DEBUG_SEEK_NEAR_END)
-            addAction(ACTION_DEBUG_STRATEGY)
             addAction(ACTION_DEBUG_QUEUE)
-            addAction(ACTION_DEBUG_PROBE)
-            addAction(ACTION_DEBUG_EVAL)
         }
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, android.content.Context.RECEIVER_EXPORTED)
@@ -282,9 +229,8 @@ class MainActivity : AppCompatActivity() {
         }
         Log.i(
             TAG,
-            "test hooks enabled: $ACTION_DEBUG_SEEK_NEAR_END $ACTION_DEBUG_STRATEGY " +
-                "$ACTION_DEBUG_QUEUE $ACTION_DEBUG_PROBE $ACTION_DEBUG_EVAL " +
-                "defaultStrategy=$navStrategy",
+            "test hooks enabled: $ACTION_DEBUG_SEEK_NEAR_END $ACTION_DEBUG_QUEUE " +
+                "nav=$STRATEGY_PLAINLINK",
         )
     }
 
@@ -586,8 +532,7 @@ class MainActivity : AppCompatActivity() {
                         JSONObject()
                             .put("type", "play")
                             .put("expectedVideoId", expectedVideoId ?: "")
-                            .put("reason", "mediaPauseResume")
-                            .put("strategy", navStrategy),
+                            .put("reason", "mediaPauseResume"),
                     )
                     startPlaybackService()
                     return
@@ -851,7 +796,7 @@ class MainActivity : AppCompatActivity() {
                     TAG,
                     "playAttempt id=$id expected=$expectedVideoId paused=$paused " +
                         "t=$currentTime error=${rejected.ifBlank { "-" }} " +
-                        "method=${json.optString("method")} strategy=$navStrategy " +
+                        "method=${json.optString("method")} " +
                         "playerState=${json.opt("playerState")}",
                 )
             }
@@ -872,11 +817,24 @@ class MainActivity : AppCompatActivity() {
                 startPlaybackService()
             }
             "strategyLog" -> {
+                val step = json.optString("step")
+                val detail = json.optString("detail")
                 Log.i(
                     TAG,
-                    "strategy step=${json.optString("step")} detail=${json.optString("detail")} " +
+                    "strategy step=$step detail=$detail " +
                         "strategy=${json.optString("strategy")} id=${json.optString("videoId")}",
                 )
+                // Cold open: both armPlay messages can land before the new
+                // document's helper/bridge is up — re-send the remaining window.
+                if (
+                    !fromBrowse &&
+                    step == "bridge" &&
+                    detail == "ready" &&
+                    forcePlayArmed &&
+                    !userPausedPlayback
+                ) {
+                    resendArmPlay("bridge-ready")
+                }
             }
             "navOutcome" -> {
                 if (fromBrowse) return
@@ -890,7 +848,7 @@ class MainActivity : AppCompatActivity() {
                         "current=${json.optString("currentId")} next=${json.optString("videoId")}",
                 )
                 if (!ok) {
-                    // Async verify timed out / strategies failed — cold loadUri + playVideo.
+                    // plainlink verify failed — cold loadUri + playVideo watchdog.
                     val id = json.optString("videoId").ifBlank { expectedVideoId.orEmpty() }
                     if (id.isNotBlank()) {
                         Log.i(TAG, "navOutcome fallback loadUri id=$id")
@@ -899,16 +857,6 @@ class MainActivity : AppCompatActivity() {
                         armForcePlay("navFallback")
                     }
                 }
-            }
-            "debugProbe" -> {
-                Log.i(TAG, "debugProbe ${json}")
-            }
-            "debugEvalResult" -> {
-                Log.i(
-                    TAG,
-                    "debugEval[${json.optInt("index")}/${json.optInt("total")}] " +
-                        "ok=${json.optBoolean("ok")} ${json.optString("chunk")}",
-                )
             }
             "pauseDiag" -> {
                 if (fromBrowse) return
@@ -953,12 +901,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
-    private fun prefersSameDocumentNav(): Boolean =
-        when (navStrategy) {
-            STRATEGY_LOADURI, STRATEGY_PLAYBTN -> false
-            else -> true
-        }
 
     private fun handlePlayerVideoId(
         id: String,
@@ -1186,7 +1128,6 @@ class MainActivity : AppCompatActivity() {
             refreshQueue()
         }
         val sameDoc = preserveChrome &&
-            prefersSameDocumentNav() &&
             !id.isNullOrBlank() &&
             previousId != null &&
             previousId != id
@@ -1194,18 +1135,17 @@ class MainActivity : AppCompatActivity() {
             TAG,
             "openPlayer id=$id expected=$expectedVideoId url=$playUrl " +
                 "(from=$url preserve=$preserveChrome mini=$keepMini fs=$keepFs " +
-                "sameDoc=$sameDoc strategy=$navStrategy pip=$keepPip)",
+                "sameDoc=$sameDoc strategy=$STRATEGY_PLAINLINK pip=$keepPip)",
         )
         playerSession.setActive(true)
         if (sameDoc) {
-            // Primary: same-document YouTube SPA / player API transition.
+            // Primary: same-document plainlink (<a href="/watch?v=ID"> click).
             sendHelper(
                 playerSession,
                 JSONObject()
                     .put("type", "navigateWatch")
                     .put("url", playUrl)
                     .put("videoId", id)
-                    .put("strategy", navStrategy)
                     .put("windowMs", 20_000),
             )
         } else {
@@ -1263,30 +1203,48 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "forcePlay arm reason=$reason until=+12s gen=$gen expected=$expectedVideoId " +
-                "strategy=$navStrategy",
+                "strategy=$STRATEGY_PLAINLINK",
         )
         // Helper owns a gentle 1 Hz playVideo watchdog; native only arms it.
+        sendArmPlay(12_000)
+        // One delayed re-arm in case the first message raced a document reload.
+        playerHost.postDelayed({
+            if (gen != playAttemptGeneration) return@postDelayed
+            if (userPausedPlayback || !forcePlayArmed) return@postDelayed
+            resendArmPlay("delayed")
+        }, 1500L)
+    }
+
+    /** Remaining forcePlay window in ms, or 0 if disarmed / expired. */
+    private fun remainingForcePlayWindowMs(): Int {
+        if (!forcePlayArmed) return 0
+        val left = (forcePlayUntilElapsed - android.os.SystemClock.elapsedRealtime()).toInt()
+        return left.coerceAtLeast(0)
+    }
+
+    private fun sendArmPlay(windowMs: Int) {
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "armPlay")
                 .put("expectedVideoId", expectedVideoId ?: "")
-                .put("windowMs", 12_000)
-                .put("strategy", navStrategy),
+                .put("windowMs", windowMs.coerceAtLeast(1000)),
         )
-        // One delayed re-arm in case the first message raced a document reload.
-        playerHost.postDelayed({
-            if (gen != playAttemptGeneration) return@postDelayed
-            if (userPausedPlayback || !forcePlayArmed) return@postDelayed
-            sendHelper(
-                playerSession,
-                JSONObject()
-                    .put("type", "armPlay")
-                    .put("expectedVideoId", expectedVideoId ?: "")
-                    .put("windowMs", (forcePlayUntilElapsed - android.os.SystemClock.elapsedRealtime()).toInt().coerceAtLeast(1000))
-                    .put("strategy", navStrategy),
-            )
-        }, 1500L)
+    }
+
+    /**
+     * Re-deliver armPlay with the remaining window. Used when the helper/bridge
+     * reports ready after cold-open messages were lost, and for the delayed re-arm.
+     */
+    private fun resendArmPlay(reason: String) {
+        if (userPausedPlayback || !forcePlayArmed) return
+        val left = remainingForcePlayWindowMs()
+        if (left <= 0) return
+        Log.i(
+            TAG,
+            "forcePlay resend reason=$reason windowMs=$left expected=$expectedVideoId",
+        )
+        sendArmPlay(left)
     }
 
     private fun disarmForcePlay(reason: String) {
@@ -1308,15 +1266,14 @@ class MainActivity : AppCompatActivity() {
             TAG,
             "forcePlay try reason=$reason mini=$miniPlayer fs=$fullscreen " +
                 "pip=${isInPictureInPictureMode} expected=$expectedVideoId " +
-                "strategy=$navStrategy playingHint=$playing",
+                "strategy=$STRATEGY_PLAINLINK playingHint=$playing",
         )
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "play")
                 .put("expectedVideoId", expectedVideoId ?: "")
-                .put("reason", reason)
-                .put("strategy", navStrategy),
+                .put("reason", reason),
         )
         try {
             geckoMedia?.play()
@@ -2054,19 +2011,9 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "YouViewNav"
         const val ACTION_DEBUG_SEEK_NEAR_END = "app.youview.DEBUG_SEEK_NEAR_END"
-        const val ACTION_DEBUG_STRATEGY = "app.youview.DEBUG_STRATEGY"
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
-        const val ACTION_DEBUG_PROBE = "app.youview.DEBUG_PROBE"
-        const val ACTION_DEBUG_EVAL = "app.youview.DEBUG_EVAL"
 
-        const val STRATEGY_CHAIN = "chain"
-        const val STRATEGY_SPA = "spa"
-        const val STRATEGY_PUSHSTATE = "pushstate"
-        const val STRATEGY_HISTBACK = "histback"
         const val STRATEGY_PLAINLINK = "plainlink"
-        const val STRATEGY_LOADBYID = "loadbyid"
-        const val STRATEGY_PLAYBTN = "playbtn"
-        const val STRATEGY_LOADURI = "loaduri"
 
         var instance: MainActivity? = null
 

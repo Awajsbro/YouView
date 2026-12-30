@@ -28,12 +28,8 @@
   let armPlayUntil = 0;
   let lastArmLogKey = "";
   let lastArmLogAt = 0;
-  /**
-   * Runtime nav/play strategy (test builds override via DEBUG_STRATEGY).
-   * chain = pushstate → histback → plainlink → spa (async verify), then
-   * loadUri + playVideo watchdog. Release always uses chain.
-   */
-  let navStrategy = "chain";
+  /** Same-document queue advance uses plainlink only (native loadUri fallback). */
+  const NAV_METHOD = "plainlink";
   let watchdogTimer = null;
   let watchdogGen = 0;
   let armBaselineTime = 0;
@@ -903,7 +899,7 @@
   function logStrategy(step, detail) {
     send({
       type: "strategyLog",
-      strategy: navStrategy,
+      strategy: NAV_METHOD,
       step: step || "",
       detail: detail || "",
       videoId: videoIdFromLocation(),
@@ -1091,25 +1087,20 @@
     watchdogTimer = setInterval(tickOnce, 1000);
   }
 
-  function navigateWatch(nextId, strategyName) {
-    const strategy = strategyName || navStrategy || "chain";
+  function navigateWatch(nextId) {
     return ensurePageBridge().then(() =>
-      callPage(
-        "navigate",
-        { strategy: strategy, videoId: nextId },
-        strategy === "chain" ? 22000 : 10000,
-      ),
+      callPage("navigate", { videoId: nextId }, 10000),
     ).then((result) => {
       send({
         type: "navOutcome",
         ok: !!result.ok,
-        method: result.method || strategy,
+        method: result.method || NAV_METHOD,
         error: result.error || "",
         detail: result.detail || "",
         skipNav: !!result.skipNav,
         videoId: nextId,
         currentId: videoIdFromLocation(),
-        strategy: strategy,
+        strategy: NAV_METHOD,
         snapshot: result.snapshot || null,
       });
       if (result.ok) {
@@ -1132,11 +1123,6 @@
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
     }
-    if (message.type === "setNavStrategy") {
-      const name = String(message.name || "chain").toLowerCase();
-      navStrategy = name || "chain";
-      logStrategy("set", navStrategy);
-    }
     if (message.type === "clearArmPlay") {
       clearArmPlay(message.reason || "native");
     }
@@ -1146,7 +1132,6 @@
         location.pathname.indexOf("/watch") >= 0 ||
         /[?&]v=/.test(location.search);
       if (!onWatch) return;
-      if (message.strategy) navStrategy = String(message.strategy).toLowerCase();
       armPlay(message.expectedVideoId || "", message.windowMs || 12000);
     }
     if (message.type === "navigateWatch") {
@@ -1158,38 +1143,10 @@
       const nextUrl = message.url || "";
       const nextId = message.videoId || videoIdFromHref(nextUrl);
       if (!nextUrl && !nextId) return;
-      if (message.strategy) navStrategy = String(message.strategy).toLowerCase();
       endedSentFor = "";
       lastVideoId = nextId || "";
       armPlay(nextId, message.windowMs || 12000);
-      navigateWatch(nextId, navStrategy);
-    }
-    if (message.type === "debugProbe") {
-      ensurePageBridge().then(() => callPage("probe", {}, 5000)).then((res) => {
-        const probe = (res && res.result) || { type: "debugProbe", error: (res && res.error) || "probe-failed" };
-        probe.type = "debugProbe";
-        probe.strategy = navStrategy;
-        send(probe);
-      });
-    }
-    if (message.type === "debugEval") {
-      const code = String(message.code || "");
-      ensurePageBridge().then(() => callPage("eval", { code: code }, 10000)).then((res) => {
-        const text = res && res.ok
-          ? String(res.result || "")
-          : ("ERROR:" + ((res && res.error) || "eval-failed"));
-        const chunkSize = 700;
-        const total = Math.max(1, Math.ceil(Math.max(text.length, 1) / chunkSize));
-        for (let i = 0; i < total; i++) {
-          send({
-            type: "debugEvalResult",
-            ok: !!(res && res.ok),
-            index: i,
-            total: total,
-            chunk: text.slice(i * chunkSize, (i + 1) * chunkSize),
-          });
-        }
-      });
+      navigateWatch(nextId);
     }
     if (message.type === "debugSeekNearEnd") {
       const video = videoEl();
@@ -1226,7 +1183,6 @@
       }
     }
     if (message.type === "play") {
-      if (message.strategy) navStrategy = String(message.strategy).toLowerCase();
       if (message.expectedVideoId) {
         armPlay(message.expectedVideoId, Math.max(1000, armPlayUntil - Date.now()));
       } else if (armPlayExpected) {
@@ -1291,7 +1247,7 @@
     videoIdFromLocation,
     handleMessage,
     probe() {
-      return { strategy: navStrategy, videoId: videoIdFromLocation() };
+      return { strategy: NAV_METHOD, videoId: videoIdFromLocation() };
     },
   };
 
@@ -1365,7 +1321,14 @@
       savedBrowseScrollUrl = sessionStorage.getItem("youviewScrollUrl") || "";
     } catch (_) {}
     restoreArmPlay();
-    ensurePageBridge().then((ok) => logStrategy("bridge", ok ? "ready" : "missing"));
+    ensurePageBridge().then((ok) => {
+      logStrategy("bridge", ok ? "ready" : "missing");
+      // Cold open can deliver armPlay before the bridge exists; restart the
+      // watchdog once MAIN-world playVideo is reachable if still armed.
+      if (ok && armPlayExpected && Date.now() <= armPlayUntil) {
+        startPlayWatchdog("bridge-ready");
+      }
+    });
     setInterval(tick, 400);
     tick();
     reportState();

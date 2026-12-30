@@ -35,9 +35,12 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${updateManifestUrl.replace("\"", "\\\"")}\"")
-        // Test APKs (prN-test / *-pr*) expose adb debug hooks; production names do not.
+        // Test APKs only (names like 1.0.0-pr6 / *-test*). Production VERSION_NAME
+        // from scripts/ci-release-version.sh is plain semver (e.g. 1.0.0) and must
+        // never enable DEBUG_SEEK_NEAR_END / DEBUG_QUEUE.
         val enableTestHooks =
-            appVersionName.contains("pr", ignoreCase = true) ||
+            appVersionName.contains("-pr", ignoreCase = true) ||
+                appVersionName.contains(".pr", ignoreCase = true) ||
                 appVersionName.contains("test", ignoreCase = true)
         buildConfigField("boolean", "ENABLE_TEST_HOOKS", enableTestHooks.toString())
     }
