@@ -26,8 +26,15 @@ case "$FLAVOR" in
 esac
 
 # Force test hooks on even if version.properties is plain semver.
-export YOUVIEW_VERSION_NAME="${YOUVIEW_VERSION_NAME:-1.0.0-test}"
-export YOUVIEW_VERSION_CODE="${YOUVIEW_VERSION_CODE:-100000}"
+# Always use a high versionCode so UpdateChecker does not show "Update available"
+# against production manifests. Do not inherit ambient YOUVIEW_VERSION_CODE from
+# release/CI (e.g. 39) — that was shipping test APKs that prompted for updates.
+# Optional override: YOUVIEW_TEST_VERSION_CODE / YOUVIEW_TEST_VERSION_NAME.
+export YOUVIEW_VERSION_CODE="${YOUVIEW_TEST_VERSION_CODE:-100000}"
+export YOUVIEW_VERSION_NAME="${YOUVIEW_TEST_VERSION_NAME:-1.0.0-test}"
+if [[ "$YOUVIEW_VERSION_NAME" != *[Tt][Ee][Ss][Tt]* ]]; then
+  export YOUVIEW_VERSION_NAME="1.0.0-test"
+fi
 
 cd "$ROOT"
 ./gradlew "$TASK"

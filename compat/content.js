@@ -42,6 +42,18 @@
   const hookedVideos = new WeakSet();
   let commentSearchHost = null;
   let commentSearchShadow = null;
+  /** Nodes we hid with display:none for the active comment filter. */
+  let commentHiddenNodes = [];
+  /** Folded query last applied; empty when filter is cleared. */
+  let commentFilterQuery = "";
+  /** Thread count at last apply — tick reapplies only when this changes. */
+  let commentFilterThreadCount = -1;
+  /** True while a non-empty filter is applied (including after clear races). */
+  let commentFilterActive = false;
+  /** Remaining continuation clicks while a filter is active. */
+  let commentLoadMoreBudget = 0;
+  /** Panels already identified as comments — skip title/text rescans on tick. */
+  const knownCommentsPanels = typeof WeakSet !== "undefined" ? new WeakSet() : null;
   let pullHandleHost = null;
   let pullHandleShadow = null;
   const NEAR_END_SECONDS = 0.75;
@@ -387,8 +399,20 @@
     }
   }
 
+  function rememberCommentsPanel(node) {
+    if (node && knownCommentsPanels) {
+      try { knownCommentsPanels.add(node); } catch (_) {}
+    }
+    return true;
+  }
+
   function panelLooksLikeComments(node) {
     if (!node) return false;
+    if (knownCommentsPanels) {
+      try {
+        if (knownCommentsPanels.has(node)) return true;
+      } catch (_) {}
+    }
     // Skip tiny teasers on the watch page (closed entry point).
     if (
       node.matches &&
@@ -408,7 +432,7 @@
     if (/playlist|chapter|transcript|donation|fundraiser|product|shop|poll|live-chat|chat-panel/.test(target)) {
       return false;
     }
-    if (/comment/.test(target)) return true;
+    if (/comment/.test(target)) return rememberCommentsPanel(node);
     if (
       node.querySelector(
         "ytm-comments-header-renderer, ytm-comments-section-renderer, ytm-comment-section-renderer, " +
@@ -416,16 +440,29 @@
           "yt-comment-view-model, ytm-comment-simplebox-renderer, sort-filter-sub-menu-renderer",
       )
     ) {
-      return true;
+      return rememberCommentsPanel(node);
     }
     // Freshly opened sheets often paint the title before threads hydrate.
-    const text = foldText((node.innerText || "").slice(0, 160));
-    return (
-      text.indexOf("commentaire") >= 0 ||
-      /(^|\n|\s)comments?(\s|\n|$)/.test(text) ||
-      text.indexOf("comentarios") >= 0 ||
-      text.indexOf("kommentare") >= 0
-    );
+    // Read a small title/header node only — never whole-panel innerText (tick).
+    let titleText = "";
+    try {
+      const title = node.querySelector(
+        "ytm-comments-header-renderer, ytm-engagement-panel-title-header-renderer, " +
+          "#header, h2, h1, [class*='title']",
+      );
+      titleText = foldText(
+        ((title && (title.getAttribute("aria-label") || title.textContent)) || "").slice(0, 80),
+      );
+    } catch (_) {}
+    if (
+      titleText.indexOf("commentaire") >= 0 ||
+      /(^|\s)comments?(\s|$)/.test(titleText) ||
+      titleText.indexOf("comentarios") >= 0 ||
+      titleText.indexOf("kommentare") >= 0
+    ) {
+      return rememberCommentsPanel(node);
+    }
+    return false;
   }
 
   function commentsPanelEl() {
@@ -473,8 +510,10 @@
       if (tag.indexOf("simplebox") >= 0) return;
       if (tag.indexOf("teaser") >= 0) return;
       if (tag.indexOf("entry-point") >= 0) return;
-      // Keep outermost matching ancestor only once.
-      if (raw.some((other) => other !== node && other.contains(node))) return;
+      // Keep outermost matching ancestor only — O(depth) via closest, not O(n²).
+      try {
+        if (node.parentElement && node.parentElement.closest(sel)) return;
+      } catch (_) {}
       threads.push(node);
     });
     return threads;
@@ -553,7 +592,19 @@
     }
   }
 
+  function restoreHiddenCommentNodes() {
+    commentHiddenNodes.forEach((node) => {
+      try { node.style.removeProperty("display"); } catch (_) {}
+    });
+    commentHiddenNodes = [];
+    commentFilterActive = false;
+  }
+
   function removeCommentSearch() {
+    restoreHiddenCommentNodes();
+    commentFilterQuery = "";
+    commentFilterThreadCount = -1;
+    commentLoadMoreBudget = 0;
     if (commentSearchHost) {
       try { commentSearchHost.remove(); } catch (_) {}
     }
@@ -564,17 +615,20 @@
   }
 
   function bindCommentSearchInput(input, count) {
-    const stop = (event) => {
-      try {
-        event.stopPropagation();
-        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
-      } catch (_) {}
+    // stopPropagation only — stopImmediatePropagation on capture "input"
+    // prevented the filter listener from running, so clears never restored rows.
+    const stopBubble = (event) => {
+      try { event.stopPropagation(); } catch (_) {}
     };
-    ["keydown", "keyup", "keypress", "input"].forEach((name) => {
-      input.addEventListener(name, stop, true);
+    ["keydown", "keyup", "keypress"].forEach((name) => {
+      input.addEventListener(name, stopBubble, true);
     });
-    input.addEventListener("input", () => filterComments(input.value, count));
-    input.addEventListener("search", () => filterComments(input.value, count));
+    const onFilter = (event) => {
+      try { event.stopPropagation(); } catch (_) {}
+      filterComments(input.value, count);
+    };
+    input.addEventListener("input", onFilter, true);
+    input.addEventListener("search", onFilter, true);
   }
 
   function ensureCommentSearch() {
@@ -635,8 +689,6 @@
     }
   }
 
-  let commentLoadMoreBudget = 0;
-
   function loadMoreComments(panel) {
     if (!panel || commentLoadMoreBudget <= 0) return false;
     const contSel =
@@ -677,50 +729,83 @@
       .map((tag) => tag + ":" + counts[tag]);
   }
 
-  function filterComments(query, countEl) {
+  /**
+   * @param {string} query
+   * @param {Element|null} countEl
+   * @param {{ fromTick?: boolean }} [opts]
+   */
+  function filterComments(query, countEl, opts) {
+    opts = opts || {};
     const panel = commentsPanelEl();
-    const q = foldText((query || "").trim());
+    const rawQuery = (query || "").trim();
+    const q = foldText(rawQuery);
     const nodes = commentNodes(panel);
-    let visible = 0;
+    const queryChanged = q !== commentFilterQuery;
+    const countChanged = nodes.length !== commentFilterThreadCount;
+
+    // tick(): reapply only when the query or thread count changed. Always
+    // fall through to restore when the input is empty but rows are still hidden.
+    if (opts.fromTick && !queryChanged && !countChanged && !(!q && commentFilterActive)) {
+      return {
+        total: nodes.length,
+        visible: commentFilterActive ? Math.max(0, nodes.length - commentHiddenNodes.length) : nodes.length,
+        skipped: true,
+      };
+    }
+
+    if (queryChanged) {
+      commentLoadMoreBudget = q ? 4 : 0;
+      commentFilterQuery = q;
+    }
+    commentFilterThreadCount = nodes.length;
+
+    restoreHiddenCommentNodes();
+
+    const label = countEl || (commentSearchShadow && commentSearchShadow.querySelector("span"));
+    let visible = nodes.length;
+
+    if (!q) {
+      if (label) label.textContent = "";
+      commentFilterActive = false;
+      commentFilterQuery = "";
+      const payload = {
+        type: "commentFilter",
+        total: nodes.length,
+        visible: nodes.length,
+        query: "",
+        candidateTags: nodes.length === 0 ? collectCommentCandidateTags(panel) : [],
+      };
+      send(payload);
+      return { total: nodes.length, visible: nodes.length };
+    }
+
+    visible = 0;
     nodes.forEach((node) => {
       const text = foldText(node.textContent || "");
-      const match = !q || text.indexOf(q) >= 0;
+      const match = text.indexOf(q) >= 0;
       try {
         if (match) {
           node.style.removeProperty("display");
+          visible += 1;
         } else {
           node.style.setProperty("display", "none", "important");
+          commentHiddenNodes.push(node);
         }
-      } catch (_) {}
-      if (match) visible += 1;
-    });
-    const label = countEl || (commentSearchShadow && commentSearchShadow.querySelector("span"));
-    if (label) {
-      if (!q) {
-        // Cleared — restore every row and clear the counter.
-        nodes.forEach((node) => {
-          try { node.style.removeProperty("display"); } catch (_) {}
-        });
-        label.textContent = "";
-        visible = nodes.length;
-      } else {
-        label.textContent = formatCommentResults(visible);
+      } catch (_) {
+        if (match) visible += 1;
       }
-    }
-    if (q && panel) {
-      commentLoadMoreBudget = Math.max(commentLoadMoreBudget, 4);
-      if (nodes.length < 60) loadMoreComments(panel);
-    } else {
-      commentLoadMoreBudget = 0;
-    }
-    const payload = {
+    });
+    commentFilterActive = true;
+    if (label) label.textContent = formatCommentResults(visible);
+    if (panel && nodes.length < 60) loadMoreComments(panel);
+
+    send({
       type: "commentFilter",
       total: nodes.length,
       visible: visible,
-      query: (query || "").trim().slice(0, 48),
+      query: rawQuery.slice(0, 48),
       candidateTags: nodes.length === 0 ? collectCommentCandidateTags(panel) : [],
-    };
-    send(payload);
+    });
     return { total: nodes.length, visible };
   }
 
@@ -2191,8 +2276,12 @@
     ensureCommentSearch();
     if (commentSearchShadow) {
       const input = commentSearchShadow.querySelector("input");
-      if (input && (input.value || "").trim()) {
-        filterComments(input.value, commentSearchShadow.querySelector("span"));
+      const count = commentSearchShadow.querySelector("span");
+      const raw = input ? input.value : "";
+      // Reapply when query/thread count changes; also restore when cleared
+      // while rows are still hidden (filter listener may have missed the clear).
+      if ((raw || "").trim() || commentFilterActive) {
+        filterComments(raw, count, { fromTick: true });
       }
     }
     ensureWatchQueueButton();

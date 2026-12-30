@@ -36,6 +36,26 @@ class InjectedI18nContractTest {
         )
     }
 
+    @Test
+    fun commentFilterClearAndTickAreIdempotent() {
+        val js = readCompat("content.js")
+        assertTrue(js.contains("function restoreHiddenCommentNodes"))
+        assertTrue(js.contains("commentFilterActive"))
+        assertTrue(js.contains("fromTick: true"))
+        assertTrue(js.contains("parentElement.closest(sel)"))
+        assertTrue(
+            "bindCommentSearchInput must not stopImmediatePropagation on input",
+            !js.contains(
+                """["keydown", "keyup", "keypress", "input"].forEach((name) => {
+      input.addEventListener(name, stop, true);
+    })""",
+            ),
+        )
+        // Capture handler filters in-place with stopPropagation only.
+        assertTrue(js.contains("event.stopPropagation()"))
+        assertTrue(js.contains("restoreHiddenCommentNodes()"))
+    }
+
     private fun readCompat(name: String): String {
         var dir = File("").absoluteFile
         repeat(8) {
