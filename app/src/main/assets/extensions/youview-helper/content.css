@@ -114,6 +114,13 @@ html.youview-pip #youview-pull-handle {
   display: none !important;
 }
 
+html.youview-fullscreen ytm-mobile-topbar-renderer,
+html.youview-fullscreen ytm-pivot-bar-renderer,
+html.youview-fullscreen ytm-watch-metadata,
+html.youview-fullscreen ytm-slim-video-metadata-renderer,
+html.youview-fullscreen .related-items-container,
+html.youview-fullscreen ytm-item-section-renderer,
+html.youview-fullscreen ytm-single-column-watch-next-results-renderer,
 html.youview-fullscreen #youview-watch-queue,
 html.youview-fullscreen #youview-comment-search,
 html.youview-fullscreen #youview-pull-handle {

@@ -243,7 +243,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
-                // Manual YouTube fullscreen and helper-triggered fullscreen share this path.
+                // Only the watch session drives immersive chrome; browse/Shorts fullscreen
+                // must not hide the native bottom bar.
+                if (session != playerSession) return
                 if (fullScreen) {
                     enterFullscreen()
                 } else if (!isLandscape() && !isInPictureInPictureMode) {
