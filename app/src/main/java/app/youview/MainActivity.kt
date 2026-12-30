@@ -2,12 +2,15 @@ package app.youview
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.util.Rational
 import android.view.Gravity
@@ -15,6 +18,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.graphics.drawable.Drawable
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.TextView
@@ -23,6 +27,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
+import androidx.core.view.MenuItemCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -55,6 +60,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var queueStore: QueueStore
     private lateinit var queueAdapter: QueueAdapter
     private lateinit var updateChecker: UpdateChecker
+    private lateinit var prefs: YouViewPrefs
+    private lateinit var avatarStore: AccountAvatarStore
+    private var queueDragActive = false
+    private var queueItemTouchHelper: ItemTouchHelper? = null
 
     /**
      * Two GeckoSessions: [browseSession] keeps Accueil / Abonnements / Historique /
@@ -112,6 +121,9 @@ class MainActivity : AppCompatActivity() {
     private var divertingWatchFromBrowse = false
     /** Dedupes end→advance while openPlayer is loading the successor. */
     private var autoAdvancingUntilElapsed = 0L
+    /** Dedupes duplicate external browser launches (redirect + onNewSession). */
+    private var lastExternalOpenUrl: String? = null
+    private var lastExternalOpenElapsed = 0L
     /** After a feed open, ignore browseScroll that would shrink the saved y. */
     private var freezeBrowseScroll = false
     /**
@@ -151,15 +163,24 @@ class MainActivity : AppCompatActivity() {
         instance = this
         setContentView(R.layout.activity_main)
         bindViews()
+        prefs = YouViewPrefs(this)
+        LocaleHelper.apply(prefs.uiLanguage)
+        avatarStore = AccountAvatarStore(this)
         queueStore = QueueStore(File(filesDir, "queue.json"))
         updateChecker = UpdateChecker(this)
+        ThumbnailLoader.prefetch(queueStore.snapshot().map { it.videoId })
         setupQueue()
         setupSessions()
         setupUi()
+        applyCachedLibraryAvatar()
+        applyTabVisibility(selectFirstVisible = savedInstanceState == null)
+        applySensorOrientationPolicy()
         handleIncoming(intent)
-        if (savedInstanceState == null && browseSessionNeedsHome) {
-            browseSession.loadUri(UrlPolicy.tabUrl(HomeTab.HOME))
-        }
+        // GeckoSessions are always new after recreate — never leave browse empty
+        // (blank/white page after locale change was caused by skipping load when
+        // savedInstanceState != null).
+        ensureBrowseContent(savedInstanceState)
+        restorePlayerIfNeeded(savedInstanceState)
         requestNotificationPermission()
         updateChecker.check(false)
         setupWindowInsets()
@@ -173,8 +194,9 @@ class MainActivity : AppCompatActivity() {
      * Test APKs only ([BuildConfig.ENABLE_TEST_HOOKS]):
      *
      * ```
-     * adb shell am broadcast -a app.youview.DEBUG_SEEK_NEAR_END -p app.youview
-     * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p app.youview --es ids "id1,id2,id3"
+     * adb shell am broadcast -a app.youview.DEBUG_SEEK_NEAR_END -p io.github.awajsbro.youview.debug
+     * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p io.github.awajsbro.youview.debug --es ids "id1,id2,id3"
+     * adb shell am broadcast -a app.youview.DEBUG_OPEN_SETTINGS -p io.github.awajsbro.youview.debug
      * ```
      */
     private fun registerDebugHooksIfEnabled() {
@@ -211,7 +233,12 @@ class MainActivity : AppCompatActivity() {
                             if (index == 0) queueStore.ensureNowPlaying(item)
                             else queueStore.addAfterCurrent(item.copy(queued = true))
                         }
+                        ThumbnailLoader.prefetch(ids)
                         refreshQueue()
+                    }
+                    ACTION_DEBUG_OPEN_SETTINGS -> {
+                        Log.i(TAG, "debugOpenSettings")
+                        openYouViewSettings()
                     }
                 }
             }
@@ -220,6 +247,7 @@ class MainActivity : AppCompatActivity() {
         val filter = android.content.IntentFilter().apply {
             addAction(ACTION_DEBUG_SEEK_NEAR_END)
             addAction(ACTION_DEBUG_QUEUE)
+            addAction(ACTION_DEBUG_OPEN_SETTINGS)
         }
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, android.content.Context.RECEIVER_EXPORTED)
@@ -230,7 +258,7 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "test hooks enabled: $ACTION_DEBUG_SEEK_NEAR_END $ACTION_DEBUG_QUEUE " +
-                "nav=$STRATEGY_PLAINLINK",
+                "$ACTION_DEBUG_OPEN_SETTINGS nav=$STRATEGY_PLAINLINK",
         )
     }
 
@@ -311,6 +339,7 @@ class MainActivity : AppCompatActivity() {
                             if (helperPort == port) helperPort = null
                         }
                     })
+                    pushPrefsToHelper()
                 }
             },
             "browser",
@@ -351,9 +380,35 @@ class MainActivity : AppCompatActivity() {
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny>? {
                 val uri = request.uri
+                val userInitiated =
+                    request.hasUserGesture ||
+                        request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW
+
+                // Description links: youtube.com/redirect?q=… or direct external http(s).
+                // Deny so the current page / playback stay untouched.
+                val external = UrlPolicy.externalBrowserUrl(uri)
+                if (external != null) {
+                    if (userInitiated) {
+                        runOnUiThread { openInExternalBrowser(external) }
+                    } else {
+                        Log.i(
+                            TAG,
+                            "blocked navigation (no gesture) ${UrlPolicy.describeForLog(uri)}",
+                        )
+                    }
+                    return GeckoResult.deny()
+                }
+
                 if (!UrlPolicy.isAllowed(uri)) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, R.string.blocked_navigation, Toast.LENGTH_SHORT).show()
+                    Log.i(TAG, "blocked navigation ${UrlPolicy.describeForLog(uri)}")
+                    if (userInitiated) {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this@MainActivity,
+                                R.string.blocked_navigation,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
                     return GeckoResult.deny()
                 }
@@ -361,7 +416,7 @@ class MainActivity : AppCompatActivity() {
                 // SPA LocationChange only. Always divert watch URLs out of browse.
                 if (browsing && UrlPolicy.isWatchUrl(uri)) {
                     val id = UrlPolicy.videoId(uri)
-                    val now = android.os.SystemClock.elapsedRealtime()
+                    val now = SystemClock.elapsedRealtime()
                     // navigateWatch is broadcast to every tab; browse must NOT
                     // re-open the player (that was wiping preserveChrome / mini / FS).
                     if (
@@ -391,7 +446,16 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
-                if (!UrlPolicy.isAllowed(uri)) return null
+                // target=_blank external links — open the system browser, no popup session.
+                val external = UrlPolicy.externalBrowserUrl(uri)
+                if (external != null) {
+                    runOnUiThread { openInExternalBrowser(external) }
+                    return null
+                }
+                if (!UrlPolicy.isAllowed(uri)) {
+                    Log.i(TAG, "blocked new-session ${UrlPolicy.describeForLog(uri)}")
+                    return null
+                }
                 val child = GeckoSession(sessionSettings())
                 child.contentDelegate = object : GeckoSession.ContentDelegate {
                     override fun onCloseRequest(closed: GeckoSession) {
@@ -578,6 +642,8 @@ class MainActivity : AppCompatActivity() {
             if (playerOpen && !miniPlayer && item.itemId != R.id.tab_queue) collapsePlayer()
             true
         }
+        // Native fallback (no page DOM): long-press Vous / You opens settings.
+        bottomBar.post { bindLibraryTabLongPress() }
         findViewById<ImageButton>(R.id.btnMiniClose).setOnClickListener { closePlayer() }
         btnMiniPlay.setOnClickListener {
             if (playing) pauseFromNotification() else playFromNotification()
@@ -635,13 +701,29 @@ class MainActivity : AppCompatActivity() {
                 queueStore.removeAt(index)
                 refreshQueue()
             },
+            onStartDrag = { holder ->
+                if (holder.bindingAdapterPosition > 0) {
+                    queueItemTouchHelper?.startDrag(holder)
+                }
+            },
         )
         list.layoutManager = LinearLayoutManager(this)
         list.adapter = queueAdapter
-        ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
+        val callback = object : ItemTouchHelper.SimpleCallback(
             ItemTouchHelper.UP or ItemTouchHelper.DOWN,
             0,
         ) {
+            override fun isLongPressDragEnabled(): Boolean = true
+
+            override fun getMovementFlags(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+            ): Int {
+                // Now-playing (index 0) is pinned.
+                if (viewHolder.bindingAdapterPosition == 0) return 0
+                return makeMovementFlags(ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0)
+            }
+
             override fun onMove(
                 recyclerView: RecyclerView,
                 viewHolder: RecyclerView.ViewHolder,
@@ -649,18 +731,47 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 val from = viewHolder.bindingAdapterPosition
                 val to = target.bindingAdapterPosition
-                queueStore.move(from, to)
-                refreshQueue()
+                if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) return false
+                if (from == 0 || to == 0) return false
+                if (!queueStore.move(from, to)) return false
+                queueAdapter.moveItem(from, to)
+                Log.i(TAG, "queueReorder from=$from to=$to")
                 return true
             }
 
+            override fun canDropOver(
+                recyclerView: RecyclerView,
+                current: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder,
+            ): Boolean = target.bindingAdapterPosition > 0
+
             override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
-        }).attachToRecyclerView(list)
+
+            override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
+                super.onSelectedChanged(viewHolder, actionState)
+                queueDragActive = actionState == ItemTouchHelper.ACTION_STATE_DRAG
+                if (queueDragActive) Log.i(TAG, "queueDrag start")
+            }
+
+            override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+                super.clearView(recyclerView, viewHolder)
+                queueDragActive = false
+                Log.i(TAG, "queueDrag end")
+                // Sync labels / empty state without interrupting mid-drag.
+                refreshQueue()
+            }
+        }
+        queueItemTouchHelper = ItemTouchHelper(callback).also { it.attachToRecyclerView(list) }
         refreshQueue()
     }
 
     private fun refreshQueue() {
+        if (queueDragActive) {
+            Log.i(TAG, "refreshQueue skipped (drag active)")
+            return
+        }
         val items = queueStore.snapshot()
+        ThumbnailLoader.prefetch(items.map { it.videoId })
         queueAdapter.submit(items, queueStore.currentIndex)
         queueEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
     }
@@ -709,11 +820,52 @@ class MainActivity : AppCompatActivity() {
                 "openWatch",
                 "browseScroll",
                 "browseScrollRestore",
+                "openYouViewSettings",
+                "helperReady",
+                "prefsAck",
+                "commentFilter",
+                "accountAvatar",
             )
         ) {
             return
         }
         when (type) {
+            "openYouViewSettings" -> {
+                Log.i(TAG, "helper openYouViewSettings")
+                openYouViewSettings()
+            }
+            "helperReady" -> {
+                Log.i(TAG, "helperReady — pushing prefs")
+                pushPrefsToHelper()
+            }
+            "prefsAck" -> {
+                Log.i(
+                    TAG,
+                    "prefsAck hideShortsShelves=${json.optBoolean("hideShortsShelves")} " +
+                        "hiddenShelves=${json.optInt("hiddenShelves", -1)}",
+                )
+            }
+            "commentFilter" -> {
+                val tags = json.optJSONArray("candidateTags")
+                Log.i(
+                    TAG,
+                    "commentFilter total=${json.optInt("total")} visible=${json.optInt("visible")} " +
+                        "query=${json.optString("query")} candidateTags=${tags ?: "[]"}",
+                )
+            }
+            "accountAvatar" -> {
+                val url = json.optString("url")
+                val signedIn = json.optBoolean("signedIn", url.isNotBlank())
+                Log.i(TAG, "accountAvatar signedIn=$signedIn url=${url.take(80)}")
+                if (!signedIn || url.isBlank()) {
+                    avatarStore.clear()
+                    applyLibraryAvatar(avatarStore.defaultIcon(), tinted = true)
+                } else {
+                    avatarStore.update(url) { drawable ->
+                        applyLibraryAvatar(drawable, tinted = false)
+                    }
+                }
+            }
             "collapse" -> {
                 Log.i(TAG, "helper collapse playerOpen=$playerOpen mini=$miniPlayer fs=$fullscreen")
                 requestCollapsePlayer()
@@ -766,6 +918,7 @@ class MainActivity : AppCompatActivity() {
                 val title = sanitizeTitle(json.optString("title")).ifBlank { id }
                 val url = json.optString("url").ifBlank { UrlPolicy.watchUrl(id) }
                 val added = queueStore.addAfterCurrent(QueueItem(id, title, url))
+                if (added) ThumbnailLoader.prefetch(listOf(id))
                 Toast.makeText(
                     this,
                     if (added) R.string.queue_added else R.string.queue_already,
@@ -967,7 +1120,18 @@ class MainActivity : AppCompatActivity() {
         // Keep the mini dock above the queue sheet so collapse stays usable.
         if (playerOpen && miniPlayer) playerHost.bringToFront()
         bottomBar.bringToFront()
+        // Always sync from QueueStore before display — avoid a one-frame stale list.
         refreshQueue()
+    }
+
+    private fun bindLibraryTabLongPress() {
+        if (!::bottomBar.isInitialized) return
+        val itemView = bottomBar.findViewById<View>(R.id.tab_library) ?: return
+        itemView.setOnLongClickListener {
+            Log.i(TAG, "library tab long-press → settings")
+            openYouViewSettings()
+            true
+        }
     }
 
     private fun rememberVideoDiag(json: JSONObject) {
@@ -1300,7 +1464,7 @@ class MainActivity : AppCompatActivity() {
         // Ignore the gecko onFullScreen=true that YouTube often emits right after
         // the dock resize — a downward swipe must only collapse.
         suppressFullscreenUntilElapsed = android.os.SystemClock.elapsedRealtime() + 1500L
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        requestedOrientation = preferredSensorOrientation()
         // Do not clearGeckoFullscreen() here — if YT emits FS during the swipe,
         // clearing in the same frame blacks the mini strip. Deferred in onFullScreen.
         playerSession.setActive(true)
@@ -1387,7 +1551,7 @@ class MainActivity : AppCompatActivity() {
         holdPortraitFullscreen = false
         cancelNativeVideoFit()
         suppressFullscreenUntilElapsed = 0L
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        requestedOrientation = preferredSensorOrientation()
         showSystemBars()
         playerSession.loadUri("about:blank")
         applyPlayerLayout()
@@ -1738,7 +1902,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (playerOpen && playing && !isInPictureInPictureMode) {
+        if (
+            prefs.autoPipOnHome &&
+            playerOpen &&
+            playing &&
+            !isInPictureInPictureMode
+        ) {
             enterPip()
         }
     }
@@ -1790,7 +1959,7 @@ class MainActivity : AppCompatActivity() {
             cancelNativeVideoFit()
             fullscreenReachedLandscape = false
             holdPortraitFullscreen = false
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            requestedOrientation = preferredSensorOrientation()
             showSystemBars()
             applyPlayerLayout()
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
@@ -1809,16 +1978,16 @@ class MainActivity : AppCompatActivity() {
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (fullscreen && landscape) {
             fullscreenReachedLandscape = true
-            // Sensor path stays on FULL_SENSOR. Button path keeps SENSOR_LANDSCAPE
-            // locked — unlocking here caused a ~1s portrait bounce that auto-exited.
-            if (!holdPortraitFullscreen &&
-                requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-            ) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            // Sensor path stays on the preferred sensor mode. Button path keeps
+            // SENSOR_LANDSCAPE locked — unlocking caused a ~1s portrait bounce.
+            val sensorMode = preferredSensorOrientation()
+            if (!holdPortraitFullscreen && requestedOrientation != sensorMode) {
+                requestedOrientation = sensorMode
             }
             if (nativeVideoFit) scheduleVideoFitTransform()
         }
         if (
+            prefs.autoFullscreenLandscape &&
             !fullscreen &&
             OrientationPolicy.shouldEnterFullscreen(landscape, playerOpen && !miniPlayer)
         ) {
@@ -1832,6 +2001,94 @@ class MainActivity : AppCompatActivity() {
         ) {
             exitFullscreen()
         }
+    }
+
+    private fun preferredSensorOrientation(): Int =
+        if (prefs.reversePortrait) {
+            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }
+
+    private fun applySensorOrientationPolicy() {
+        if (holdPortraitFullscreen) return
+        if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) return
+        requestedOrientation = preferredSensorOrientation()
+    }
+
+    fun onYouViewPrefsChanged() {
+        if (!::prefs.isInitialized) return
+        applyTabVisibility(selectFirstVisible = false)
+        applySensorOrientationPolicy()
+        pushPrefsToHelper()
+        Log.i(TAG, "prefs applied ${prefs.toHelperPayload()}")
+    }
+
+    private fun pushPrefsToHelper() {
+        if (!::prefs.isInitialized) return
+        val payload = prefs.toHelperPayload()
+        sendHelper(browseSession, payload)
+        sendHelper(playerSession, payload)
+    }
+
+    private fun openYouViewSettings() {
+        startActivity(Intent(this, SettingsActivity::class.java))
+    }
+
+    private fun firstVisibleHomeTab(): HomeTab {
+        if (prefs.tabHomeVisible) return HomeTab.HOME
+        if (prefs.tabShortsVisible) return HomeTab.SHORTS
+        if (prefs.tabSubscriptionsVisible) return HomeTab.SUBSCRIPTIONS
+        return HomeTab.LIBRARY
+    }
+
+    private fun applyTabVisibility(selectFirstVisible: Boolean) {
+        if (!::bottomBar.isInitialized || !::prefs.isInitialized) return
+        val menu = bottomBar.menu
+        menu.findItem(R.id.tab_home)?.isVisible = prefs.tabHomeVisible
+        menu.findItem(R.id.tab_shorts)?.isVisible = prefs.tabShortsVisible
+        menu.findItem(R.id.tab_subscriptions)?.isVisible = prefs.tabSubscriptionsVisible
+        menu.findItem(R.id.tab_library)?.isVisible = true
+        menu.findItem(R.id.tab_queue)?.isVisible = prefs.tabQueueVisible
+
+        val selected = bottomBar.selectedItemId
+        val selectedVisible = menu.findItem(selected)?.isVisible == true
+        if (selectFirstVisible || !selectedVisible) {
+            val firstId = listOf(
+                R.id.tab_home to prefs.tabHomeVisible,
+                R.id.tab_shorts to prefs.tabShortsVisible,
+                R.id.tab_subscriptions to prefs.tabSubscriptionsVisible,
+                R.id.tab_library to true,
+                R.id.tab_queue to prefs.tabQueueVisible,
+            ).firstOrNull { it.second }?.first ?: R.id.tab_library
+            if (bottomBar.selectedItemId != firstId) {
+                bottomBar.selectedItemId = firstId
+            }
+        }
+        bindLibraryTabLongPress()
+    }
+
+    private fun applyCachedLibraryAvatar() {
+        if (!::avatarStore.isInitialized || !::bottomBar.isInitialized) return
+        val bmp = avatarStore.loadCachedBitmap()
+        if (bmp != null) {
+            val size = (24f * resources.displayMetrics.density).toInt().coerceAtLeast(48)
+            applyLibraryAvatar(avatarStore.circularDrawable(bmp, size), tinted = false)
+        } else {
+            applyLibraryAvatar(avatarStore.defaultIcon(), tinted = true)
+        }
+    }
+
+    private fun applyLibraryAvatar(drawable: Drawable, tinted: Boolean) {
+        if (!::bottomBar.isInitialized) return
+        val item = bottomBar.menu.findItem(R.id.tab_library) ?: return
+        item.icon = drawable
+        // Avatar bitmaps must not be recolored by the nav tint; the default
+        // silhouette still uses the shared itemIconTintList.
+        MenuItemCompat.setIconTintList(
+            item,
+            if (tinted) bottomBar.itemIconTintList else null,
+        )
     }
 
     private fun isLandscape(): Boolean =
@@ -1885,7 +2142,7 @@ class MainActivity : AppCompatActivity() {
             nativeVideoFit = true
             fullscreenReachedLandscape = true
             holdPortraitFullscreen = false
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            requestedOrientation = preferredSensorOrientation()
             captureFitBaseFromPlayerView()
         } else {
             nativeVideoFit = false
@@ -1929,7 +2186,7 @@ class MainActivity : AppCompatActivity() {
         // Re-enable sensor after the portrait settle so later rotates work again.
         playerHost.postDelayed({
             if (!fullscreen) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                requestedOrientation = preferredSensorOrientation()
             }
         }, 400L)
     }
@@ -1956,7 +2213,86 @@ class MainActivity : AppCompatActivity() {
             openPlayer(data)
         } else if (UrlPolicy.isAllowed(data)) {
             browseSessionNeedsHome = false
+            lastBrowseUrl = data
             browseSession.loadUri(data)
+        }
+    }
+
+    /**
+     * Opens an http(s) URL in the user's default browser. Leaves Gecko sessions alone.
+     * Debounces duplicate launches from redirect + onNewSession pairs.
+     */
+    private fun openInExternalBrowser(raw: String) {
+        if (!UrlPolicy.isHttpOrHttps(raw)) {
+            Log.i(TAG, "external open refused (scheme) ${UrlPolicy.describeForLog(raw)}")
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (
+            raw == lastExternalOpenUrl &&
+            now - lastExternalOpenElapsed < EXTERNAL_OPEN_DEBOUNCE_MS
+        ) {
+            Log.i(TAG, "external open debounced host=${UrlPolicy.hostForLog(raw)}")
+            return
+        }
+        lastExternalOpenUrl = raw
+        lastExternalOpenElapsed = now
+        Log.i(TAG, "external open host=${UrlPolicy.hostForLog(raw)}")
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(raw)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Log.i(TAG, "external open: no browser for host=${UrlPolicy.hostForLog(raw)}")
+            Toast.makeText(this, R.string.blocked_navigation, Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            Log.w(TAG, "external open failed host=${UrlPolicy.hostForLog(raw)}", t)
+        }
+    }
+
+    /**
+     * After locale / config recreate the activity builds fresh GeckoSessions.
+     * Always give browse a document; restore the previous feed URL when known.
+     */
+    private fun ensureBrowseContent(savedInstanceState: Bundle?) {
+        if (!browseSessionNeedsHome) return
+        val restored = savedInstanceState?.getString(STATE_BROWSE_URL)
+        val url =
+            if (!restored.isNullOrBlank() &&
+                UrlPolicy.isAllowed(restored) &&
+                !UrlPolicy.isWatchUrl(restored)
+            ) {
+                restored
+            } else {
+                UrlPolicy.tabUrl(firstVisibleHomeTab())
+            }
+        lastBrowseUrl = url
+        Log.i(
+            TAG,
+            "ensureBrowseContent url=$url recreate=${savedInstanceState != null} " +
+                "restored=${!restored.isNullOrBlank()}",
+        )
+        browseSession.loadUri(url)
+    }
+
+    private fun restorePlayerIfNeeded(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) return
+        if (playerOpen) return
+        val id = savedInstanceState.getString(STATE_PLAYER_ID) ?: return
+        if (id.isBlank()) return
+        Log.i(TAG, "restorePlayerIfNeeded id=$id")
+        openPlayer(UrlPolicy.watchUrl(id))
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_BROWSE_URL, lastBrowseUrl)
+        if (playerOpen) {
+            currentVideoId?.takeIf { it.isNotBlank() }?.let {
+                outState.putString(STATE_PLAYER_ID, it)
+            }
         }
     }
 
@@ -1991,10 +2327,26 @@ class MainActivity : AppCompatActivity() {
         browseSession.setActive(true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::prefs.isInitialized) {
+            applyTabVisibility(selectFirstVisible = false)
+            pushPrefsToHelper()
+        }
+    }
+
     override fun onDestroy() {
         debugHookReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}
             debugHookReceiver = null
+        }
+        // Close sessions created for this activity instance so locale recreate
+        // does not leak Gecko processes / blank orphaned views.
+        if (::browseSession.isInitialized) {
+            try { browseSession.close() } catch (_: Exception) {}
+        }
+        if (::playerSession.isInitialized) {
+            try { playerSession.close() } catch (_: Exception) {}
         }
         if (instance == this) instance = null
         super.onDestroy()
@@ -2010,8 +2362,12 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "YouViewNav"
+        private const val STATE_BROWSE_URL = "browse_url"
+        private const val STATE_PLAYER_ID = "player_id"
+        private const val EXTERNAL_OPEN_DEBOUNCE_MS = 800L
         const val ACTION_DEBUG_SEEK_NEAR_END = "app.youview.DEBUG_SEEK_NEAR_END"
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
+        const val ACTION_DEBUG_OPEN_SETTINGS = "app.youview.DEBUG_OPEN_SETTINGS"
 
         const val STRATEGY_PLAINLINK = "plainlink"
 

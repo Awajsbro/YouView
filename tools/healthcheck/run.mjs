@@ -197,23 +197,42 @@ async function openWatch(page, videoId) {
 }
 
 async function openComments(page) {
-  await page.evaluate(() => {
-    if (window.__youviewCompat && window.__youviewCompat.openComments) {
-      window.__youviewCompat.openComments();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await page.evaluate(() => {
+      if (window.__youviewCompat && window.__youviewCompat.openComments) {
+        window.__youviewCompat.openComments();
+      }
+    });
+    const opener = page.locator(SELECTORS.commentOpen).first();
+    if (await opener.count()) {
+      await opener.click({ force: true, timeout: 3000 }).catch(() => {});
     }
-  });
-  const opener = page.locator(SELECTORS.commentOpen).first();
-  if (await opener.count()) {
-    await opener.click({ force: true, timeout: 3000 }).catch(() => {});
+    // French / English comment entry chip on the metadata carousel.
+    const byLabel = page.getByRole("button", { name: /commentair|comments?/i }).first();
+    if (await byLabel.count()) {
+      await byLabel.click({ force: true, timeout: 2000 }).catch(() => {});
+    }
+    await sleep(700 + attempt * 400);
+    const ready = await page.evaluate(() => {
+      if (!window.__youviewCompat) return false;
+      window.__youviewCompat.openComments();
+      return !!(
+        window.__youviewCompat.ensureCommentSearch() ||
+        window.__youviewCompat.filterComments("").total > 0
+      );
+    });
+    if (ready) return;
+    await page.waitForSelector(SELECTORS.commentNodes.split(",")[0].trim(), { timeout: 2500 }).catch(() => {});
   }
-  await page.waitForSelector(SELECTORS.commentNodes.split(",")[0].trim(), { timeout: 8000 }).catch(() => {});
-  await sleep(800);
+  await sleep(500);
 }
 
 async function injectHelper(page) {
   await page.addStyleTag({ content: CONTENT_CSS });
   await page.evaluate((selectors) => {
-    window.__YOUVIEW_SELECTORS__ = selectors;
+    // Harness flag exposes __youviewCompat; keep product brand off the page otherwise.
+    window.__helperHarness = true;
+    window.__helperSelectors = selectors;
     window.browser = window.browser || {
       runtime: {
         sendNativeMessage: async (_app, payload) => {
@@ -322,7 +341,7 @@ async function runOnce() {
       await new Promise((r) => setTimeout(r, 1000));
       window.__youviewCompat.ensureMenuQueueItem();
       return {
-        ok: !!document.getElementById("youview-menu-queue"),
+        ok: !!document.getElementById("aq-entry"),
         hasItems: document.querySelectorAll(selectors.menuItem).length,
       };
     }, SELECTORS);
@@ -374,7 +393,7 @@ async function runOnce() {
     log("ok", `player video present, id=${probe.videoId || "?"}`);
 
     // Current-video add button must stay gone (now-playing is auto-queued natively).
-    const legacyWatchQueue = await page.locator("#youview-watch-queue").count();
+    const legacyWatchQueue = await page.locator("#aq-watch, #youview-watch-queue").count();
     if (legacyWatchQueue > 0) {
       throw Object.assign(new Error("legacy watch-page queue button still present"), { breakage: true });
     }
@@ -433,7 +452,7 @@ async function runOnce() {
     const miniHidden = await page.evaluate((sel) => {
       const node = document.querySelector(sel.split(",")[0].trim());
       if (!node) return true;
-      return getComputedStyle(node).display === "none" || document.documentElement.classList.contains("youview-mini");
+      return getComputedStyle(node).display === "none" || document.documentElement.classList.contains("mode-mini");
     }, SELECTORS.miniHide);
     if (!miniHidden) {
       throw Object.assign(new Error("mini player CSS hook failed"), { breakage: true });
@@ -441,7 +460,7 @@ async function runOnce() {
     log("ok", "mini player hooks applied");
 
     await page.evaluate(() => window.__youviewCompat.setUiMode("fullscreen"));
-    const fullscreenApplied = await page.evaluate(() => document.documentElement.classList.contains("youview-fullscreen"));
+    const fullscreenApplied = await page.evaluate(() => document.documentElement.classList.contains("mode-fs"));
     if (!fullscreenApplied) {
       throw Object.assign(new Error("fullscreen UI mode class missing"), { breakage: true });
     }
@@ -449,26 +468,32 @@ async function runOnce() {
 
     await page.evaluate(() => window.__youviewCompat.setUiMode("expanded"));
     await openComments(page);
-    await page.evaluate(() => window.__youviewCompat.tick());
-    const comments = await page.evaluate(() => {
+    await page.evaluate(() => {
       window.__youviewCompat.openComments();
-      window.__youviewCompat.ensureCommentSearch();
-      return window.__youviewCompat.filterComments("e");
+      window.__youviewCompat.tick();
     });
-    const searchBox = await page.locator("#youview-comment-search input").count();
-    const teaserCount = await page.locator("comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model").count();
-    if (!searchBox && comments.total < 1 && teaserCount < 1) {
+    await sleep(1000);
+    // Search field lives inside the open comments panel (closed shadow) — not on the teaser.
+    let comments = { total: 0, visible: 0 };
+    let searchBox = 0;
+    for (let i = 0; i < 5; i++) {
+      comments = await page.evaluate(() => {
+        window.__youviewCompat.openComments();
+        window.__youviewCompat.ensureCommentSearch();
+        return window.__youviewCompat.filterComments("e");
+      });
+      searchBox = await page.evaluate(() => {
+        window.__youviewCompat.ensureCommentSearch();
+        return window.__youviewCompat.probe().commentSearch ? 1 : 0;
+      });
+      if (searchBox || comments.total > 0) break;
+      await sleep(700);
+      await openComments(page);
+    }
+    if (!searchBox && comments.total < 1) {
       throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
     }
-    if (!searchBox && teaserCount > 0) {
-      // Teaser-only watch pages: inject search next to the teaser entry point.
-      await page.evaluate(() => window.__youviewCompat.ensureCommentSearch());
-    }
-    const searchBox2 = await page.locator("#youview-comment-search input").count();
-    if (!searchBox2 && comments.total < 1) {
-      throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
-    }
-    log("ok", `comment search ready, nodes=${comments.total}`);
+    log("ok", `comment search ready, nodes=${comments.total} search=${!!searchBox}`);
 
     const ended = await page.evaluate(() => {
       const video = window.__youviewCompat.videoEl();

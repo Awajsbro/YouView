@@ -1,4 +1,4 @@
-/* Always hide YouTube's native bottom pivot bar; youView uses its own. */
+/* Always hide YouTube's native bottom pivot bar; the app uses its own. */
 ytm-pivot-bar-renderer,
 .pivot-bar,
 ytm-pivot-bar-item-renderer {
@@ -20,38 +20,15 @@ ytm-app {
   margin-bottom: 0 !important;
 }
 
-#youview-comment-search {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  margin: 8px 12px 4px;
-  padding: 8px 10px;
-  background: #212121;
-  border-radius: 18px;
-}
-#youview-comment-search input {
-  flex: 1;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: #f1f1f1;
-  font-size: 14px;
-}
-#youview-comment-search span {
-  color: #aaa;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
 /* Cloned YouTube menu rows keep their native layout; only ensure visibility.
-   Synthetic fallback rows use .youview-menu-queue-item. */
-#youview-menu-queue {
+   Synthetic fallback rows use .aq-item / .as-item. */
+#aq-entry {
   display: block !important;
   opacity: 1 !important;
   visibility: visible !important;
   cursor: pointer;
 }
-#youview-menu-queue.youview-menu-queue-item {
+#aq-entry.aq-item {
   width: 100%;
   border: 0;
   background: transparent !important;
@@ -62,7 +39,7 @@ ytm-app {
   padding: 0;
   margin: 0;
 }
-#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-row {
+#aq-entry.aq-item .aq-row {
   display: flex;
   align-items: center;
   gap: 18px;
@@ -71,7 +48,7 @@ ytm-app {
   box-sizing: border-box;
   color: inherit;
 }
-#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-icon {
+#aq-entry.aq-item .aq-icon {
   display: inline-flex;
   width: 24px;
   height: 24px;
@@ -79,45 +56,115 @@ ytm-app {
   fill: currentColor;
   flex: 0 0 auto;
 }
-#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-label {
+#aq-entry.aq-item .aq-label {
   color: inherit;
   font-size: inherit;
   line-height: inherit;
   font-weight: inherit;
 }
-#youview-menu-queue.youview-menu-queue-item:active .youview-menu-queue-row {
+#aq-entry.aq-item:active .aq-row {
   background: rgba(128, 128, 128, 0.18);
 }
 
-#youview-pull-handle {
+/* App settings entry — mirrors queue menu styling for light/dark sheets. */
+#as-entry {
+  display: block !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  cursor: pointer;
+}
+#as-entry.as-item {
+  width: 100%;
+  border: 0;
+  background: transparent !important;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  box-sizing: border-box;
+  padding: 0;
+  margin: 0;
+}
+#as-entry.as-item .as-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 12px 16px;
+  min-height: 48px;
+  box-sizing: border-box;
+  color: inherit;
+}
+#as-entry.as-item .as-icon {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  color: inherit;
+  fill: currentColor;
+  flex: 0 0 auto;
+}
+#as-entry.as-item .as-label {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: inherit;
+}
+#as-entry.as-item:active .as-row {
+  background: rgba(128, 128, 128, 0.18);
+}
+
+/* Hide Shorts shelves / carousels in the home feed when enabled in prefs.
+   JS also marks matching shelf roots with [data-hs="1"]; keep CSS broad for
+   lockups / grids that omit classic /shorts/ hrefs. Never target the Shorts player. */
+html.hide-shorts-rails ytm-reel-shelf-renderer,
+html.hide-shorts-rails ytm-rich-shelf-renderer,
+html.hide-shorts-rails ytm-shorts-lockup-view-model,
+html.hide-shorts-rails ytm-shorts-lockup-view-model-v2,
+html.hide-shorts-rails ytm-reel-item-renderer,
+html.hide-shorts-rails ytm-rich-section-renderer:has(a[href*="/shorts/"]),
+html.hide-shorts-rails ytm-rich-section-renderer:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails ytm-rich-section-renderer:has(ytm-shorts-lockup-view-model-v2),
+html.hide-shorts-rails ytm-rich-section-renderer:has(ytm-reel-item-renderer),
+html.hide-shorts-rails ytm-horizontal-card-list-renderer:has(a[href*="/shorts/"]),
+html.hide-shorts-rails ytm-horizontal-card-list-renderer:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails ytm-horizontal-card-list-renderer:has(ytm-reel-item-renderer),
+html.hide-shorts-rails grid-shelf-view-model:has(a[href*="/shorts/"]),
+html.hide-shorts-rails grid-shelf-view-model:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails grid-shelf-view-model:has(ytm-shorts-lockup-view-model-v2),
+html.hide-shorts-rails grid-shelf-view-model:has(ytm-reel-item-renderer),
+html.hide-shorts-rails ytm-item-section-renderer:has(a[href*="/shorts/"]),
+html.hide-shorts-rails ytm-item-section-renderer:has(ytm-shorts-lockup-view-model),
+html.hide-shorts-rails ytm-item-section-renderer:has(ytm-reel-item-renderer),
+html.hide-shorts-rails [data-hs="1"] {
+  display: none !important;
+  height: 0 !important;
+  max-height: 0 !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+/* Host shells for closed-shadow chrome (styles for internals live in the shadow). */
+#cs-host,
+#ph-host {
+  display: block;
+}
+#ph-host {
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
   height: 28px;
   z-index: 2147483000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   pointer-events: auto;
-  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.45), transparent);
-}
-#youview-pull-handle::after {
-  content: "";
-  width: 42px;
-  height: 4px;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.7);
 }
 
 /* Chrome-only: hide our pull-handle / comment search in mini/pip/fullscreen.
    Do NOT hide YouTube's top bar here — that left an empty band and cropped FS.
    Do NOT force position:fixed player fill — that blacks the GeckoView surface. */
-html.youview-mini #youview-pull-handle,
-html.youview-pip #youview-pull-handle,
-html.youview-fullscreen #youview-pull-handle,
-html.youview-fullscreen #youview-comment-search,
-html.youview-pip #youview-comment-search,
-html.youview-mini #youview-comment-search {
+html.mode-mini #ph-host,
+html.mode-pip #ph-host,
+html.mode-fs #ph-host,
+html.mode-fs #cs-host,
+html.mode-pip #cs-host,
+html.mode-mini #cs-host {
   display: none !important;
 }

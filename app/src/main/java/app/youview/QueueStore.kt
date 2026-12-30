@@ -98,11 +98,16 @@ class QueueStore(private val file: File) {
         return removed
     }
 
+    /**
+     * Reorder upcoming items. Index 0 (now playing) is pinned and cannot move
+     * or be displaced. [from] and [to] must both be >= 1.
+     */
     fun move(from: Int, to: Int): Boolean {
         if (from !in items.indices || to !in items.indices || from == to) return false
+        // Now-playing stays first; upcoming items only.
+        if (from == 0 || to == 0) return false
         val item = items.removeAt(from)
         items.add(to, item)
-        // Now-playing is always index 0 after any reorder that the UI allows.
         currentIndex = if (items.isEmpty()) -1 else 0
         save()
         return true

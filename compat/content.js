@@ -1,7 +1,4 @@
 (() => {
-  if (window.__youviewHelper) return;
-  window.__youviewHelper = true;
-
   /**
    * Mini-player architecture (native + helper):
    * Native keeps two GeckoSessions. browseSession stays on the feed/search/history
@@ -9,10 +6,19 @@
    * {type:"collapse"} so MainActivity docks playerSession above the bottom bar
    * and shows browseSession again — no history.back() required. Close loads
    * about:blank on the player session.
+   *
+   * Page-visible identifiers intentionally avoid the product brand. Healthcheck
+   * sets window.__helperHarness before injection to expose __youviewCompat.
    */
+  const harness = !!(typeof window !== "undefined" && window.__helperHarness);
+  if (harness && window.__youviewCompat) return;
+
   const NATIVE = "browser";
   const messages = [];
-  let selectors = window.__YOUVIEW_SELECTORS__ || null;
+  let selectors = (harness && window.__helperSelectors) || null;
+  let i18nCatalog = (harness && window.__helperI18n) || null;
+  let lastAvatarUrl = "";
+  let lastAvatarSignedIn = null;
   let lastVideoId = "";
   let endedSentFor = "";
   let pullStartY = 0;
@@ -33,11 +39,23 @@
   let watchdogTimer = null;
   let watchdogGen = 0;
   let armBaselineTime = 0;
-  let pendingReq = new Map();
-  let reqSeq = 0;
-  const REQ = "__youview_req";
-  const RES = "__youview_res";
-  const LOG = "__youview_log";
+  const hookedVideos = new WeakSet();
+  let commentSearchHost = null;
+  let commentSearchShadow = null;
+  /** Nodes we hid with display:none for the active comment filter. */
+  let commentHiddenNodes = [];
+  /** Folded query last applied; empty when filter is cleared. */
+  let commentFilterQuery = "";
+  /** Thread count at last apply — tick reapplies only when this changes. */
+  let commentFilterThreadCount = -1;
+  /** True while a non-empty filter is applied (including after clear races). */
+  let commentFilterActive = false;
+  /** Remaining continuation clicks while a filter is active. */
+  let commentLoadMoreBudget = 0;
+  /** Panels already identified as comments — skip title/text rescans on tick. */
+  const knownCommentsPanels = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+  let pullHandleHost = null;
+  let pullHandleShadow = null;
   const NEAR_END_SECONDS = 0.75;
   // Seeking the scrubber to the end often lands 1–2s early before YT shows Up next.
   const SEEK_END_SECONDS = 2.5;
@@ -52,7 +70,9 @@
 
   function send(payload) {
     messages.push(payload);
-    window.__youviewMessages = messages;
+    if (harness) {
+      try { window.__youviewMessages = messages; } catch (_) {}
+    }
     const rt = runtime();
     if (rt && rt.sendNativeMessage) {
       try { rt.sendNativeMessage(NATIVE, payload); } catch (_) {}
@@ -211,7 +231,7 @@
 
   function inPlayerArea(target) {
     if (!target || !target.closest) return false;
-    if (target.closest("#youview-pull-handle")) return true;
+    if (target.closest("#ph-host")) return true;
     const sel = (selectors && selectors.player) || "video";
     try { return !!target.closest(sel); } catch (_) { return false; }
   }
@@ -354,58 +374,438 @@
     });
   }, true);
 
-  function commentNodes() {
-    return $all(selectors && selectors.commentNodes);
-  }
-
-  function openComments() {
-    if (commentNodes().length) return true;
-    const opener = firstMatch(selectors && selectors.commentOpen);
-    if (!opener) return false;
-    try { opener.click(); } catch (_) {}
-    const inner = opener.querySelector && opener.querySelector("button, [role='button'], a");
-    if (inner) {
-      try { inner.click(); } catch (_) {}
+  function foldText(value) {
+    const raw = String(value || "");
+    try {
+      return raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+    } catch (_) {
+      return raw.toLowerCase();
     }
-    return commentNodes().length > 0;
   }
 
-  function commentsAnchor() {
-    return firstMatch(selectors && selectors.commentsPanel) || firstMatch(selectors && selectors.commentsRoot);
+  function isDisplayed(node) {
+    if (!node) return false;
+    try {
+      const style = window.getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+        return false;
+      }
+      if (node.offsetParent === null && style.position !== "fixed" && style.position !== "sticky") {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
-  function ensureCommentSearch() {
-    const commentsRoot = commentsAnchor();
-    if (!commentsRoot || !commentsRoot.parentNode) return false;
-    if (document.getElementById("youview-comment-search")) return true;
-    const bar = document.createElement("div");
-    bar.id = "youview-comment-search";
-    bar.innerHTML = '<input type="search" placeholder="Rechercher dans les commentaires" /><span></span>';
-    const input = bar.querySelector("input");
-    const count = bar.querySelector("span");
-    input.addEventListener("input", () => filterComments(input.value, count));
-    commentsRoot.parentNode.insertBefore(bar, commentsRoot);
+  function rememberCommentsPanel(node) {
+    if (node && knownCommentsPanels) {
+      try { knownCommentsPanels.add(node); } catch (_) {}
+    }
     return true;
   }
 
-  function filterComments(query, countEl) {
-    const q = (query || "").trim().toLowerCase();
-    const nodes = commentNodes();
-    let visible = 0;
-    nodes.forEach((node) => {
-      const text = (node.textContent || "").toLowerCase();
-      const match = !q || text.includes(q);
-      node.style.display = match ? "" : "none";
-      if (match) visible += 1;
-    });
-    const label = countEl || document.querySelector("#youview-comment-search span");
-    if (label) label.textContent = q ? visible + " résultat(s)" : "";
-    if (q) {
-      const more = $(selectors && selectors.commentMore);
-      if (more && nodes.length < 40) {
-        try { more.click(); } catch (_) {}
+  function panelLooksLikeComments(node) {
+    if (!node) return false;
+    if (knownCommentsPanels) {
+      try {
+        if (knownCommentsPanels.has(node)) return true;
+      } catch (_) {}
+    }
+    // Skip tiny teasers on the watch page (closed entry point).
+    if (
+      node.matches &&
+      node.matches(
+        "comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model, yt-video-metadata-carousel-view-model",
+      )
+    ) {
+      return false;
+    }
+    const target = (
+      node.getAttribute("target-id") ||
+      node.getAttribute("panel-id") ||
+      node.getAttribute("visibility") ||
+      node.id ||
+      ""
+    ).toLowerCase();
+    if (/playlist|chapter|transcript|donation|fundraiser|product|shop|poll|live-chat|chat-panel/.test(target)) {
+      return false;
+    }
+    if (/comment/.test(target)) return rememberCommentsPanel(node);
+    if (
+      node.querySelector(
+        "ytm-comments-header-renderer, ytm-comments-section-renderer, ytm-comment-section-renderer, " +
+          "ytm-comment-thread-renderer, yt-comment-thread-view-model, ytm-comment-view-model, " +
+          "yt-comment-view-model, ytm-comment-simplebox-renderer, sort-filter-sub-menu-renderer",
+      )
+    ) {
+      return rememberCommentsPanel(node);
+    }
+    // Freshly opened sheets often paint the title before threads hydrate.
+    // Read a small title/header node only — never whole-panel innerText (tick).
+    let titleText = "";
+    try {
+      const title = node.querySelector(
+        "ytm-comments-header-renderer, ytm-engagement-panel-title-header-renderer, " +
+          "#header, h2, h1, [class*='title']",
+      );
+      titleText = foldText(
+        ((title && (title.getAttribute("aria-label") || title.textContent)) || "").slice(0, 80),
+      );
+    } catch (_) {}
+    if (
+      titleText.indexOf("commentaire") >= 0 ||
+      /(^|\s)comments?(\s|$)/.test(titleText) ||
+      titleText.indexOf("comentarios") >= 0 ||
+      titleText.indexOf("kommentare") >= 0
+    ) {
+      return rememberCommentsPanel(node);
+    }
+    return false;
+  }
+
+  function commentsPanelEl() {
+    const sels = (selectors && selectors.commentsPanel) ||
+      "ytm-engagement-panel-section-list-renderer, bottom-sheet-container, .ytSpecBottomSheetLayoutHost, [role='dialog']";
+    const parts = String(sels).split(",").map((p) => p.trim()).filter(Boolean);
+    for (const part of parts) {
+      let nodes = [];
+      try { nodes = Array.from(document.querySelectorAll(part)); } catch (_) { continue; }
+      for (const node of nodes) {
+        if (!isDisplayed(node)) continue;
+        if (!panelLooksLikeComments(node)) continue;
+        return node;
       }
     }
+    const header = document.querySelector("ytm-comments-header-renderer");
+    if (header && isDisplayed(header)) {
+      return (
+        header.closest(
+          "ytm-engagement-panel-section-list-renderer, ytm-comments-section-renderer, " +
+            "bottom-sheet-container, .ytSpecBottomSheetLayoutHost, [role='dialog']",
+        ) || header.parentElement
+      );
+    }
+    return null;
+  }
+
+  function commentThreadSelector() {
+    return (
+      (selectors && selectors.commentNodes) ||
+      "ytm-comment-thread-renderer, yt-comment-thread-view-model, ytm-comment-view-model, yt-comment-view-model, ytd-comment-thread-renderer"
+    );
+  }
+
+  function commentNodes(panel) {
+    const root = panel || commentsPanelEl() || document;
+    const sel = commentThreadSelector();
+    const raw = (() => {
+      try { return Array.from(root.querySelectorAll(sel)); } catch (_) { return []; }
+    })();
+    // Prefer thread roots; drop nested replies / composer / teasers.
+    const threads = [];
+    raw.forEach((node) => {
+      const tag = (node.tagName || "").toLowerCase();
+      if (tag.indexOf("simplebox") >= 0) return;
+      if (tag.indexOf("teaser") >= 0) return;
+      if (tag.indexOf("entry-point") >= 0) return;
+      // Keep outermost matching ancestor only — O(depth) via closest, not O(n²).
+      try {
+        if (node.parentElement && node.parentElement.closest(sel)) return;
+      } catch (_) {}
+      threads.push(node);
+    });
+    return threads;
+  }
+
+  function openComments() {
+    if (commentsPanelEl()) return true;
+    const openers = [];
+    const primary = firstMatch(selectors && selectors.commentOpen);
+    if (primary) openers.push(primary);
+    try {
+      Array.from(
+        document.querySelectorAll(
+          "comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model, " +
+            "yt-video-metadata-carousel-view-model, ytm-comments-entry-point-header-renderer, " +
+            "button, [role='button'], a",
+        ),
+      ).forEach((el) => {
+        const label = foldText(el.getAttribute("aria-label") || "");
+        const text = foldText((el.textContent || "").slice(0, 48));
+        if (
+          label.indexOf("comment") >= 0 ||
+          label.indexOf("commentaire") >= 0 ||
+          text.indexOf("commentaire") >= 0 ||
+          /(^|\s)comments?(\s|$)/.test(text)
+        ) {
+          openers.push(el);
+        }
+      });
+    } catch (_) {}
+    for (const opener of openers) {
+      try { opener.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+      try { opener.click(); } catch (_) {}
+      const inner = opener.querySelector && opener.querySelector("button, [role='button'], a");
+      if (inner && inner !== opener) {
+        try { inner.click(); } catch (_) {}
+      }
+      if (commentsPanelEl()) return true;
+    }
+    return !!commentsPanelEl();
+  }
+
+  function commentsHeader(panel) {
+    if (!panel) return null;
+    return (
+      panel.querySelector(
+        "ytm-comments-header-renderer, #header, .engagement-panel-title-header, " +
+          "[class*='engagement-panel'][class*='header'], h2, h1",
+      ) || null
+    );
+  }
+
+  function styleCommentSearchBar(bar, input, count) {
+    let sample = null;
+    try {
+      sample =
+        commentsHeader(commentsPanelEl()) ||
+        document.querySelector("ytm-comments-header-renderer, ytm-comment-simplebox-renderer, yt-formatted-string");
+    } catch (_) {}
+    const style = sampleMenuStyle(sample);
+    bar.style.cssText =
+      "display:flex;gap:8px;align-items:center;margin:8px 12px 4px;padding:8px 10px;" +
+      "border-radius:18px;background:rgba(128,128,128,0.14);color:" + style.textColor + ";";
+    if (input) {
+      input.placeholder = t("comment_search_hint");
+      input.style.cssText =
+        "flex:1;border:0;outline:none;background:transparent;color:" + style.textColor +
+        ";font-size:" + style.fontSize + ";font-family:" + style.fontFamily +
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
+      try { input.dir = injectLangTag() === "ar" ? "rtl" : "auto"; } catch (_) {}
+    }
+    if (count) {
+      count.style.cssText =
+        "color:" + style.iconColor + ";font-size:12px;white-space:nowrap;font-family:" +
+        style.fontFamily + ";";
+    }
+  }
+
+  function restoreHiddenCommentNodes() {
+    commentHiddenNodes.forEach((node) => {
+      try { node.style.removeProperty("display"); } catch (_) {}
+    });
+    commentHiddenNodes = [];
+    commentFilterActive = false;
+  }
+
+  function removeCommentSearch() {
+    restoreHiddenCommentNodes();
+    commentFilterQuery = "";
+    commentFilterThreadCount = -1;
+    commentLoadMoreBudget = 0;
+    if (commentSearchHost) {
+      try { commentSearchHost.remove(); } catch (_) {}
+    }
+    commentSearchHost = null;
+    commentSearchShadow = null;
+    const leftover = document.getElementById("cs-host");
+    if (leftover) leftover.remove();
+  }
+
+  function bindCommentSearchInput(input, count) {
+    // stopPropagation only — stopImmediatePropagation on capture "input"
+    // prevented the filter listener from running, so clears never restored rows.
+    const stopBubble = (event) => {
+      try { event.stopPropagation(); } catch (_) {}
+    };
+    ["keydown", "keyup", "keypress"].forEach((name) => {
+      input.addEventListener(name, stopBubble, true);
+    });
+    const onFilter = (event) => {
+      try { event.stopPropagation(); } catch (_) {}
+      filterComments(input.value, count);
+    };
+    input.addEventListener("input", onFilter, true);
+    input.addEventListener("search", onFilter, true);
+  }
+
+  function ensureCommentSearch() {
+    const panel = commentsPanelEl();
+    if (!panel) {
+      removeCommentSearch();
+      return false;
+    }
+    if (commentSearchHost && commentSearchHost.isConnected && commentSearchShadow) {
+      if (!panel.contains(commentSearchHost)) {
+        placeCommentSearch(panel);
+      }
+      const input = commentSearchShadow.querySelector("input");
+      const count = commentSearchShadow.querySelector("span");
+      if (input && input.placeholder !== t("comment_search_hint")) {
+        styleCommentSearchBar(input.parentElement, input, count);
+      }
+      return true;
+    }
+    commentSearchHost = document.createElement("div");
+    commentSearchHost.id = "cs-host";
+    commentSearchShadow = commentSearchHost.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    style.textContent =
+      ":host{display:block;}" +
+      ".bar{display:flex;gap:8px;align-items:center;margin:8px 12px 4px;padding:8px 10px;" +
+      "background:rgba(128,128,128,0.14);border-radius:18px;}" +
+      "input{flex:1;border:0;outline:none;background:transparent;color:inherit;font:inherit;font-size:14px;}" +
+      "span{color:inherit;opacity:0.7;font-size:12px;white-space:nowrap;}";
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    bar.innerHTML = '<input type="search" autocomplete="off" enterkeyhint="search" /><span></span>';
+    commentSearchShadow.appendChild(style);
+    commentSearchShadow.appendChild(bar);
+    const input = bar.querySelector("input");
+    const count = bar.querySelector("span");
+    styleCommentSearchBar(bar, input, count);
+    bindCommentSearchInput(input, count);
+    placeCommentSearch(panel);
+    return true;
+  }
+
+  function placeCommentSearch(panel) {
+    if (!commentSearchHost || !panel) return;
+    const header = commentsHeader(panel);
+    if (header && header.parentNode) {
+      if (header.nextSibling) {
+        header.parentNode.insertBefore(commentSearchHost, header.nextSibling);
+      } else {
+        header.parentNode.appendChild(commentSearchHost);
+      }
+      return;
+    }
+    if (panel.firstChild) {
+      panel.insertBefore(commentSearchHost, panel.firstChild);
+    } else {
+      panel.appendChild(commentSearchHost);
+    }
+  }
+
+  function loadMoreComments(panel) {
+    if (!panel || commentLoadMoreBudget <= 0) return false;
+    const contSel =
+      (selectors && selectors.commentMore) ||
+      "ytm-continuation-item-renderer, yt-continuation-item-renderer";
+    let cont = null;
+    try { cont = panel.querySelector(contSel.split(",")[0].trim()); } catch (_) {}
+    if (!cont) {
+      try {
+        const parts = String(contSel).split(",").map((p) => p.trim()).filter(Boolean);
+        for (const part of parts) {
+          cont = panel.querySelector(part);
+          if (cont) break;
+        }
+      } catch (_) {}
+    }
+    if (!cont || !panel.contains(cont)) return false;
+    commentLoadMoreBudget -= 1;
+    try { cont.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    const btn = cont.querySelector("button");
+    if (btn) {
+      try { btn.click(); } catch (_) {}
+    }
+    return true;
+  }
+
+  function collectCommentCandidateTags(panel) {
+    if (!panel) return [];
+    const counts = {};
+    Array.from(panel.querySelectorAll("*")).forEach((el) => {
+      const tag = (el.tagName || "").toLowerCase();
+      if (!/comment|thread|continuation|engagement/i.test(tag)) return;
+      counts[tag] = (counts[tag] || 0) + 1;
+    });
+    return Object.keys(counts)
+      .sort()
+      .slice(0, 24)
+      .map((tag) => tag + ":" + counts[tag]);
+  }
+
+  /**
+   * @param {string} query
+   * @param {Element|null} countEl
+   * @param {{ fromTick?: boolean }} [opts]
+   */
+  function filterComments(query, countEl, opts) {
+    opts = opts || {};
+    const panel = commentsPanelEl();
+    const rawQuery = (query || "").trim();
+    const q = foldText(rawQuery);
+    const nodes = commentNodes(panel);
+    const queryChanged = q !== commentFilterQuery;
+    const countChanged = nodes.length !== commentFilterThreadCount;
+
+    // tick(): reapply only when the query or thread count changed. Always
+    // fall through to restore when the input is empty but rows are still hidden.
+    if (opts.fromTick && !queryChanged && !countChanged && !(!q && commentFilterActive)) {
+      return {
+        total: nodes.length,
+        visible: commentFilterActive ? Math.max(0, nodes.length - commentHiddenNodes.length) : nodes.length,
+        skipped: true,
+      };
+    }
+
+    if (queryChanged) {
+      commentLoadMoreBudget = q ? 4 : 0;
+      commentFilterQuery = q;
+    }
+    commentFilterThreadCount = nodes.length;
+
+    restoreHiddenCommentNodes();
+
+    const label = countEl || (commentSearchShadow && commentSearchShadow.querySelector("span"));
+    let visible = nodes.length;
+
+    if (!q) {
+      if (label) label.textContent = "";
+      commentFilterActive = false;
+      commentFilterQuery = "";
+      const payload = {
+        type: "commentFilter",
+        total: nodes.length,
+        visible: nodes.length,
+        query: "",
+        candidateTags: nodes.length === 0 ? collectCommentCandidateTags(panel) : [],
+      };
+      send(payload);
+      return { total: nodes.length, visible: nodes.length };
+    }
+
+    visible = 0;
+    nodes.forEach((node) => {
+      const text = foldText(node.textContent || "");
+      const match = text.indexOf(q) >= 0;
+      try {
+        if (match) {
+          node.style.removeProperty("display");
+          visible += 1;
+        } else {
+          node.style.setProperty("display", "none", "important");
+          commentHiddenNodes.push(node);
+        }
+      } catch (_) {
+        if (match) visible += 1;
+      }
+    });
+    commentFilterActive = true;
+    if (label) label.textContent = formatCommentResults(visible);
+    if (panel && nodes.length < 60) loadMoreComments(panel);
+
+    send({
+      type: "commentFilter",
+      total: nodes.length,
+      visible: visible,
+      query: rawQuery.slice(0, 48),
+      candidateTags: nodes.length === 0 ? collectCommentCandidateTags(panel) : [],
+    });
     return { total: nodes.length, visible };
   }
 
@@ -476,8 +876,8 @@
   function hookVideo() {
     const video = videoEl();
     if (!video) return;
-    if (!video.__youviewHooked) {
-      video.__youviewHooked = true;
+    if (!hookedVideos.has(video)) {
+      hookedVideos.add(video);
       ["play", "pause", "ended", "timeupdate", "seeked", "emptied", "loadedmetadata", "canplay", "loadeddata"].forEach((name) => {
         video.addEventListener(name, () => {
           const id = videoIdFromLocation();
@@ -518,19 +918,33 @@
 
   function ensurePullHandle() {
     if (!videoIdFromLocation() || uiMode === "mini" || uiMode === "pip" || uiMode === "fullscreen") {
-      const existing = document.getElementById("youview-pull-handle");
-      if (existing) existing.remove();
+      if (pullHandleHost) {
+        try { pullHandleHost.remove(); } catch (_) {}
+        pullHandleHost = null;
+        pullHandleShadow = null;
+      }
+      const leftover = document.getElementById("ph-host");
+      if (leftover) leftover.remove();
       return;
     }
     const player = firstMatch(selectors && selectors.player);
     if (!player) return;
-    let handle = document.getElementById("youview-pull-handle");
-    if (!handle) {
-      handle = document.createElement("div");
-      handle.id = "youview-pull-handle";
-      handle.setAttribute("role", "button");
-      handle.setAttribute("aria-label", "Réduire le lecteur");
-      handle.addEventListener("touchstart", (event) => {
+    if (!pullHandleHost) {
+      pullHandleHost = document.createElement("div");
+      pullHandleHost.id = "ph-host";
+      pullHandleHost.setAttribute("role", "button");
+      pullHandleHost.setAttribute("aria-label", t("reduce_player"));
+      pullHandleShadow = pullHandleHost.attachShadow({ mode: "closed" });
+      const style = document.createElement("style");
+      style.textContent =
+        ":host{display:flex;align-items:center;justify-content:center;height:28px;" +
+        "background:linear-gradient(to bottom,rgba(0,0,0,0.45),transparent);}" +
+        ".grip{width:42px;height:4px;border-radius:2px;background:rgba(255,255,255,0.7);}";
+      const grip = document.createElement("div");
+      grip.className = "grip";
+      pullHandleShadow.appendChild(style);
+      pullHandleShadow.appendChild(grip);
+      pullHandleHost.addEventListener("touchstart", (event) => {
         const touch = event.touches && event.touches[0];
         if (!touch) return;
         pullArmed = true;
@@ -538,7 +952,7 @@
         pullStartY = touch.clientY;
         pullStartX = touch.clientX;
       }, { passive: true });
-      handle.addEventListener("click", (event) => {
+      pullHandleHost.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
         emitCollapse();
@@ -550,12 +964,12 @@
       const style = window.getComputedStyle(host);
       if (style.position === "static") host.style.position = "relative";
     } catch (_) {}
-    if (handle.parentNode !== host) host.appendChild(handle);
+    if (pullHandleHost.parentNode !== host) host.appendChild(pullHandleHost);
   }
 
   function ensureWatchQueueButton() {
     // Current-video "add to queue" UI removed: now-playing is auto-queued.
-    const existing = document.getElementById("youview-watch-queue");
+    const existing = document.getElementById("aq-watch");
     if (existing) existing.remove();
     return false;
   }
@@ -576,14 +990,18 @@
   }
 
   function sampleMenuStyle(sample) {
-    // Match neighboring row ink + typography so light/dark sheets look native.
+    // Copy computed styles from a sibling native entry so light/dark, font,
+    // spacing and row height match YouTube exactly.
     let textColor = "";
     let iconColor = "";
     let fontSize = "";
     let fontWeight = "";
+    let fontFamily = "";
+    let letterSpacing = "";
     let lineHeight = "";
     let pad = "";
     let gap = "";
+    let minHeight = "";
     let iconSize = 24;
     try {
       if (sample) {
@@ -594,9 +1012,16 @@
         textColor = textStyle.color || "";
         fontSize = textStyle.fontSize || "";
         fontWeight = textStyle.fontWeight || "";
+        fontFamily = textStyle.fontFamily || "";
+        letterSpacing = textStyle.letterSpacing || "";
         lineHeight = textStyle.lineHeight || "";
         const rowStyle = window.getComputedStyle(sample);
         pad = rowStyle.padding || "";
+        minHeight = rowStyle.minHeight || "";
+        if (!minHeight || minHeight === "0px") {
+          const h = sample.getBoundingClientRect().height;
+          if (h > 0) minHeight = Math.round(h) + "px";
+        }
         if (iconEl) {
           const iconStyle = window.getComputedStyle(iconEl);
           iconColor = iconStyle.color || textColor;
@@ -616,14 +1041,34 @@
         textColor = window.getComputedStyle(document.body).color || "";
       } catch (_) {}
     }
+    if (!fontFamily) {
+      try {
+        fontFamily = window.getComputedStyle(document.body).fontFamily || "";
+      } catch (_) {}
+    }
     if (!textColor) textColor = "#f1f1f1";
     if (!iconColor) iconColor = textColor;
-    if (!fontSize) fontSize = "16px";
+    if (!fontSize) fontSize = "14px";
     if (!fontWeight) fontWeight = "400";
-    if (!lineHeight || lineHeight === "normal") lineHeight = "22px";
+    if (!fontFamily) fontFamily = "Roboto, Arial, sans-serif";
+    if (!letterSpacing) letterSpacing = "normal";
+    if (!lineHeight || lineHeight === "normal") lineHeight = "20px";
     if (!pad) pad = "12px 16px";
     if (!gap) gap = "16px";
-    return { textColor, iconColor, fontSize, fontWeight, lineHeight, pad, gap, iconSize };
+    if (!minHeight) minHeight = "48px";
+    return {
+      textColor,
+      iconColor,
+      fontSize,
+      fontWeight,
+      fontFamily,
+      letterSpacing,
+      lineHeight,
+      pad,
+      gap,
+      minHeight,
+      iconSize,
+    };
   }
 
   const QUEUE_ICON_PATH =
@@ -644,13 +1089,14 @@
   }
 
   function buildQueueMenuItem(info, sample) {
+    const labelText = t("queue_add_label");
     // Prefer cloning a real YouTube row so padding/icon/type match exactly.
     if (sample && sample.cloneNode) {
       const item = sample.cloneNode(true);
-      item.id = "youview-menu-queue";
+      item.id = "aq-entry";
       item.setAttribute("role", "menuitem");
-      item.setAttribute("aria-label", "Ajouter à la file");
-      item.setAttribute("title", "Ajouter à la file");
+      item.setAttribute("aria-label", labelText);
+      item.setAttribute("title", labelText);
       try { item.removeAttribute("href"); } catch (_) {}
       const labels = item.querySelectorAll(
         "yt-formatted-string, .yt-core-attributed-string, span, p",
@@ -662,12 +1108,12 @@
         if (labeled) return;
         // Skip tiny accessibility-only nodes inside icons.
         if (text.length < 2) return;
-        node.textContent = "Ajouter à la file";
+        node.textContent = labelText;
         labeled = true;
       });
       if (!labeled) {
         const fallback = document.createElement("span");
-        fallback.textContent = "Ajouter à la file";
+        fallback.textContent = labelText;
         item.appendChild(fallback);
       }
       const path = item.querySelector("svg path, c3-icon path, yt-icon path");
@@ -686,29 +1132,31 @@
     }
 
     const item = document.createElement(menuItemLooksLikeYouTube(sample) ? sample.tagName.toLowerCase() : "button");
-    item.id = "youview-menu-queue";
+    item.id = "aq-entry";
     item.setAttribute("role", "menuitem");
-    item.setAttribute("aria-label", "Ajouter à la file");
-    item.setAttribute("title", "Ajouter à la file");
-    item.className = (sample && sample.className) || "youview-menu-queue-item";
+    item.setAttribute("aria-label", labelText);
+    item.setAttribute("title", labelText);
+    item.className = (sample && sample.className) || "aq-item";
     const style = sampleMenuStyle(sample);
     item.style.cssText =
-      "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;";
+      "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;" +
+      "font-family:" + style.fontFamily + ";";
     item.style.color = style.textColor;
     item.innerHTML =
-      '<div class="youview-menu-queue-row">' +
-      '<span class="youview-menu-queue-icon" aria-hidden="true">' +
+      '<div class="aq-row">' +
+      '<span class="aq-icon" aria-hidden="true">' +
       '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
       '<path fill="currentColor" d="' + QUEUE_ICON_PATH + '"/>' +
       "</svg></span>" +
-      '<span class="youview-menu-queue-label">Ajouter à la file</span>' +
+      '<span class="aq-label"></span>' +
       "</div>";
-    const row = item.querySelector(".youview-menu-queue-row");
-    const icon = item.querySelector(".youview-menu-queue-icon");
-    const label = item.querySelector(".youview-menu-queue-label");
+    const row = item.querySelector(".aq-row");
+    const icon = item.querySelector(".aq-icon");
+    const label = item.querySelector(".aq-label");
+    if (label) label.textContent = labelText;
     if (row) {
       row.style.cssText =
-        "display:flex;align-items:center;box-sizing:border-box;min-height:48px;" +
+        "display:flex;align-items:center;box-sizing:border-box;min-height:" + style.minHeight + ";" +
         "gap:" + style.gap + ";padding:" + style.pad + ";color:" + style.textColor + ";";
     }
     if (icon) {
@@ -719,14 +1167,15 @@
     if (label) {
       label.style.cssText =
         "color:" + style.textColor + ";font-size:" + style.fontSize +
-        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight +
+        ";font-family:" + style.fontFamily + ";letter-spacing:" + style.letterSpacing + ";";
     }
     bindQueueMenuClick(item, info);
     return item;
   }
 
   function ensureMenuQueueItem() {
-    const existing = document.getElementById("youview-menu-queue");
+    const existing = document.getElementById("aq-entry");
     if (existing) existing.remove();
     const host = findOpenMenuHost();
     if (!host) return false;
@@ -744,6 +1193,464 @@
       host.insertBefore(item, host.firstChild);
     }
     return true;
+  }
+
+  /** Prefs pushed from native (hide Shorts shelves, ui language, etc.). */
+  let helperPrefs = {
+    hideShortsShelves: false,
+    uiLanguage: "auto",
+  };
+
+  const SETTINGS_ICON_PATH =
+    "M19.14,12.94a7.43,7.43,0,0,0,.05-.94,7.43,7.43,0,0,0-.05-.94l2.03-1.58a.5.5,0,0,0,.12-.64l-1.92-3.32a.5.5,0,0,0-.6-.22l-2.39.96a7.2,7.2,0,0,0-1.62-.94l-.36-2.54A.5.5,0,0,0,13.9,1h-3.8a.5.5,0,0,0-.49.42l-.36,2.54a7.2,7.2,0,0,0-1.62.94l-2.39-.96a.5.5,0,0,0-.6.22L2.72,8.48a.5.5,0,0,0,.12.64l2.03,1.58a7.43,7.43,0,0,0-.05.94,7.43,7.43,0,0,0,.05.94L2.84,14.52a.5.5,0,0,0-.12.64l1.92,3.32a.5.5,0,0,0,.6.22l2.39-.96a7.2,7.2,0,0,0,1.62.94l.36,2.54a.5.5,0,0,0,.49.42h3.8a.5.5,0,0,0,.49-.42l.36-2.54a7.2,7.2,0,0,0,1.62-.94l2.39.96a.5.5,0,0,0,.6-.22l1.92-3.32a.5.5,0,0,0-.12-.64ZM12,15.5A3.5,3.5,0,1,1,15.5,12,3.5,3.5,0,0,1,12,15.5Z";
+
+  function pageLangTag() {
+    try {
+      const raw = (
+        document.documentElement.lang ||
+        document.documentElement.getAttribute("xml:lang") ||
+        (navigator.language || "en")
+      ).trim();
+      return normalizeLangTag(raw);
+    } catch (_) {
+      return "en";
+    }
+  }
+
+  function normalizeLangTag(raw) {
+    const lower = String(raw || "en").toLowerCase().replace("_", "-");
+    if (lower.indexOf("zh") === 0) return "zh-CN";
+    if (lower.indexOf("pt") === 0) return "pt-BR";
+    if (lower.indexOf("in") === 0) return "id";
+    const primary = lower.split("-")[0];
+    const supported = [
+      "en", "fr", "es", "pt-BR", "de", "it", "ru", "ar", "hi", "zh-CN", "ja", "ko", "id", "tr",
+    ];
+    if (supported.indexOf(lower) >= 0) return lower;
+    if (supported.indexOf(primary) >= 0) return primary;
+    return "en";
+  }
+
+  function injectLangTag() {
+    const pref = helperPrefs && helperPrefs.uiLanguage;
+    if (!pref || pref === "auto") return pageLangTag();
+    return normalizeLangTag(pref);
+  }
+
+  function t(key) {
+    const lang = injectLangTag();
+    const entry = i18nCatalog && i18nCatalog[key];
+    if (!entry) return key;
+    return entry[lang] || entry.en || key;
+  }
+
+  function refreshInjectedLabels() {
+    const queueLabel = t("queue_add_label");
+    const settingsLabel = appSettingsLabel();
+    const aq = document.getElementById("aq-entry");
+    if (aq) {
+      try {
+        aq.setAttribute("aria-label", queueLabel);
+        aq.setAttribute("title", queueLabel);
+      } catch (_) {}
+      const labels = aq.querySelectorAll(
+        "yt-formatted-string, .yt-core-attributed-string, span, p, .aq-label",
+      );
+      let labeled = false;
+      labels.forEach((node) => {
+        const text = (node.textContent || "").trim();
+        if (!text || labeled || text.length < 2) return;
+        node.textContent = queueLabel;
+        labeled = true;
+      });
+    }
+    const as = document.getElementById("as-entry");
+    if (as) {
+      try {
+        as.setAttribute("aria-label", settingsLabel);
+        as.setAttribute("title", settingsLabel);
+      } catch (_) {}
+      const labels = as.querySelectorAll(
+        "yt-formatted-string, .yt-core-attributed-string, span, p, .as-label",
+      );
+      let labeled = false;
+      labels.forEach((node) => {
+        const text = (node.textContent || "").trim();
+        if (!text || labeled || text.length < 2) return;
+        node.textContent = settingsLabel;
+        labeled = true;
+      });
+    }
+    if (commentSearchShadow) {
+      const input = commentSearchShadow.querySelector("input");
+      const count = commentSearchShadow.querySelector("span");
+      if (input) styleCommentSearchBar(input.parentElement, input, count);
+    }
+  }
+
+  function appSettingsLabel() {
+    return t("settings_entry_fallback") || t("settings_title");
+  }
+
+  function formatCommentResults(count) {
+    const lang = injectLangTag();
+    const n = Number(count) || 0;
+    // Lightweight pluralization for the injected comment search label.
+    const forms = {
+      en: [n + " result", n + " results"],
+      fr: [n + " résultat", n + " résultats"],
+      es: [n + " resultado", n + " resultados"],
+      "pt-BR": [n + " resultado", n + " resultados"],
+      de: [n + " Ergebnis", n + " Ergebnisse"],
+      it: [n + " risultato", n + " risultati"],
+      ru: [n + " результат", n + " результатов"],
+      ar: [n + " نتيجة", n + " نتائج"],
+      hi: [n + " परिणाम", n + " परिणाम"],
+      "zh-CN": [n + " 个结果", n + " 个结果"],
+      ja: [n + " 件", n + " 件"],
+      ko: ["결과 " + n + "개", "결과 " + n + "개"],
+      id: [n + " hasil", n + " hasil"],
+      tr: [n + " sonuç", n + " sonuç"],
+    };
+    const pair = forms[lang] || forms.en;
+    return n === 1 ? pair[0] : pair[1];
+  }
+
+  function isLibraryPage() {
+    try {
+      const path = (location.pathname || "").toLowerCase();
+      return (
+        path.indexOf("/feed/library") >= 0 ||
+        path.indexOf("/feed/you") >= 0 ||
+        path === "/library"
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function collectVisibleMenuTexts() {
+    const nodes = $all(selectors && selectors.menuItem);
+    const fromMenu = nodes
+      .filter((node) => {
+        try {
+          const style = window.getComputedStyle(node);
+          return style.display !== "none" && style.visibility !== "hidden" && node.offsetParent !== null;
+        } catch (_) {
+          return false;
+        }
+      })
+      .map((n) => (n.textContent || "").trim().toLowerCase())
+      .filter(Boolean);
+    if (fromMenu.length) return fromMenu;
+    return Array.from(
+      document.querySelectorAll(
+        "ytm-setting-item, ytm-compact-link-renderer, ytm-settings-option, [class*='setting']",
+      ),
+    )
+      .slice(0, 40)
+      .map((n) => (n.textContent || "").trim().toLowerCase())
+      .filter(Boolean);
+  }
+
+  function looksLikeSettingsTexts(texts) {
+    if (!texts || !texts.length) return false;
+    // Video action sheets must not get a settings row.
+    const videoMenu = texts.some((t) =>
+      /ajouter à la file|add to queue|enregistrer|save to|partager|share|pas intéress|not interested|ne pas recommander|don't recommend|signaler|report/.test(t),
+    );
+    if (videoMenu) return false;
+    const hits = texts.filter((t) =>
+      /paramètres|settings|apparence|appearance|notifications|général|general|lecture|playback|données|data|confidentialité|privacy|compte|account|thème|theme|historique|history|achats|purchases/.test(t),
+    );
+    return hits.length >= 2;
+  }
+
+  function isSettingsUrl() {
+    try {
+      const path = (location.pathname || "").toLowerCase();
+      return (
+        path.indexOf("/account") >= 0 ||
+        path.indexOf("/select_site") >= 0 ||
+        path.indexOf("/preferences") >= 0 ||
+        path.indexOf("/settings") >= 0 ||
+        path.indexOf("/paired_apps") >= 0
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isSettingsPageOrSheet() {
+    if (isSettingsUrl()) return true;
+    return looksLikeSettingsTexts(collectVisibleMenuTexts());
+  }
+
+  function findSettingsHost() {
+    if (!isSettingsPageOrSheet()) return null;
+    if (isSettingsUrl()) {
+      return (
+        document.querySelector(
+          "ytm-settings-list, ytm-setting-collection-renderer, ytm-browse ytm-item-section-renderer, ytm-browse, [role='list']",
+        ) || document.querySelector("ytm-app") || document.body
+      );
+    }
+    return findOpenMenuHost();
+  }
+
+  function openNativeYouViewSettings(event) {
+    if (event) {
+      try {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+      } catch (_) {}
+    }
+    send({ type: "openYouViewSettings" });
+  }
+
+  function buildSettingsMenuItem(sample) {
+    const label = appSettingsLabel();
+    if (menuItemLooksLikeYouTube(sample)) {
+      const item = sample.cloneNode(true);
+      item.id = "as-entry";
+      item.setAttribute("role", "menuitem");
+      item.setAttribute("aria-label", label);
+      item.setAttribute("title", label);
+      try { item.removeAttribute("href"); } catch (_) {}
+      const labels = item.querySelectorAll(
+        "yt-formatted-string, .yt-core-attributed-string, span, p",
+      );
+      let labeled = false;
+      labels.forEach((node) => {
+        const text = (node.textContent || "").trim();
+        if (!text || labeled || text.length < 2) return;
+        node.textContent = label;
+        labeled = true;
+      });
+      if (!labeled) {
+        const fallback = document.createElement("span");
+        fallback.textContent = label;
+        item.appendChild(fallback);
+      }
+      const path = item.querySelector("svg path, c3-icon path, yt-icon path");
+      if (path) {
+        try { path.setAttribute("d", SETTINGS_ICON_PATH); } catch (_) {}
+      }
+      item.addEventListener("click", openNativeYouViewSettings, true);
+      return item;
+    }
+
+    const item = document.createElement(sample && sample.tagName ? sample.tagName.toLowerCase() : "button");
+    item.id = "as-entry";
+    item.setAttribute("role", "menuitem");
+    item.setAttribute("aria-label", label);
+    item.setAttribute("title", label);
+    item.className = (sample && sample.className) || "as-item";
+    const style = sampleMenuStyle(sample);
+    item.style.cssText =
+      "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;";
+    item.style.color = style.textColor;
+    item.innerHTML =
+      '<div class="as-row">' +
+      '<span class="as-icon" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
+      '<path fill="currentColor" d="' + SETTINGS_ICON_PATH + '"/>' +
+      "</svg></span>" +
+      '<span class="as-label">' + label + "</span>" +
+      "</div>";
+    const row = item.querySelector(".as-row");
+    const icon = item.querySelector(".as-icon");
+    const labelEl = item.querySelector(".as-label");
+    if (row) {
+      row.style.cssText =
+        "display:flex;align-items:center;box-sizing:border-box;min-height:" + style.minHeight + ";" +
+        "gap:" + style.gap + ";padding:" + style.pad + ";color:" + style.textColor + ";";
+    }
+    if (icon) {
+      icon.style.cssText =
+        "display:inline-flex;flex:0 0 auto;width:" + style.iconSize + "px;height:" +
+        style.iconSize + "px;color:" + style.iconColor + ";";
+    }
+    if (labelEl) {
+      labelEl.style.cssText =
+        "color:" + style.textColor + ";font-size:" + style.fontSize +
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight +
+        ";font-family:" + style.fontFamily + ";letter-spacing:" + style.letterSpacing + ";";
+    }
+    item.style.fontFamily = style.fontFamily;
+    item.addEventListener("click", openNativeYouViewSettings, true);
+    return item;
+  }
+
+  function ensureSettingsMenuEntry() {
+    const existing = document.getElementById("as-entry");
+    if (!isSettingsPageOrSheet()) {
+      if (existing && existing.dataset.entryKind === "sheet") existing.remove();
+      return false;
+    }
+    if (existing) return true;
+    const host = findSettingsHost();
+    if (!host) return false;
+    const sample =
+      host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem'], ytm-setting-item, ytm-compact-link-renderer") ||
+      document.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem']");
+    const item = buildSettingsMenuItem(sample);
+    item.dataset.entryKind = "sheet";
+    const first =
+      host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem'], ytm-setting-item, ytm-compact-link-renderer") ||
+      host.firstChild;
+    if (first && first.parentNode) {
+      first.parentNode.insertBefore(item, first);
+    } else {
+      host.insertBefore(item, host.firstChild);
+    }
+    return true;
+  }
+
+  function ensureLibrarySettingsFallback() {
+    // Injected library pill removed: it covered YouTube search/gear and stole taps.
+    // Settings stay reachable via the gear-menu entry and a native You-tab long-press.
+    const existing = document.getElementById("ls-entry");
+    if (existing) existing.remove();
+    return false;
+  }
+
+  let lastPrefsAckKey = "";
+  let lastPrefsAckAt = 0;
+
+  function applyHelperPrefs(message) {
+    helperPrefs = {
+      hideShortsShelves: !!(message && message.hideShortsShelves),
+      uiLanguage: (message && message.uiLanguage) || "auto",
+    };
+    refreshInjectedLabels();
+    try {
+      document.documentElement.classList.toggle(
+        "hide-shorts-rails",
+        helperPrefs.hideShortsShelves,
+      );
+    } catch (_) {}
+    const hidden = hideShortsShelvesTick(true);
+    const key = String(!!helperPrefs.hideShortsShelves) + ":" + hidden;
+    const now = Date.now();
+    if (key !== lastPrefsAckKey || now - lastPrefsAckAt > 2000) {
+      lastPrefsAckKey = key;
+      lastPrefsAckAt = now;
+      send({
+        type: "prefsAck",
+        hideShortsShelves: !!helperPrefs.hideShortsShelves,
+        hiddenShelves: hidden,
+      });
+    }
+  }
+
+  function isShortsPlayerPage() {
+    try {
+      return (location.pathname || "").indexOf("/shorts/") === 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function shortsShelfRoot(node) {
+    if (!node || !node.closest) return null;
+    // Never treat the watch/Shorts player chrome as a feed shelf.
+    if (node.closest("#player, ytm-player, .html5-video-player, ytm-watch, #movie_player")) {
+      return null;
+    }
+    return (
+      node.closest(
+        "ytm-reel-shelf-renderer, ytm-rich-shelf-renderer, ytm-rich-section-renderer, " +
+          "grid-shelf-view-model, ytm-horizontal-card-list-renderer, ytm-item-section-renderer, " +
+          "ytm-shelf-renderer",
+      ) || null
+    );
+  }
+
+  function findShortsShelves() {
+    if (isShortsPlayerPage()) return [];
+    const found = new Set();
+    const lockups =
+      "ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2, ytm-reel-item-renderer";
+    $all(lockups).forEach((el) => {
+      const root = shortsShelfRoot(el) || el;
+      if (root) found.add(root);
+    });
+    $all('a[href*="/shorts/"]').forEach((a) => {
+      if (a.closest("#player, ytm-player, .html5-video-player, ytm-pivot-bar-renderer")) return;
+      const root = shortsShelfRoot(a);
+      if (root) found.add(root);
+    });
+    // Header-only shelves (2x2 grids) sometimes omit classic /shorts/ hrefs.
+    $all("h1, h2, h3, span, yt-formatted-string, a").forEach((node) => {
+      const text = ((node.textContent || "") + "").trim();
+      if (!/^shorts$/i.test(text)) return;
+      if (node.closest("ytm-pivot-bar-renderer, ytm-pivot-bar-item-renderer, nav")) return;
+      const root = shortsShelfRoot(node);
+      if (root) found.add(root);
+    });
+    return Array.from(found);
+  }
+
+  function restoreHiddenShortsShelves() {
+    $all('[data-hs="1"]').forEach((el) => {
+      try {
+        el.style.removeProperty("display");
+        el.removeAttribute("data-hs");
+      } catch (_) {}
+    });
+  }
+
+  /** Hide matching shelves; returns how many roots are currently marked hidden. */
+  function hideShortsShelvesTick(forceCount) {
+    if (!helperPrefs.hideShortsShelves) {
+      restoreHiddenShortsShelves();
+      try { document.documentElement.classList.remove("hide-shorts-rails"); } catch (_) {}
+      return 0;
+    }
+    try { document.documentElement.classList.add("hide-shorts-rails"); } catch (_) {}
+    findShortsShelves().forEach((el) => {
+      try {
+        el.setAttribute("data-hs", "1");
+        el.style.setProperty("display", "none", "important");
+      } catch (_) {}
+    });
+    const count = $all('[data-hs="1"]').length;
+    if (forceCount) return count;
+    return count;
+  }
+
+  function detectAccountAvatarUrl() {
+    const sel =
+      (selectors && selectors.accountAvatar) ||
+      "ytm-pivot-bar-item-renderer img, ytm-pivot-bar-renderer img, button[aria-label*='Account'] img, button[aria-label*='Compte'] img, ytm-topbar-menu-button-renderer img, #avatar-btn img, img.ytm-profile-icon";
+    const nodes = $all(sel);
+    for (let i = 0; i < nodes.length; i++) {
+      const img = nodes[i];
+      try {
+        const src = img.currentSrc || img.src || img.getAttribute("src") || "";
+        if (!src) continue;
+        if (!/ggpht\.com|googleusercontent\.com|yt3\.ggpht|ytimg\.com\/.*s(88|100|176|512)/i.test(src)) {
+          // Still accept common avatar hosts.
+          if (!/ggpht|googleusercontent|yt3\./i.test(src)) continue;
+        }
+        // Ignore tiny decorative icons.
+        const w = img.naturalWidth || img.width || 0;
+        if (w > 0 && w < 20) continue;
+        return src;
+      } catch (_) {}
+    }
+    return "";
+  }
+
+  function reportAccountAvatar() {
+    const url = detectAccountAvatarUrl();
+    const signedIn = !!url;
+    if (url === lastAvatarUrl && signedIn === lastAvatarSignedIn) return;
+    lastAvatarUrl = url;
+    lastAvatarSignedIn = signedIn;
+    send({ type: "accountAvatar", url: url, signedIn: signedIn });
   }
 
   function clickFullscreenButton() {
@@ -801,10 +1708,10 @@
     // Fullscreen: ask YouTube to paint FS; only hide our pull-handle via class.
     const options = opts || {};
     document.documentElement.classList.remove(
-      "youview-mini",
-      "youview-pip",
-      "youview-fullscreen",
-      "youview-watch",
+      "mode-mini",
+      "mode-pip",
+      "mode-fs",
+      "mode-watch",
     );
     if (!videoIdFromLocation()) {
       uiMode = "expanded";
@@ -814,16 +1721,16 @@
     }
     uiMode = mode || "expanded";
     if (uiMode === "fullscreen") {
-      document.documentElement.classList.add("youview-fullscreen");
+      document.documentElement.classList.add("mode-fs");
       const already = options.alreadyFullscreen || isYoutubeFullscreen();
       if (options.requestYoutube !== false && !already) {
         requestPlayerFullscreen();
       }
     } else if (uiMode === "pip") {
-      document.documentElement.classList.add("youview-pip");
+      document.documentElement.classList.add("mode-pip");
       if (document.fullscreenElement) exitPlayerFullscreen();
     } else if (uiMode === "mini") {
-      document.documentElement.classList.add("youview-mini");
+      document.documentElement.classList.add("mode-mini");
       if (document.fullscreenElement) exitPlayerFullscreen();
     } else {
       if (document.fullscreenElement) exitPlayerFullscreen();
@@ -852,8 +1759,8 @@
       savedBrowseScrollY = y;
       savedBrowseScrollUrl = location.href;
       try {
-        sessionStorage.setItem("youviewScrollY", String(y));
-        sessionStorage.setItem("youviewScrollUrl", location.href);
+        sessionStorage.setItem("bsY", String(y));
+        sessionStorage.setItem("bsU", location.href);
       } catch (_) {}
     }
     send({
@@ -869,7 +1776,7 @@
     let y = typeof requestedY === "number" ? requestedY : NaN;
     if (!isFinite(y) || y < 0) {
       try {
-        y = parseInt(sessionStorage.getItem("youviewScrollY") || "", 10);
+        y = parseInt(sessionStorage.getItem("bsY") || "", 10);
       } catch (_) {
         y = NaN;
       }
@@ -894,7 +1801,16 @@
     return true;
   }
 
-  // --- Page bridge (isolated ↔ MAIN via string CustomEvents) -----------------
+  // --- Page API (isolated world via Xray unwrap; no MAIN script / DOM events) -
+
+  function unwrap(node) {
+    if (!node) return null;
+    try {
+      return node.wrappedJSObject || node;
+    } catch (_) {
+      return node;
+    }
+  }
 
   function logStrategy(step, detail) {
     send({
@@ -907,79 +1823,210 @@
     });
   }
 
-  function callPage(op, args, timeoutMs) {
-    const reqId = "r" + (++reqSeq);
-    const payload = Object.assign({ reqId: reqId, op: op }, args || {});
+  function moviePlayerEl() {
+    const el =
+      document.querySelector("#movie_player") ||
+      document.querySelector(".html5-video-player") ||
+      null;
+    return unwrap(el);
+  }
+
+  function playerState() {
+    const player = moviePlayerEl();
+    let state = null;
+    let data = null;
+    try {
+      if (player && typeof player.getPlayerState === "function") state = player.getPlayerState();
+    } catch (_) {}
+    try {
+      if (player && typeof player.getVideoData === "function") data = player.getVideoData();
+    } catch (_) {}
+    return { player, state, data: data || {} };
+  }
+
+  function watchMetaReady(expectedId) {
+    const titleNode =
+      document.querySelector("h1.slim-video-metadata-title, .slim-video-metadata-header h1, ytm-video-metadata-renderer h1, #title h1, h1") ||
+      document.querySelector(".slim-video-metadata-title, .media-item-headline");
+    const text = ((titleNode && titleNode.textContent) || "").trim();
+    if (!text || /^youtube$/i.test(text)) return false;
+    const urlOk =
+      location.href.indexOf("v=" + expectedId) >= 0 ||
+      location.pathname.indexOf("/" + expectedId) >= 0;
+    return urlOk && text.length > 0;
+  }
+
+  function playbackSnapshot() {
+    const { player, state, data } = playerState();
+    const video = document.querySelector("video");
+    return {
+      href: location.href,
+      locationId: videoIdFromLocation(),
+      playerVideoId: data.video_id || "",
+      title: data.title || "",
+      playerState: state,
+      hasPlayVideo: !!(player && typeof player.playVideo === "function"),
+      hasLoadVideoById: !!(player && typeof player.loadVideoById === "function"),
+      currentTime: video ? video.currentTime : 0,
+      paused: video ? !!video.paused : true,
+      ended: video ? !!video.ended : false,
+      readyState: video ? video.readyState : 0,
+      videoWidth: video ? video.videoWidth : 0,
+      metaReady: watchMetaReady(data.video_id || videoIdFromLocation()),
+    };
+  }
+
+  function tryPlainLink(videoId) {
+    const href = "/watch?v=" + videoId;
+    const app = document.querySelector("ytm-app") || document.querySelector("ytd-app") || document.body;
+    if (!app) return { ok: false, method: "plainlink", error: "no-app" };
+    try {
+      const link = document.createElement("a");
+      link.href = href;
+      link.setAttribute("href", href);
+      link.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;";
+      app.appendChild(link);
+      link.click();
+      setTimeout(() => {
+        try { link.remove(); } catch (_) {}
+      }, 2500);
+      return { ok: true, method: "plainlink" };
+    } catch (err) {
+      return { ok: false, method: "plainlink", error: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  function verifyNav(expectedId, timeoutMs) {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        pendingReq.delete(reqId);
-        resolve({ ok: false, error: "bridge-timeout", op: op });
-      }, timeoutMs || 8000);
-      pendingReq.set(reqId, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-      try {
-        document.documentElement.dispatchEvent(
-          new CustomEvent(REQ, { detail: JSON.stringify(payload) }),
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        pendingReq.delete(reqId);
-        resolve({
-          ok: false,
-          error: String(err && err.message ? err.message : err),
-          op: op,
-        });
-      }
+      const started = Date.now();
+      const tick = () => {
+        const snap = playbackSnapshot();
+        const idOk = snap.playerVideoId === expectedId;
+        const urlOk =
+          snap.href.indexOf("v=" + expectedId) >= 0 ||
+          snap.href.indexOf("/" + expectedId) >= 0;
+        const metaOk = watchMetaReady(expectedId);
+        if (idOk && urlOk && metaOk) {
+          resolve({
+            ok: true,
+            method: "verify",
+            snapshot: snap,
+            elapsedMs: Date.now() - started,
+          });
+          return;
+        }
+        if (Date.now() - started >= timeoutMs) {
+          resolve({
+            ok: false,
+            method: "verify",
+            error: "timeout",
+            snapshot: snap,
+            checks: { idOk, urlOk, metaOk },
+            elapsedMs: Date.now() - started,
+          });
+          return;
+        }
+        setTimeout(tick, 250);
+      };
+      tick();
     });
   }
 
-  document.documentElement.addEventListener(RES, (event) => {
-    let msg = null;
-    try {
-      msg = JSON.parse(event.detail || "{}");
-    } catch (_) {
-      return;
+  async function navigateViaPlainLink(videoId) {
+    logStrategy("try:plainlink", videoId);
+    const fired = tryPlainLink(videoId);
+    logStrategy(fired.ok ? "ok:plainlink" : "fail:plainlink", fired.error || "");
+    if (!fired.ok) {
+      return {
+        ok: false,
+        method: "plainlink",
+        error: fired.error || "fail",
+        snapshot: playbackSnapshot(),
+      };
     }
-    const waiter = pendingReq.get(msg.reqId || "");
-    if (!waiter) return;
-    pendingReq.delete(msg.reqId || "");
-    waiter(msg);
-  });
+    const verified = await verifyNav(videoId, 5000);
+    logStrategy(
+      verified.ok ? "verify:ok" : "verify:fail",
+      verified.error ||
+        (verified.snapshot &&
+          ("player=" +
+            (verified.snapshot.playerVideoId || "") +
+            " loc=" +
+            (verified.snapshot.locationId || "") +
+            " meta=" +
+            !!verified.snapshot.metaReady)) ||
+        "",
+    );
+    if (verified.ok) {
+      return {
+        ok: true,
+        method: "plainlink",
+        snapshot: verified.snapshot,
+      };
+    }
+    return {
+      ok: false,
+      method: "plainlink",
+      error: "verify-timeout",
+      snapshot: verified.snapshot,
+    };
+  }
 
-  document.documentElement.addEventListener(LOG, (event) => {
-    let msg = null;
-    try {
-      msg = JSON.parse(event.detail || "{}");
-    } catch (_) {
-      return;
+  function playVideoIfNeeded(expectedId) {
+    const { player, state, data } = playerState();
+    if (!player || typeof player.playVideo !== "function") {
+      return { ok: false, error: "no-playVideo", state, videoId: data.video_id || "" };
     }
-    logStrategy(msg.step || "bridge", msg.detail || "");
-  });
+    if (expectedId && data.video_id && data.video_id !== expectedId) {
+      return { ok: false, error: "wrong-id", state, videoId: data.video_id || "" };
+    }
+    // YT player states: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued.
+    if (state === 1 || state === 3) {
+      return { ok: true, skipped: true, state, videoId: data.video_id || "" };
+    }
+    if (state != null && state !== -1 && state !== 2 && state !== 5) {
+      return { ok: false, error: "bad-state:" + state, state, videoId: data.video_id || "" };
+    }
+    try {
+      player.playVideo();
+      return { ok: true, state, videoId: data.video_id || "" };
+    } catch (err) {
+      return {
+        ok: false,
+        error: String(err && err.message ? err.message : err),
+        state,
+        videoId: data.video_id || "",
+      };
+    }
+  }
+
+  function callPage(op, args) {
+    // In-process page API via Xray unwrap — no MAIN-world script, no DOM events.
+    try {
+      if (op === "ping") {
+        return Promise.resolve({ ok: true, result: { ready: true, href: location.href } });
+      }
+      if (op === "snapshot") {
+        return Promise.resolve({ ok: true, result: playbackSnapshot() });
+      }
+      if (op === "playVideo") {
+        return Promise.resolve(playVideoIfNeeded((args && args.expectedId) || ""));
+      }
+      if (op === "navigate") {
+        return navigateViaPlainLink((args && args.videoId) || "");
+      }
+      return Promise.resolve({ ok: false, error: "unknown-op:" + op });
+    } catch (err) {
+      return Promise.resolve({
+        ok: false,
+        error: String(err && err.message ? err.message : err),
+        op: op,
+      });
+    }
+  }
 
   function ensurePageBridge() {
-    return callPage("ping", {}, 1200).then((res) => {
-      if (res && res.ok) return true;
-      try {
-        const rt = runtime();
-        if (!rt || !rt.getURL) return false;
-        if (document.documentElement.getAttribute("data-youview-bridge") === "1") {
-          return callPage("ping", {}, 1500).then((r2) => !!(r2 && r2.ok));
-        }
-        const s = document.createElement("script");
-        s.src = rt.getURL("page-bridge.js");
-        s.async = false;
-        s.onload = () => {
-          try { s.remove(); } catch (_) {}
-        };
-        document.documentElement.setAttribute("data-youview-bridge", "1");
-        document.documentElement.appendChild(s);
-      } catch (_) {
-        return false;
-      }
-      return callPage("ping", {}, 1500).then((r2) => !!(r2 && r2.ok));
-    });
+    return Promise.resolve(true);
   }
 
   function armPlay(expectedId, windowMs) {
@@ -987,16 +2034,16 @@
     armPlayUntil = Date.now() + (windowMs || 12000);
     armBaselineTime = -1;
     try {
-      sessionStorage.setItem("youviewArmPlayId", armPlayExpected);
-      sessionStorage.setItem("youviewArmPlayUntil", String(armPlayUntil));
+      sessionStorage.setItem("apId", armPlayExpected);
+      sessionStorage.setItem("apUntil", String(armPlayUntil));
     } catch (_) {}
     startPlayWatchdog("arm");
   }
 
   function restoreArmPlay() {
     try {
-      const id = sessionStorage.getItem("youviewArmPlayId") || "";
-      const until = parseInt(sessionStorage.getItem("youviewArmPlayUntil") || "0", 10) || 0;
+      const id = sessionStorage.getItem("apId") || "";
+      const until = parseInt(sessionStorage.getItem("apUntil") || "0", 10) || 0;
       if (id && until > Date.now()) {
         armPlayExpected = id;
         armPlayUntil = until;
@@ -1018,8 +2065,8 @@
       watchdogTimer = null;
     }
     try {
-      sessionStorage.removeItem("youviewArmPlayId");
-      sessionStorage.removeItem("youviewArmPlayUntil");
+      sessionStorage.removeItem("apId");
+      sessionStorage.removeItem("apUntil");
     } catch (_) {}
   }
 
@@ -1176,7 +2223,7 @@
     if (message.type === "focusCommentSearch") {
       openComments();
       ensureCommentSearch();
-      const input = document.querySelector("#youview-comment-search input");
+      const input = (commentSearchShadow && commentSearchShadow.querySelector("input"));
       if (input) {
         input.focus();
         input.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1196,9 +2243,12 @@
     if (message.type === "filterComments") {
       openComments();
       ensureCommentSearch();
-      const input = document.querySelector("#youview-comment-search input");
+      const input = (commentSearchShadow && commentSearchShadow.querySelector("input"));
       if (input) input.value = message.query || "";
       return filterComments(message.query || "");
+    }
+    if (message.type === "prefs") {
+      applyHelperPrefs(message);
     }
   }
 
@@ -1207,12 +2257,39 @@
     hidePivotBar();
     clickSkipAds();
     hideFeedAds();
+    const hiddenNow = hideShortsShelvesTick();
+    if (helperPrefs.hideShortsShelves) {
+      const key = "true:" + hiddenNow;
+      const now = Date.now();
+      if (key !== lastPrefsAckKey && (hiddenNow > 0 || now - lastPrefsAckAt > 5000)) {
+        lastPrefsAckKey = key;
+        lastPrefsAckAt = now;
+        send({
+          type: "prefsAck",
+          hideShortsShelves: true,
+          hiddenShelves: hiddenNow,
+        });
+      }
+    }
     hookVideo();
     maybeAdvanceFromUpNext();
     ensureCommentSearch();
+    if (commentSearchShadow) {
+      const input = commentSearchShadow.querySelector("input");
+      const count = commentSearchShadow.querySelector("span");
+      const raw = input ? input.value : "";
+      // Reapply when query/thread count changes; also restore when cleared
+      // while rows are still hidden (filter listener may have missed the clear).
+      if ((raw || "").trim() || commentFilterActive) {
+        filterComments(raw, count, { fromTick: true });
+      }
+    }
     ensureWatchQueueButton();
     ensurePullHandle();
     ensureMenuQueueItem();
+    ensureSettingsMenuEntry();
+    ensureLibrarySettingsFallback();
+    reportAccountAvatar();
     const id = videoIdFromLocation();
     if (id && id !== lastVideoId) {
       lastVideoId = id;
@@ -1222,17 +2299,30 @@
   }
 
   async function loadSelectors() {
-    if (selectors) return selectors;
     const rt = runtime();
-    if (rt && rt.getURL) {
-      const response = await fetch(rt.getURL("selectors.json"));
-      selectors = await response.json();
-      return selectors;
+    if (!selectors) {
+      if (rt && rt.getURL) {
+        const response = await fetch(rt.getURL("selectors.json"));
+        selectors = await response.json();
+      } else {
+        throw new Error("helper selectors missing");
+      }
     }
-    throw new Error("youView selectors missing");
+    if (!i18nCatalog && rt && rt.getURL) {
+      try {
+        const response = await fetch(rt.getURL("i18n.json"));
+        i18nCatalog = await response.json();
+        if (harness) {
+          try { window.__helperI18n = i18nCatalog; } catch (_) {}
+        }
+      } catch (err) {
+        i18nCatalog = {};
+      }
+    }
+    return selectors;
   }
 
-  window.__youviewCompat = {
+  const compatApi = {
     messages,
     get selectors() { return selectors; },
     tick,
@@ -1241,6 +2331,8 @@
     ensureCommentSearch,
     filterComments,
     ensureMenuQueueItem,
+    ensureSettingsMenuEntry,
+    ensureLibrarySettingsFallback,
     hidePivotBar,
     requestPlayerFullscreen,
     videoEl,
@@ -1260,23 +2352,45 @@
           if (!node) return true;
           return getComputedStyle(node).display === "none";
         })(),
-        hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
-        hasPullHandle: !!document.getElementById("youview-pull-handle"),
+        hasMenuQueueItem: !!document.getElementById("aq-entry"),
+        hasSettingsMenuItem: !!document.getElementById("as-entry"),
+        hasLibrarySettingsFallback: !!document.getElementById("ls-entry"),
+        hasPullHandle: !!(pullHandleHost && pullHandleHost.isConnected),
         commentCount: commentNodes().length,
-        commentSearch: !!document.getElementById("youview-comment-search"),
+        commentSearch: !!(commentSearchHost && commentSearchHost.isConnected),
         videoId: videoIdFromLocation(),
         paused: video ? video.paused : null,
         ended: video ? video.ended : null,
         readyState: video ? video.readyState : 0,
         strategy: NAV_METHOD,
+        hideShortsShelves: !!helperPrefs.hideShortsShelves,
+        pageLang: injectLangTag(),
+        pageLangAuto: pageLangTag(),
+        uiLanguage: helperPrefs.uiLanguage || "auto",
+        accountAvatar: lastAvatarUrl || "",
+        accountSignedIn: !!lastAvatarSignedIn,
       };
     },
   };
+  // Expose the healthcheck probe only when the harness flag is set.
+  if (harness) {
+    window.__youviewCompat = compatApi;
+  }
 
   const rt = runtime();
   if (rt && rt.onMessage && rt.onMessage.addListener) {
     rt.onMessage.addListener(handleMessage);
   }
+
+  function requestHelperPrefs() {
+    // Pull cached prefs from background (covers the race where native pushed
+    // before this document's listener existed), and ask native via helperReady.
+    try {
+      if (rt && rt.sendMessage) rt.sendMessage({ type: "requestPrefs" });
+    } catch (_) {}
+    send({ type: "helperReady" });
+  }
+  requestHelperPrefs();
 
   document.addEventListener("click", (event) => {
     // On feed/search pages, intercept watch taps so browse never navigates —
@@ -1339,8 +2453,8 @@
   loadSelectors().then(() => {
     hidePivotBar();
     try {
-      savedBrowseScrollY = parseInt(sessionStorage.getItem("youviewScrollY") || "0", 10) || 0;
-      savedBrowseScrollUrl = sessionStorage.getItem("youviewScrollUrl") || "";
+      savedBrowseScrollY = parseInt(sessionStorage.getItem("bsY") || "0", 10) || 0;
+      savedBrowseScrollUrl = sessionStorage.getItem("bsU") || "";
     } catch (_) {}
     restoreArmPlay();
     ensurePageBridge().then((ok) => {
@@ -1351,10 +2465,9 @@
         startPlayWatchdog("bridge-ready");
       }
     });
+    requestHelperPrefs();
     setInterval(tick, 400);
     tick();
     reportState();
-  }).catch((err) => {
-    console.warn("youView helper failed", err);
-  });
+  }).catch(() => {});
 })();

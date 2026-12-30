@@ -12,11 +12,11 @@
   "menuItem": "ytm-menu-item, ytm-menu-service-item-renderer, yt-list-item-view-model, [role='menuitem']",
   "watchActions": "ytm-slim-video-action-bar-renderer, ytm-video-metadata-actions, .slim-video-action-bar, ytm-segmented-like-dislike-button-renderer, ytm-watch-metadata, ytm-slim-video-metadata-renderer",
   "fullscreenButton": ".ytp-fullscreen-button, button[aria-label*='Plein écran'], button[aria-label*='Full screen'], button[aria-label*='Fullscreen'], button.ytp-fullerscreen-button",
-  "commentsRoot": "ytm-comments-header-renderer, ytm-engagement-panel-section-list-renderer, ytm-comments-section-renderer, ytm-comment-section-renderer, ytm-comments-entry-point-header-renderer, comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model, yt-video-metadata-carousel-view-model, #comments, ytd-comments",
-  "commentsPanel": "ytm-comments-header-renderer, ytm-engagement-panel-section-list-renderer, ytm-comment-thread-renderer, comments-entry-point-teaser-view-model, yt-video-metadata-carousel-view-model",
-  "commentNodes": "ytm-comment-thread-renderer, ytm-comment-renderer, ytm-comment-view-model, ytd-comment-thread-renderer, yt-comment-view-model, yt-comment-teaser-carousel-item-view-model, ytm-comment-simplebox-renderer",
-  "commentOpen": "comments-entry-point-teaser-view-model, ytm-comments-entry-point-header-renderer, yt-video-metadata-carousel-view-model[aria-label*='Comment'], yt-video-metadata-carousel-view-model, button[aria-label*='Comment'], button[aria-label*='comment'], ytm-comments-header-renderer",
-  "commentMore": "ytm-continuation-item-renderer button, ytm-button-renderer button",
+  "commentsRoot": "ytm-comments-header-renderer, ytm-engagement-panel-section-list-renderer, ytm-comments-section-renderer, ytm-comment-section-renderer, #comments, ytd-comments",
+  "commentsPanel": "ytm-engagement-panel-section-list-renderer, ytm-comments-section-renderer, ytm-comment-section-renderer, bottom-sheet-container, .ytSpecBottomSheetLayoutHost, [role='dialog']",
+  "commentNodes": "ytm-comment-thread-renderer, yt-comment-thread-view-model, ytm-comment-view-model, yt-comment-view-model, ytd-comment-thread-renderer",
+  "commentOpen": "comments-entry-point-teaser-view-model, ytm-comments-entry-point-header-renderer, yt-video-metadata-carousel-view-model[aria-label*='Comment'], yt-video-metadata-carousel-view-model, button[aria-label*='Comment'], button[aria-label*='comment']",
+  "commentMore": "ytm-continuation-item-renderer, yt-continuation-item-renderer",
   "liveBadge": ".badge-style-type-live-now, ytm-thumbnail-overlay-time-status-renderer[data-style='LIVE'], [aria-label*='LIVE'], [aria-label*='EN DIRECT']",
   "miniHide": "ytm-mobile-topbar-renderer, ytm-pivot-bar-renderer, ytm-watch-metadata, ytm-slim-video-metadata-renderer, .related-items-container, ytm-item-section-renderer",
   "adSkip": [
@@ -43,5 +43,6 @@
     "#captcha-form",
     "iframe[src*='recaptcha']",
     "iframe[src*='sorry']"
-  ]
+  ],
+  "accountAvatar": "ytm-pivot-bar-item-renderer img, ytm-pivot-bar-renderer img, button[aria-label*='Account'] img, button[aria-label*='Compte'] img, button[aria-label*='account'] img, ytm-topbar-menu-button-renderer img, #avatar-btn img, img.ytm-profile-icon, yt-img-shadow#avatar img"
 }

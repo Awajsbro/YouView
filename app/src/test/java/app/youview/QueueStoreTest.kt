@@ -67,4 +67,19 @@ class QueueStoreTest {
         assertEquals(listOf("b"), reloaded.snapshot().map { it.videoId })
         assertNull(reloaded.playNext())
     }
+
+    @Test
+    fun nowPlayingPinnedAgainstReorder() {
+        val file = File.createTempFile("queue-pin", ".json")
+        file.deleteOnExit()
+        val store = QueueStore(file)
+        store.ensureNowPlaying(QueueItem("a", "A", UrlPolicy.watchUrl("a")))
+        store.addAfterCurrent(QueueItem("b", "B", UrlPolicy.watchUrl("b")))
+        store.addAfterCurrent(QueueItem("c", "C", UrlPolicy.watchUrl("c")))
+        assertFalse(store.move(0, 2))
+        assertFalse(store.move(2, 0))
+        assertEquals(listOf("a", "b", "c"), store.snapshot().map { it.videoId })
+        assertTrue(store.move(1, 2))
+        assertEquals(listOf("a", "c", "b"), store.snapshot().map { it.videoId })
+    }
 }

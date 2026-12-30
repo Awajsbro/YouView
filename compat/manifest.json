@@ -19,17 +19,6 @@
         "*://youtube.com/*",
         "*://*.youtube-nocookie.com/*"
       ],
-      "js": ["page-bridge.js"],
-      "run_at": "document_start",
-      "all_frames": false,
-      "world": "MAIN"
-    },
-    {
-      "matches": [
-        "*://*.youtube.com/*",
-        "*://youtube.com/*",
-        "*://*.youtube-nocookie.com/*"
-      ],
       "css": ["content.css"],
       "run_at": "document_start",
       "all_frames": false
@@ -51,5 +40,5 @@
     "geckoViewAddons",
     "tabs"
   ],
-  "web_accessible_resources": ["selectors.json", "page-bridge.js"]
+  "web_accessible_resources": ["selectors.json", "i18n.json"]
 }
