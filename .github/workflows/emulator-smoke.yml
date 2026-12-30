@@ -1,7 +1,8 @@
 name: Emulator smoke
 
+# Manual only: YouTube's bot/captcha wall makes PR smoke fail on datacenter IPs.
+# Do not publish GitHub Releases from this workflow (artifacts only).
 on:
-  pull_request:
   workflow_dispatch:
 
 permissions:
