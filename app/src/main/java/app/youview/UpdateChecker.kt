@@ -64,6 +64,12 @@ class UpdateChecker(private val activity: Activity) {
                     apk.delete()
                     throw IllegalStateException("SHA-256 mismatch")
                 }
+                try {
+                    ApkInstallGuard.verifyBeforeInstall(activity, apk)
+                } catch (error: Exception) {
+                    apk.delete()
+                    throw error
+                }
                 activity.runOnUiThread { launchInstaller(apk) }
             } catch (error: Exception) {
                 activity.runOnUiThread {

@@ -6,6 +6,9 @@ L’interface de l’application est en français.
 
 Le dépôt public de référence est [Awajsbro/YouView](https://github.com/Awajsbro/YouView). Les mises à jour sont distribuées par les GitHub Releases.
 
+**Identifiant Android (applicationId) :** `io.github.awajsbro.youview`  
+(Le namespace Kotlin reste `app.youview`.)
+
 ## Moteur et extensions
 
 | Élément | Choix | Licence | Pourquoi |
@@ -26,24 +29,40 @@ Les fonctions suivantes restent natives : mini-lecteur, rotation / plein écran,
 - Android SDK avec `platforms;android-37.0` (GeckoView 162) et `build-tools` récents
 - Téléphone ARM64, Android 8+
 
-## Construire l’APK
+## Construire l’APK de release
+
+La signature release utilise le secret GitHub Actions `YOUVIEW_SIGNING_BUNDLE` (`<motDePasseHex>:<PKCS12 en base64>`, alias `youview`). En local, exporter le même secret, ou un chemin de keystore privé :
 
 ```bash
 export ANDROID_HOME=/chemin/vers/android-sdk
+export YOUVIEW_SIGNING_BUNDLE='…'   # ou YOUVIEW_KEYSTORE + mots de passe
 ./scripts/build-release.sh
 ```
 
-Par défaut, la signature release lit le keystore versionné `signing/youview-release.jks` et les valeurs de `signing/keystore.properties`. Les variables d’environnement `YOUVIEW_KEYSTORE`, `YOUVIEW_STORE_PASSWORD`, `YOUVIEW_KEY_ALIAS` et `YOUVIEW_KEY_PASSWORD` restent disponibles pour forcer un autre keystore en local.
+Le script refuse de produire un APK release sans ces variables. L’empreinte SHA-256 attendue du certificat est dans `release-cert-sha256.txt` ; le build échoue si le signataire de l’APK diffère.
 
-L’APK signé est produit dans `app/build/outputs/apk/release/app-release.apk`.
+L’APK signé est produit dans `app/build/outputs/apk/arm64/release/app-arm64-release.apk`.
 
 En local, `version.properties` fournit `VERSION_CODE`. En CI, le workflow de release calcule un `versionCode` croissant à partir de l’historique git, donc un commit de correctif n’exige pas de bump manuel. `./scripts/bump-version.sh` reste disponible pour un build local.
+
+## Construire un APK de test (émulateur / hooks)
+
+Aucun secret de release n’est requis. L’APK est signé avec la clé debug Android, `applicationId` = `io.github.awajsbro.youview.debug`, hooks de test activés :
+
+```bash
+./scripts/build-test-apk.sh           # arm64 (défaut ; appareil / émulateur arm64)
+./scripts/build-test-apk.sh x86_64    # x86_64 (CI emulator-smoke)
+```
+
+Voir aussi `AGENTS.md` pour les agents / CI.
 
 ## Installer
 
 1. Autoriser l’installation d’applications inconnues.
 2. Copier l’APK sur le téléphone.
 3. Ouvrir le fichier et installer youView.
+
+Si une ancienne version `app.youview` est encore installée (ancienne clé publique), la désinstaller d’abord : le nouvel `applicationId` s’installe à côté, mais la session / les données ne sont pas reprises automatiquement.
 
 La connexion Google se fait dans GeckoView. La session est conservée dans le profil du moteur.
 
@@ -82,20 +101,24 @@ L’application suit les redirections HTTPS de GitHub, y compris vers `release-a
 }
 ```
 
-`apkUrl` pointe vers l’asset de la release taguée (pas `latest`), pour que le manifeste et l’APK correspondent toujours. Voir `update-manifest.example.json`. L’application compare `versionCode`, télécharge l’APK, vérifie le SHA-256, puis ouvre l’installateur Android.
+`apkUrl` pointe vers l’asset de la release taguée (pas `latest`), pour que le manifeste et l’APK correspondent toujours. Voir `update-manifest.example.json`. L’application compare `versionCode`, télécharge l’APK, vérifie le SHA-256, **puis vérifie que le package et le certificat de signature correspondent à l’application installée**, avant d’ouvrir l’installateur Android.
 
-Le workflow `Release signed APK` s’exécute à chaque push sur `main`, et à la demande. Il lance les tests unitaires et le contrôle YouTube, construit l’APK signé avec le keystore versionné, puis publie une GitHub Release avec `youview-arm64-release.apk` et `update-manifest.json`. Aucun secret GitHub Actions n’est requis pour la signature.
+Le workflow `Release signed APK` s’exécute à chaque push sur `main`, et à la demande. Il lance les tests unitaires et le contrôle YouTube, construit l’APK signé avec `YOUVIEW_SIGNING_BUNDLE`, contrôle l’empreinte du certificat, puis publie une GitHub Release avec `youview-arm64-release.apk` et `update-manifest.json`.
 
 ## Signature release
 
-La clé de signature APK est volontairement stockée dans le dépôt public :
+La clé de signature **n’est plus** dans le dépôt (l’ancienne clé publique sous `signing/` est retirée ; pas de rotation v3 / lineage depuis cette clé).
 
-| Fichier | Rôle |
+| Élément | Rôle |
 | --- | --- |
-| `signing/youview-release.jks` | Keystore de release (RSA 2048) |
-| `signing/keystore.properties` | Alias et mots de passe |
+| Secret `YOUVIEW_SIGNING_BUNDLE` | `<hexPassword>:<base64 PKCS12>`, alias `youview` |
+| `release-cert-sha256.txt` | Empreinte SHA-256 publique attendue du certificat |
+| Workflow `Verify signing secret` | `workflow_dispatch` : décode le secret et vérifie l’empreinte, sans publier |
 
-Toute personne qui clone le dépôt peut reconstruire le même APK signé. C’est un choix assumé pour une application personnelle hors store. Pour un build local avec une autre clé, exporter les variables `YOUVIEW_*` avant `./scripts/build-release.sh`.
+Pour vérifier le secret après l’avoir ajouté dans les réglages du dépôt :
+
+1. Actions → **Verify signing secret** → Run workflow  
+2. Ou en local : `export YOUVIEW_SIGNING_BUNDLE='…'` puis `./scripts/verify-signing-bundle.sh`
 
 ## Mettre à jour les extensions
 
@@ -103,7 +126,7 @@ Les extensions sont décompressées dans `app/src/main/assets/extensions/`. Remp
 
 ## Limites connues
 
-- APK ARM64 uniquement.
+- APK ARM64 uniquement (release).
 - YouTube peut encore afficher un message anti-bloqueur ; uBlock Origin évolue plus vite qu’un script figé, sans garantie permanente.
 - YCS est surtout pensé pour le site bureau ; la barre mobile de youView couvre la recherche simple.
 - La connexion Google peut encore échouer selon le compte, la double authentification ou une passe d’accès.

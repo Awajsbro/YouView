@@ -6,19 +6,25 @@ import org.junit.Test
 
 /**
  * Documents the main-process name rule used before creating GeckoRuntime.
- * Child Gecko processes are named like "app.youview:gpu…" / "app.youview:tab…".
+ * Child Gecko processes are named like "<applicationId>:gpu…" / "<applicationId>:tab…".
  */
 class ProcessUtilsTest {
     @Test
     fun mainProcessNameMatchesPackage() {
-        assertTrue(isMainProcessName("app.youview", "app.youview"))
+        assertTrue(
+            isMainProcessName(
+                "io.github.awajsbro.youview",
+                "io.github.awajsbro.youview",
+            ),
+        )
     }
 
     @Test
     fun geckoChildProcessNamesAreNotMain() {
-        assertFalse(isMainProcessName("app.youview", "app.youview:gpu_disable_art_image_"))
-        assertFalse(isMainProcessName("app.youview", "app.youview:sandboxed_tab_disable_art_image_15"))
-        assertFalse(isMainProcessName("app.youview", "app.youview:crashHelper"))
+        val pkg = "io.github.awajsbro.youview"
+        assertFalse(isMainProcessName(pkg, "$pkg:gpu_disable_art_image_"))
+        assertFalse(isMainProcessName(pkg, "$pkg:sandboxed_tab_disable_art_image_15"))
+        assertFalse(isMainProcessName(pkg, "$pkg:crashHelper"))
     }
 
     /** Mirrors ProcessUtils.isMainProcess name comparison without Android APIs. */
