@@ -58,7 +58,7 @@
     <string name="settings_language_auto">स्वचालित (सिस्टम)</string>
     <string name="settings_section_about">परिचय</string>
     <string name="settings_version_fmt">संस्करण %1$s (%2$d)</string>
-    <string name="settings_entry_fallback">youView सेटिंग्स</string>
+    <string name="settings_entry_fallback">ऐप सेटिंग्स</string>
     <string name="reduce_player">प्लेयर छोटा करें</string>
     <plurals name="comment_search_results">
         <item quantity="one">%d परिणाम</item>

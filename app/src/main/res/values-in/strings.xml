@@ -58,7 +58,7 @@
     <string name="settings_language_auto">Otomatis (sistem)</string>
     <string name="settings_section_about">Tentang</string>
     <string name="settings_version_fmt">Versi %1$s (%2$d)</string>
-    <string name="settings_entry_fallback">Pengaturan youView</string>
+    <string name="settings_entry_fallback">Pengaturan aplikasi</string>
     <string name="reduce_player">Perkecil pemutar</string>
     <plurals name="comment_search_results">
         <item quantity="other">%d hasil</item>

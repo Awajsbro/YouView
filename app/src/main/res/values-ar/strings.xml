@@ -58,7 +58,7 @@
     <string name="settings_language_auto">تلقائي (النظام)</string>
     <string name="settings_section_about">حول</string>
     <string name="settings_version_fmt">الإصدار %1$s (%2$d)</string>
-    <string name="settings_entry_fallback">إعدادات youView</string>
+    <string name="settings_entry_fallback">إعدادات التطبيق</string>
     <string name="reduce_player">تصغير المشغّل</string>
     <plurals name="comment_search_results">
         <item quantity="zero">%d نتيجة</item>

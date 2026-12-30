@@ -485,11 +485,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "hi": "संस्करण %1$s (%2$d)", "zh-CN": "版本 %1$s (%2$d)", "ja": "バージョン %1$s (%2$d)", "ko": "버전 %1$s (%2$d)",
         "id": "Versi %1$s (%2$d)", "tr": "Sürüm %1$s (%2$d)",
     },
+    # Neutral page-injected label (no product brand in the YouTube DOM).
     "settings_entry_fallback": {
-        "en": "youView settings", "fr": "Réglages youView", "es": "Ajustes de youView", "pt-BR": "Configurações do youView",
-        "de": "youView-Einstellungen", "it": "Impostazioni youView", "ru": "Настройки youView", "ar": "إعدادات youView",
-        "hi": "youView सेटिंग्स", "zh-CN": "youView 设置", "ja": "youView 設定", "ko": "youView 설정",
-        "id": "Pengaturan youView", "tr": "youView ayarları",
+        "en": "App settings", "fr": "Réglages de l'app", "es": "Ajustes de la app", "pt-BR": "Configurações do app",
+        "de": "App-Einstellungen", "it": "Impostazioni dell’app", "ru": "Настройки приложения", "ar": "إعدادات التطبيق",
+        "hi": "ऐप सेटिंग्स", "zh-CN": "应用设置", "ja": "アプリ設定", "ko": "앱 설정",
+        "id": "Pengaturan aplikasi", "tr": "Uygulama ayarları",
     },
     "reduce_player": {
         "en": "Minimize player", "fr": "Réduire le lecteur", "es": "Minimizar reproductor", "pt-BR": "Minimizar player",

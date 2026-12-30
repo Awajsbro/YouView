@@ -213,7 +213,9 @@ async function openComments(page) {
 async function injectHelper(page) {
   await page.addStyleTag({ content: CONTENT_CSS });
   await page.evaluate((selectors) => {
-    window.__YOUVIEW_SELECTORS__ = selectors;
+    // Harness flag exposes __youviewCompat; keep product brand off the page otherwise.
+    window.__helperHarness = true;
+    window.__helperSelectors = selectors;
     window.browser = window.browser || {
       runtime: {
         sendNativeMessage: async (_app, payload) => {
@@ -322,7 +324,7 @@ async function runOnce() {
       await new Promise((r) => setTimeout(r, 1000));
       window.__youviewCompat.ensureMenuQueueItem();
       return {
-        ok: !!document.getElementById("youview-menu-queue"),
+        ok: !!document.getElementById("aq-entry"),
         hasItems: document.querySelectorAll(selectors.menuItem).length,
       };
     }, SELECTORS);
@@ -374,7 +376,7 @@ async function runOnce() {
     log("ok", `player video present, id=${probe.videoId || "?"}`);
 
     // Current-video add button must stay gone (now-playing is auto-queued natively).
-    const legacyWatchQueue = await page.locator("#youview-watch-queue").count();
+    const legacyWatchQueue = await page.locator("#aq-watch, #youview-watch-queue").count();
     if (legacyWatchQueue > 0) {
       throw Object.assign(new Error("legacy watch-page queue button still present"), { breakage: true });
     }
@@ -433,7 +435,7 @@ async function runOnce() {
     const miniHidden = await page.evaluate((sel) => {
       const node = document.querySelector(sel.split(",")[0].trim());
       if (!node) return true;
-      return getComputedStyle(node).display === "none" || document.documentElement.classList.contains("youview-mini");
+      return getComputedStyle(node).display === "none" || document.documentElement.classList.contains("mode-mini");
     }, SELECTORS.miniHide);
     if (!miniHidden) {
       throw Object.assign(new Error("mini player CSS hook failed"), { breakage: true });
@@ -441,7 +443,7 @@ async function runOnce() {
     log("ok", "mini player hooks applied");
 
     await page.evaluate(() => window.__youviewCompat.setUiMode("fullscreen"));
-    const fullscreenApplied = await page.evaluate(() => document.documentElement.classList.contains("youview-fullscreen"));
+    const fullscreenApplied = await page.evaluate(() => document.documentElement.classList.contains("mode-fs"));
     if (!fullscreenApplied) {
       throw Object.assign(new Error("fullscreen UI mode class missing"), { breakage: true });
     }
@@ -455,7 +457,11 @@ async function runOnce() {
       window.__youviewCompat.ensureCommentSearch();
       return window.__youviewCompat.filterComments("e");
     });
-    const searchBox = await page.locator("#youview-comment-search input").count();
+    // Comment search input lives in a closed shadow root — probe via harness API.
+    const searchBox = await page.evaluate(() => {
+      const probe = window.__youviewCompat.probe();
+      return probe.commentSearch ? 1 : 0;
+    });
     const teaserCount = await page.locator("comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model").count();
     if (!searchBox && comments.total < 1 && teaserCount < 1) {
       throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
@@ -464,7 +470,10 @@ async function runOnce() {
       // Teaser-only watch pages: inject search next to the teaser entry point.
       await page.evaluate(() => window.__youviewCompat.ensureCommentSearch());
     }
-    const searchBox2 = await page.locator("#youview-comment-search input").count();
+    const searchBox2 = await page.evaluate(() => {
+      window.__youviewCompat.ensureCommentSearch();
+      return window.__youviewCompat.probe().commentSearch ? 1 : 0;
+    });
     if (!searchBox2 && comments.total < 1) {
       throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
     }

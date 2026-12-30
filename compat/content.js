@@ -1,7 +1,4 @@
 (() => {
-  if (window.__youviewHelper) return;
-  window.__youviewHelper = true;
-
   /**
    * Mini-player architecture (native + helper):
    * Native keeps two GeckoSessions. browseSession stays on the feed/search/history
@@ -9,11 +6,17 @@
    * {type:"collapse"} so MainActivity docks playerSession above the bottom bar
    * and shows browseSession again — no history.back() required. Close loads
    * about:blank on the player session.
+   *
+   * Page-visible identifiers intentionally avoid the product brand. Healthcheck
+   * sets window.__helperHarness before injection to expose __youviewCompat.
    */
+  const harness = !!(typeof window !== "undefined" && window.__helperHarness);
+  if (harness && window.__youviewCompat) return;
+
   const NATIVE = "browser";
   const messages = [];
-  let selectors = window.__YOUVIEW_SELECTORS__ || null;
-  let i18nCatalog = window.__YOUVIEW_I18N__ || null;
+  let selectors = (harness && window.__helperSelectors) || null;
+  let i18nCatalog = (harness && window.__helperI18n) || null;
   let lastAvatarUrl = "";
   let lastAvatarSignedIn = null;
   let lastVideoId = "";
@@ -36,11 +39,11 @@
   let watchdogTimer = null;
   let watchdogGen = 0;
   let armBaselineTime = 0;
-  let pendingReq = new Map();
-  let reqSeq = 0;
-  const REQ = "__youview_req";
-  const RES = "__youview_res";
-  const LOG = "__youview_log";
+  const hookedVideos = new WeakSet();
+  let commentSearchHost = null;
+  let commentSearchShadow = null;
+  let pullHandleHost = null;
+  let pullHandleShadow = null;
   const NEAR_END_SECONDS = 0.75;
   // Seeking the scrubber to the end often lands 1–2s early before YT shows Up next.
   const SEEK_END_SECONDS = 2.5;
@@ -55,7 +58,9 @@
 
   function send(payload) {
     messages.push(payload);
-    window.__youviewMessages = messages;
+    if (harness) {
+      try { window.__youviewMessages = messages; } catch (_) {}
+    }
     const rt = runtime();
     if (rt && rt.sendNativeMessage) {
       try { rt.sendNativeMessage(NATIVE, payload); } catch (_) {}
@@ -214,7 +219,7 @@
 
   function inPlayerArea(target) {
     if (!target || !target.closest) return false;
-    if (target.closest("#youview-pull-handle")) return true;
+    if (target.closest("#ph-host")) return true;
     const sel = (selectors && selectors.player) || "video";
     try { return !!target.closest(sel); } catch (_) { return false; }
   }
@@ -407,23 +412,34 @@
   function ensureCommentSearch() {
     const commentsRoot = commentsAnchor();
     if (!commentsRoot || !commentsRoot.parentNode) return false;
-    let bar = document.getElementById("youview-comment-search");
-    if (bar) {
-      const input = bar.querySelector("input");
-      const count = bar.querySelector("span");
+    if (commentSearchHost && commentSearchHost.isConnected && commentSearchShadow) {
+      const input = commentSearchShadow.querySelector("input");
+      const count = commentSearchShadow.querySelector("span");
       if (input && input.placeholder !== t("comment_search_hint")) {
-        styleCommentSearchBar(bar, input, count);
+        styleCommentSearchBar(input.parentElement, input, count);
       }
       return true;
     }
-    bar = document.createElement("div");
-    bar.id = "youview-comment-search";
+    commentSearchHost = document.createElement("div");
+    commentSearchHost.id = "cs-host";
+    commentSearchShadow = commentSearchHost.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    style.textContent =
+      ":host{display:block;}" +
+      ".bar{display:flex;gap:8px;align-items:center;margin:8px 12px 4px;padding:8px 10px;" +
+      "background:rgba(128,128,128,0.14);border-radius:18px;}" +
+      "input{flex:1;border:0;outline:none;background:transparent;color:inherit;font:inherit;font-size:14px;}" +
+      "span{color:inherit;opacity:0.7;font-size:12px;white-space:nowrap;}";
+    const bar = document.createElement("div");
+    bar.className = "bar";
     bar.innerHTML = '<input type="search" /><span></span>';
+    commentSearchShadow.appendChild(style);
+    commentSearchShadow.appendChild(bar);
     const input = bar.querySelector("input");
     const count = bar.querySelector("span");
     styleCommentSearchBar(bar, input, count);
     input.addEventListener("input", () => filterComments(input.value, count));
-    commentsRoot.parentNode.insertBefore(bar, commentsRoot);
+    commentsRoot.parentNode.insertBefore(commentSearchHost, commentsRoot);
     return true;
   }
 
@@ -437,7 +453,7 @@
       node.style.display = match ? "" : "none";
       if (match) visible += 1;
     });
-    const label = countEl || document.querySelector("#youview-comment-search span");
+    const label = countEl || (commentSearchShadow && commentSearchShadow.querySelector("span"));
     if (label) label.textContent = q ? formatCommentResults(visible) : "";
     if (q) {
       const more = $(selectors && selectors.commentMore);
@@ -515,8 +531,8 @@
   function hookVideo() {
     const video = videoEl();
     if (!video) return;
-    if (!video.__youviewHooked) {
-      video.__youviewHooked = true;
+    if (!hookedVideos.has(video)) {
+      hookedVideos.add(video);
       ["play", "pause", "ended", "timeupdate", "seeked", "emptied", "loadedmetadata", "canplay", "loadeddata"].forEach((name) => {
         video.addEventListener(name, () => {
           const id = videoIdFromLocation();
@@ -557,19 +573,33 @@
 
   function ensurePullHandle() {
     if (!videoIdFromLocation() || uiMode === "mini" || uiMode === "pip" || uiMode === "fullscreen") {
-      const existing = document.getElementById("youview-pull-handle");
-      if (existing) existing.remove();
+      if (pullHandleHost) {
+        try { pullHandleHost.remove(); } catch (_) {}
+        pullHandleHost = null;
+        pullHandleShadow = null;
+      }
+      const leftover = document.getElementById("ph-host");
+      if (leftover) leftover.remove();
       return;
     }
     const player = firstMatch(selectors && selectors.player);
     if (!player) return;
-    let handle = document.getElementById("youview-pull-handle");
-    if (!handle) {
-      handle = document.createElement("div");
-      handle.id = "youview-pull-handle";
-      handle.setAttribute("role", "button");
-      handle.setAttribute("aria-label", t("reduce_player"));
-      handle.addEventListener("touchstart", (event) => {
+    if (!pullHandleHost) {
+      pullHandleHost = document.createElement("div");
+      pullHandleHost.id = "ph-host";
+      pullHandleHost.setAttribute("role", "button");
+      pullHandleHost.setAttribute("aria-label", t("reduce_player"));
+      pullHandleShadow = pullHandleHost.attachShadow({ mode: "closed" });
+      const style = document.createElement("style");
+      style.textContent =
+        ":host{display:flex;align-items:center;justify-content:center;height:28px;" +
+        "background:linear-gradient(to bottom,rgba(0,0,0,0.45),transparent);}" +
+        ".grip{width:42px;height:4px;border-radius:2px;background:rgba(255,255,255,0.7);}";
+      const grip = document.createElement("div");
+      grip.className = "grip";
+      pullHandleShadow.appendChild(style);
+      pullHandleShadow.appendChild(grip);
+      pullHandleHost.addEventListener("touchstart", (event) => {
         const touch = event.touches && event.touches[0];
         if (!touch) return;
         pullArmed = true;
@@ -577,7 +607,7 @@
         pullStartY = touch.clientY;
         pullStartX = touch.clientX;
       }, { passive: true });
-      handle.addEventListener("click", (event) => {
+      pullHandleHost.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
         emitCollapse();
@@ -589,12 +619,12 @@
       const style = window.getComputedStyle(host);
       if (style.position === "static") host.style.position = "relative";
     } catch (_) {}
-    if (handle.parentNode !== host) host.appendChild(handle);
+    if (pullHandleHost.parentNode !== host) host.appendChild(pullHandleHost);
   }
 
   function ensureWatchQueueButton() {
     // Current-video "add to queue" UI removed: now-playing is auto-queued.
-    const existing = document.getElementById("youview-watch-queue");
+    const existing = document.getElementById("aq-watch");
     if (existing) existing.remove();
     return false;
   }
@@ -718,7 +748,7 @@
     // Prefer cloning a real YouTube row so padding/icon/type match exactly.
     if (sample && sample.cloneNode) {
       const item = sample.cloneNode(true);
-      item.id = "youview-menu-queue";
+      item.id = "aq-entry";
       item.setAttribute("role", "menuitem");
       item.setAttribute("aria-label", labelText);
       item.setAttribute("title", labelText);
@@ -757,27 +787,27 @@
     }
 
     const item = document.createElement(menuItemLooksLikeYouTube(sample) ? sample.tagName.toLowerCase() : "button");
-    item.id = "youview-menu-queue";
+    item.id = "aq-entry";
     item.setAttribute("role", "menuitem");
     item.setAttribute("aria-label", labelText);
     item.setAttribute("title", labelText);
-    item.className = (sample && sample.className) || "youview-menu-queue-item";
+    item.className = (sample && sample.className) || "aq-item";
     const style = sampleMenuStyle(sample);
     item.style.cssText =
       "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;" +
       "font-family:" + style.fontFamily + ";";
     item.style.color = style.textColor;
     item.innerHTML =
-      '<div class="youview-menu-queue-row">' +
-      '<span class="youview-menu-queue-icon" aria-hidden="true">' +
+      '<div class="aq-row">' +
+      '<span class="aq-icon" aria-hidden="true">' +
       '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
       '<path fill="currentColor" d="' + QUEUE_ICON_PATH + '"/>' +
       "</svg></span>" +
-      '<span class="youview-menu-queue-label"></span>' +
+      '<span class="aq-label"></span>' +
       "</div>";
-    const row = item.querySelector(".youview-menu-queue-row");
-    const icon = item.querySelector(".youview-menu-queue-icon");
-    const label = item.querySelector(".youview-menu-queue-label");
+    const row = item.querySelector(".aq-row");
+    const icon = item.querySelector(".aq-icon");
+    const label = item.querySelector(".aq-label");
     if (label) label.textContent = labelText;
     if (row) {
       row.style.cssText =
@@ -800,7 +830,7 @@
   }
 
   function ensureMenuQueueItem() {
-    const existing = document.getElementById("youview-menu-queue");
+    const existing = document.getElementById("aq-entry");
     if (existing) existing.remove();
     const host = findOpenMenuHost();
     if (!host) return false;
@@ -862,8 +892,8 @@
     return entry[lang] || entry.en || key;
   }
 
-  function youViewSettingsLabel() {
-    return t("settings_title");
+  function appSettingsLabel() {
+    return t("settings_entry_fallback") || t("settings_title");
   }
 
   function formatCommentResults(count) {
@@ -984,10 +1014,10 @@
   }
 
   function buildSettingsMenuItem(sample) {
-    const label = youViewSettingsLabel();
+    const label = appSettingsLabel();
     if (menuItemLooksLikeYouTube(sample)) {
       const item = sample.cloneNode(true);
-      item.id = "youview-menu-settings";
+      item.id = "as-entry";
       item.setAttribute("role", "menuitem");
       item.setAttribute("aria-label", label);
       item.setAttribute("title", label);
@@ -1016,26 +1046,26 @@
     }
 
     const item = document.createElement(sample && sample.tagName ? sample.tagName.toLowerCase() : "button");
-    item.id = "youview-menu-settings";
+    item.id = "as-entry";
     item.setAttribute("role", "menuitem");
     item.setAttribute("aria-label", label);
     item.setAttribute("title", label);
-    item.className = (sample && sample.className) || "youview-menu-settings-item";
+    item.className = (sample && sample.className) || "as-item";
     const style = sampleMenuStyle(sample);
     item.style.cssText =
       "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;";
     item.style.color = style.textColor;
     item.innerHTML =
-      '<div class="youview-menu-settings-row">' +
-      '<span class="youview-menu-settings-icon" aria-hidden="true">' +
+      '<div class="as-row">' +
+      '<span class="as-icon" aria-hidden="true">' +
       '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
       '<path fill="currentColor" d="' + SETTINGS_ICON_PATH + '"/>' +
       "</svg></span>" +
-      '<span class="youview-menu-settings-label">' + label + "</span>" +
+      '<span class="as-label">' + label + "</span>" +
       "</div>";
-    const row = item.querySelector(".youview-menu-settings-row");
-    const icon = item.querySelector(".youview-menu-settings-icon");
-    const labelEl = item.querySelector(".youview-menu-settings-label");
+    const row = item.querySelector(".as-row");
+    const icon = item.querySelector(".as-icon");
+    const labelEl = item.querySelector(".as-label");
     if (row) {
       row.style.cssText =
         "display:flex;align-items:center;box-sizing:border-box;min-height:" + style.minHeight + ";" +
@@ -1058,9 +1088,9 @@
   }
 
   function ensureSettingsMenuEntry() {
-    const existing = document.getElementById("youview-menu-settings");
+    const existing = document.getElementById("as-entry");
     if (!isSettingsPageOrSheet()) {
-      if (existing && existing.dataset.youviewKind === "sheet") existing.remove();
+      if (existing && existing.dataset.entryKind === "sheet") existing.remove();
       return false;
     }
     if (existing) return true;
@@ -1070,7 +1100,7 @@
       host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem'], ytm-setting-item, ytm-compact-link-renderer") ||
       document.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem']");
     const item = buildSettingsMenuItem(sample);
-    item.dataset.youviewKind = "sheet";
+    item.dataset.entryKind = "sheet";
     const first =
       host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem'], ytm-setting-item, ytm-compact-link-renderer") ||
       host.firstChild;
@@ -1083,7 +1113,7 @@
   }
 
   function ensureLibrarySettingsFallback() {
-    const existing = document.getElementById("youview-library-settings");
+    const existing = document.getElementById("ls-entry");
     // Keep a discreet entry on the Vous / library surface so settings stay
     // reachable when the YouTube gear cannot be hooked.
     if (!isLibraryPage() || videoIdFromLocation()) {
@@ -1091,15 +1121,15 @@
       return false;
     }
     if (existing) {
-      const label = youViewSettingsLabel();
+      const label = appSettingsLabel();
       if (existing.textContent !== label) existing.textContent = label;
       return true;
     }
     const btn = document.createElement("button");
-    btn.id = "youview-library-settings";
+    btn.id = "ls-entry";
     btn.type = "button";
-    btn.textContent = youViewSettingsLabel();
-    btn.setAttribute("aria-label", youViewSettingsLabel());
+    btn.textContent = appSettingsLabel();
+    btn.setAttribute("aria-label", appSettingsLabel());
     btn.addEventListener("click", openNativeYouViewSettings, true);
     const topbar =
       document.querySelector("ytm-mobile-topbar-renderer, ytm-header-bar, header, ytm-browse") ||
@@ -1122,7 +1152,7 @@
     };
     try {
       document.documentElement.classList.toggle(
-        "youview-hide-shorts-shelves",
+        "hide-shorts-rails",
         helperPrefs.hideShortsShelves,
       );
     } catch (_) {}
@@ -1131,7 +1161,7 @@
   function hideShortsShelvesTick() {
     if (!helperPrefs.hideShortsShelves) return;
     try {
-      document.documentElement.classList.add("youview-hide-shorts-shelves");
+      document.documentElement.classList.add("hide-shorts-rails");
     } catch (_) {}
   }
 
@@ -1222,10 +1252,10 @@
     // Fullscreen: ask YouTube to paint FS; only hide our pull-handle via class.
     const options = opts || {};
     document.documentElement.classList.remove(
-      "youview-mini",
-      "youview-pip",
-      "youview-fullscreen",
-      "youview-watch",
+      "mode-mini",
+      "mode-pip",
+      "mode-fs",
+      "mode-watch",
     );
     if (!videoIdFromLocation()) {
       uiMode = "expanded";
@@ -1235,16 +1265,16 @@
     }
     uiMode = mode || "expanded";
     if (uiMode === "fullscreen") {
-      document.documentElement.classList.add("youview-fullscreen");
+      document.documentElement.classList.add("mode-fs");
       const already = options.alreadyFullscreen || isYoutubeFullscreen();
       if (options.requestYoutube !== false && !already) {
         requestPlayerFullscreen();
       }
     } else if (uiMode === "pip") {
-      document.documentElement.classList.add("youview-pip");
+      document.documentElement.classList.add("mode-pip");
       if (document.fullscreenElement) exitPlayerFullscreen();
     } else if (uiMode === "mini") {
-      document.documentElement.classList.add("youview-mini");
+      document.documentElement.classList.add("mode-mini");
       if (document.fullscreenElement) exitPlayerFullscreen();
     } else {
       if (document.fullscreenElement) exitPlayerFullscreen();
@@ -1273,8 +1303,8 @@
       savedBrowseScrollY = y;
       savedBrowseScrollUrl = location.href;
       try {
-        sessionStorage.setItem("youviewScrollY", String(y));
-        sessionStorage.setItem("youviewScrollUrl", location.href);
+        sessionStorage.setItem("bsY", String(y));
+        sessionStorage.setItem("bsU", location.href);
       } catch (_) {}
     }
     send({
@@ -1290,7 +1320,7 @@
     let y = typeof requestedY === "number" ? requestedY : NaN;
     if (!isFinite(y) || y < 0) {
       try {
-        y = parseInt(sessionStorage.getItem("youviewScrollY") || "", 10);
+        y = parseInt(sessionStorage.getItem("bsY") || "", 10);
       } catch (_) {
         y = NaN;
       }
@@ -1315,7 +1345,16 @@
     return true;
   }
 
-  // --- Page bridge (isolated ↔ MAIN via string CustomEvents) -----------------
+  // --- Page API (isolated world via Xray unwrap; no MAIN script / DOM events) -
+
+  function unwrap(node) {
+    if (!node) return null;
+    try {
+      return node.wrappedJSObject || node;
+    } catch (_) {
+      return node;
+    }
+  }
 
   function logStrategy(step, detail) {
     send({
@@ -1328,79 +1367,210 @@
     });
   }
 
-  function callPage(op, args, timeoutMs) {
-    const reqId = "r" + (++reqSeq);
-    const payload = Object.assign({ reqId: reqId, op: op }, args || {});
+  function moviePlayerEl() {
+    const el =
+      document.querySelector("#movie_player") ||
+      document.querySelector(".html5-video-player") ||
+      null;
+    return unwrap(el);
+  }
+
+  function playerState() {
+    const player = moviePlayerEl();
+    let state = null;
+    let data = null;
+    try {
+      if (player && typeof player.getPlayerState === "function") state = player.getPlayerState();
+    } catch (_) {}
+    try {
+      if (player && typeof player.getVideoData === "function") data = player.getVideoData();
+    } catch (_) {}
+    return { player, state, data: data || {} };
+  }
+
+  function watchMetaReady(expectedId) {
+    const titleNode =
+      document.querySelector("h1.slim-video-metadata-title, .slim-video-metadata-header h1, ytm-video-metadata-renderer h1, #title h1, h1") ||
+      document.querySelector(".slim-video-metadata-title, .media-item-headline");
+    const text = ((titleNode && titleNode.textContent) || "").trim();
+    if (!text || /^youtube$/i.test(text)) return false;
+    const urlOk =
+      location.href.indexOf("v=" + expectedId) >= 0 ||
+      location.pathname.indexOf("/" + expectedId) >= 0;
+    return urlOk && text.length > 0;
+  }
+
+  function playbackSnapshot() {
+    const { player, state, data } = playerState();
+    const video = document.querySelector("video");
+    return {
+      href: location.href,
+      locationId: videoIdFromLocation(),
+      playerVideoId: data.video_id || "",
+      title: data.title || "",
+      playerState: state,
+      hasPlayVideo: !!(player && typeof player.playVideo === "function"),
+      hasLoadVideoById: !!(player && typeof player.loadVideoById === "function"),
+      currentTime: video ? video.currentTime : 0,
+      paused: video ? !!video.paused : true,
+      ended: video ? !!video.ended : false,
+      readyState: video ? video.readyState : 0,
+      videoWidth: video ? video.videoWidth : 0,
+      metaReady: watchMetaReady(data.video_id || videoIdFromLocation()),
+    };
+  }
+
+  function tryPlainLink(videoId) {
+    const href = "/watch?v=" + videoId;
+    const app = document.querySelector("ytm-app") || document.querySelector("ytd-app") || document.body;
+    if (!app) return { ok: false, method: "plainlink", error: "no-app" };
+    try {
+      const link = document.createElement("a");
+      link.href = href;
+      link.setAttribute("href", href);
+      link.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;";
+      app.appendChild(link);
+      link.click();
+      setTimeout(() => {
+        try { link.remove(); } catch (_) {}
+      }, 2500);
+      return { ok: true, method: "plainlink" };
+    } catch (err) {
+      return { ok: false, method: "plainlink", error: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  function verifyNav(expectedId, timeoutMs) {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        pendingReq.delete(reqId);
-        resolve({ ok: false, error: "bridge-timeout", op: op });
-      }, timeoutMs || 8000);
-      pendingReq.set(reqId, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-      try {
-        document.documentElement.dispatchEvent(
-          new CustomEvent(REQ, { detail: JSON.stringify(payload) }),
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        pendingReq.delete(reqId);
-        resolve({
-          ok: false,
-          error: String(err && err.message ? err.message : err),
-          op: op,
-        });
-      }
+      const started = Date.now();
+      const tick = () => {
+        const snap = playbackSnapshot();
+        const idOk = snap.playerVideoId === expectedId;
+        const urlOk =
+          snap.href.indexOf("v=" + expectedId) >= 0 ||
+          snap.href.indexOf("/" + expectedId) >= 0;
+        const metaOk = watchMetaReady(expectedId);
+        if (idOk && urlOk && metaOk) {
+          resolve({
+            ok: true,
+            method: "verify",
+            snapshot: snap,
+            elapsedMs: Date.now() - started,
+          });
+          return;
+        }
+        if (Date.now() - started >= timeoutMs) {
+          resolve({
+            ok: false,
+            method: "verify",
+            error: "timeout",
+            snapshot: snap,
+            checks: { idOk, urlOk, metaOk },
+            elapsedMs: Date.now() - started,
+          });
+          return;
+        }
+        setTimeout(tick, 250);
+      };
+      tick();
     });
   }
 
-  document.documentElement.addEventListener(RES, (event) => {
-    let msg = null;
-    try {
-      msg = JSON.parse(event.detail || "{}");
-    } catch (_) {
-      return;
+  async function navigateViaPlainLink(videoId) {
+    logStrategy("try:plainlink", videoId);
+    const fired = tryPlainLink(videoId);
+    logStrategy(fired.ok ? "ok:plainlink" : "fail:plainlink", fired.error || "");
+    if (!fired.ok) {
+      return {
+        ok: false,
+        method: "plainlink",
+        error: fired.error || "fail",
+        snapshot: playbackSnapshot(),
+      };
     }
-    const waiter = pendingReq.get(msg.reqId || "");
-    if (!waiter) return;
-    pendingReq.delete(msg.reqId || "");
-    waiter(msg);
-  });
+    const verified = await verifyNav(videoId, 5000);
+    logStrategy(
+      verified.ok ? "verify:ok" : "verify:fail",
+      verified.error ||
+        (verified.snapshot &&
+          ("player=" +
+            (verified.snapshot.playerVideoId || "") +
+            " loc=" +
+            (verified.snapshot.locationId || "") +
+            " meta=" +
+            !!verified.snapshot.metaReady)) ||
+        "",
+    );
+    if (verified.ok) {
+      return {
+        ok: true,
+        method: "plainlink",
+        snapshot: verified.snapshot,
+      };
+    }
+    return {
+      ok: false,
+      method: "plainlink",
+      error: "verify-timeout",
+      snapshot: verified.snapshot,
+    };
+  }
 
-  document.documentElement.addEventListener(LOG, (event) => {
-    let msg = null;
-    try {
-      msg = JSON.parse(event.detail || "{}");
-    } catch (_) {
-      return;
+  function playVideoIfNeeded(expectedId) {
+    const { player, state, data } = playerState();
+    if (!player || typeof player.playVideo !== "function") {
+      return { ok: false, error: "no-playVideo", state, videoId: data.video_id || "" };
     }
-    logStrategy(msg.step || "bridge", msg.detail || "");
-  });
+    if (expectedId && data.video_id && data.video_id !== expectedId) {
+      return { ok: false, error: "wrong-id", state, videoId: data.video_id || "" };
+    }
+    // YT player states: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued.
+    if (state === 1 || state === 3) {
+      return { ok: true, skipped: true, state, videoId: data.video_id || "" };
+    }
+    if (state != null && state !== -1 && state !== 2 && state !== 5) {
+      return { ok: false, error: "bad-state:" + state, state, videoId: data.video_id || "" };
+    }
+    try {
+      player.playVideo();
+      return { ok: true, state, videoId: data.video_id || "" };
+    } catch (err) {
+      return {
+        ok: false,
+        error: String(err && err.message ? err.message : err),
+        state,
+        videoId: data.video_id || "",
+      };
+    }
+  }
+
+  function callPage(op, args) {
+    // In-process page API via Xray unwrap — no MAIN-world script, no DOM events.
+    try {
+      if (op === "ping") {
+        return Promise.resolve({ ok: true, result: { ready: true, href: location.href } });
+      }
+      if (op === "snapshot") {
+        return Promise.resolve({ ok: true, result: playbackSnapshot() });
+      }
+      if (op === "playVideo") {
+        return Promise.resolve(playVideoIfNeeded((args && args.expectedId) || ""));
+      }
+      if (op === "navigate") {
+        return navigateViaPlainLink((args && args.videoId) || "");
+      }
+      return Promise.resolve({ ok: false, error: "unknown-op:" + op });
+    } catch (err) {
+      return Promise.resolve({
+        ok: false,
+        error: String(err && err.message ? err.message : err),
+        op: op,
+      });
+    }
+  }
 
   function ensurePageBridge() {
-    return callPage("ping", {}, 1200).then((res) => {
-      if (res && res.ok) return true;
-      try {
-        const rt = runtime();
-        if (!rt || !rt.getURL) return false;
-        if (document.documentElement.getAttribute("data-youview-bridge") === "1") {
-          return callPage("ping", {}, 1500).then((r2) => !!(r2 && r2.ok));
-        }
-        const s = document.createElement("script");
-        s.src = rt.getURL("page-bridge.js");
-        s.async = false;
-        s.onload = () => {
-          try { s.remove(); } catch (_) {}
-        };
-        document.documentElement.setAttribute("data-youview-bridge", "1");
-        document.documentElement.appendChild(s);
-      } catch (_) {
-        return false;
-      }
-      return callPage("ping", {}, 1500).then((r2) => !!(r2 && r2.ok));
-    });
+    return Promise.resolve(true);
   }
 
   function armPlay(expectedId, windowMs) {
@@ -1408,16 +1578,16 @@
     armPlayUntil = Date.now() + (windowMs || 12000);
     armBaselineTime = -1;
     try {
-      sessionStorage.setItem("youviewArmPlayId", armPlayExpected);
-      sessionStorage.setItem("youviewArmPlayUntil", String(armPlayUntil));
+      sessionStorage.setItem("apId", armPlayExpected);
+      sessionStorage.setItem("apUntil", String(armPlayUntil));
     } catch (_) {}
     startPlayWatchdog("arm");
   }
 
   function restoreArmPlay() {
     try {
-      const id = sessionStorage.getItem("youviewArmPlayId") || "";
-      const until = parseInt(sessionStorage.getItem("youviewArmPlayUntil") || "0", 10) || 0;
+      const id = sessionStorage.getItem("apId") || "";
+      const until = parseInt(sessionStorage.getItem("apUntil") || "0", 10) || 0;
       if (id && until > Date.now()) {
         armPlayExpected = id;
         armPlayUntil = until;
@@ -1439,8 +1609,8 @@
       watchdogTimer = null;
     }
     try {
-      sessionStorage.removeItem("youviewArmPlayId");
-      sessionStorage.removeItem("youviewArmPlayUntil");
+      sessionStorage.removeItem("apId");
+      sessionStorage.removeItem("apUntil");
     } catch (_) {}
   }
 
@@ -1597,7 +1767,7 @@
     if (message.type === "focusCommentSearch") {
       openComments();
       ensureCommentSearch();
-      const input = document.querySelector("#youview-comment-search input");
+      const input = (commentSearchShadow && commentSearchShadow.querySelector("input"));
       if (input) {
         input.focus();
         input.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1617,7 +1787,7 @@
     if (message.type === "filterComments") {
       openComments();
       ensureCommentSearch();
-      const input = document.querySelector("#youview-comment-search input");
+      const input = (commentSearchShadow && commentSearchShadow.querySelector("input"));
       if (input) input.value = message.query || "";
       return filterComments(message.query || "");
     }
@@ -1656,23 +1826,24 @@
         const response = await fetch(rt.getURL("selectors.json"));
         selectors = await response.json();
       } else {
-        throw new Error("youView selectors missing");
+        throw new Error("helper selectors missing");
       }
     }
     if (!i18nCatalog && rt && rt.getURL) {
       try {
         const response = await fetch(rt.getURL("i18n.json"));
         i18nCatalog = await response.json();
-        window.__YOUVIEW_I18N__ = i18nCatalog;
+        if (harness) {
+          try { window.__helperI18n = i18nCatalog; } catch (_) {}
+        }
       } catch (err) {
-        console.warn("youView i18n missing", err);
         i18nCatalog = {};
       }
     }
     return selectors;
   }
 
-  window.__youviewCompat = {
+  const compatApi = {
     messages,
     get selectors() { return selectors; },
     tick,
@@ -1702,12 +1873,12 @@
           if (!node) return true;
           return getComputedStyle(node).display === "none";
         })(),
-        hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
-        hasSettingsMenuItem: !!document.getElementById("youview-menu-settings"),
-        hasLibrarySettingsFallback: !!document.getElementById("youview-library-settings"),
-        hasPullHandle: !!document.getElementById("youview-pull-handle"),
+        hasMenuQueueItem: !!document.getElementById("aq-entry"),
+        hasSettingsMenuItem: !!document.getElementById("as-entry"),
+        hasLibrarySettingsFallback: !!document.getElementById("ls-entry"),
+        hasPullHandle: !!(pullHandleHost && pullHandleHost.isConnected),
         commentCount: commentNodes().length,
-        commentSearch: !!document.getElementById("youview-comment-search"),
+        commentSearch: !!(commentSearchHost && commentSearchHost.isConnected),
         videoId: videoIdFromLocation(),
         paused: video ? video.paused : null,
         ended: video ? video.ended : null,
@@ -1720,6 +1891,10 @@
       };
     },
   };
+  // Expose the healthcheck probe only when the harness flag is set.
+  if (harness) {
+    window.__youviewCompat = compatApi;
+  }
 
   const rt = runtime();
   if (rt && rt.onMessage && rt.onMessage.addListener) {
@@ -1787,8 +1962,8 @@
   loadSelectors().then(() => {
     hidePivotBar();
     try {
-      savedBrowseScrollY = parseInt(sessionStorage.getItem("youviewScrollY") || "0", 10) || 0;
-      savedBrowseScrollUrl = sessionStorage.getItem("youviewScrollUrl") || "";
+      savedBrowseScrollY = parseInt(sessionStorage.getItem("bsY") || "0", 10) || 0;
+      savedBrowseScrollUrl = sessionStorage.getItem("bsU") || "";
     } catch (_) {}
     restoreArmPlay();
     ensurePageBridge().then((ok) => {
@@ -1802,7 +1977,5 @@
     setInterval(tick, 400);
     tick();
     reportState();
-  }).catch((err) => {
-    console.warn("youView helper failed", err);
-  });
+  }).catch(() => {});
 })();
