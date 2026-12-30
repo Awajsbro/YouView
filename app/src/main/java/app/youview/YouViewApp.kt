@@ -30,8 +30,19 @@ class YouViewApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Safe in every process: only installs an uncaught-exception hook.
         CrashReport.install(this)
         instance = this
+
+        // Child Gecko processes (:gpu, :tab, crash helper, …) also get this
+        // Application instance. Creating GeckoRuntime there launches a second
+        // GeckoThread before ServiceChildProcess can init the child, which
+        // stalls at LIBS_READY and ends with the main process SIGKILL'd.
+        if (!ProcessUtils.isMainProcess(this)) {
+            Log.i(TAG, "Skipping GeckoRuntime init in non-main process")
+            return
+        }
+
         runtime = GeckoRuntime.create(
             this,
             GeckoRuntimeSettings.Builder()
