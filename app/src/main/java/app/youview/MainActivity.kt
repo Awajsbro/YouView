@@ -534,14 +534,17 @@ class MainActivity : AppCompatActivity() {
         miniPlayer = false
         val id = UrlPolicy.videoId(url)
         currentVideoId = id
+        // Load a clean watch URL (drop radio/mix playlist params) so the player
+        // session is not buried under YouTube Mix sheets that break pull-down.
+        val playUrl = if (!id.isNullOrBlank()) UrlPolicy.watchUrl(id) else url
         if (!id.isNullOrBlank()) {
             queueStore.ensureNowPlaying(
-                QueueItem(id, currentTitle.ifBlank { id }, url),
+                QueueItem(id, currentTitle.ifBlank { id }, playUrl),
             )
             refreshQueue()
         }
-        Log.i(TAG, "openPlayer id=$id url=$url")
-        playerSession.loadUri(url)
+        Log.i(TAG, "openPlayer id=$id url=$playUrl (from=$url)")
+        playerSession.loadUri(playUrl)
         playerSession.setActive(true)
         applyPlayerLayout()
         bindHelper(playerSession)

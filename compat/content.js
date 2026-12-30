@@ -282,9 +282,10 @@
     if (!btn) return;
     const card = cardFromNode(btn);
     lastMenuVideo = videoInfoFromCard(card);
-    // Retry injection shortly after YouTube paints the bottom sheet.
-    setTimeout(() => ensureMenuQueueItem(), 120);
-    setTimeout(() => ensureMenuQueueItem(), 400);
+    // Retry injection after YouTube paints the bottom sheet (timing varies).
+    [80, 200, 450, 900, 1600, 2400].forEach((ms) => {
+      setTimeout(() => ensureMenuQueueItem(), ms);
+    });
   }, true);
 
   function commentNodes() {
@@ -421,14 +422,18 @@
     const item = document.createElement(menuItemLooksLikeYouTube(sample) ? sample.tagName.toLowerCase() : "button");
     item.id = "youview-menu-queue";
     item.setAttribute("role", "menuitem");
+    item.setAttribute("aria-label", "Ajouter à la file");
+    item.setAttribute("title", "Ajouter à la file");
     item.className = (sample && sample.className) || "youview-menu-queue-item";
+    // Inline colors beat YT sheet themes that inherit white ink on light bg.
+    item.style.cssText = "display:block;width:100%;border:0;background:transparent;color:#0f0f0f;text-align:left;padding:0;margin:0;";
     item.innerHTML =
-      '<div class="youview-menu-queue-row">' +
-      '<span class="youview-menu-queue-icon" aria-hidden="true">' +
+      '<div class="youview-menu-queue-row" style="display:flex;align-items:center;gap:18px;padding:12px 16px;min-height:48px;color:#0f0f0f;">' +
+      '<span class="youview-menu-queue-icon" aria-hidden="true" style="color:#0f0f0f;">' +
       '<svg viewBox="0 0 24 24" width="24" height="24">' +
       '<path fill="currentColor" d="M3 6h14v2H3V6zm0 5h14v2H3v-2zm0 5h10v2H3v-2zm14 0v-4h-2v2h-2v2h2v2h2v-2h2v-2h-2z"/>' +
       "</svg></span>" +
-      '<span class="youview-menu-queue-label">Ajouter à la file</span>' +
+      '<span class="youview-menu-queue-label" style="color:#0f0f0f;font-size:14px;font-weight:500;">Ajouter à la file</span>' +
       "</div>";
     item.addEventListener("click", (event) => {
       event.preventDefault();
@@ -454,7 +459,7 @@
     const playingId = videoIdFromLocation();
     if (playingId && info.videoId === playingId) return false;
 
-    const sample = host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item");
+    const sample = host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem']");
     const item = buildQueueMenuItem(info, sample);
     if (sample && sample.parentNode) {
       sample.parentNode.insertBefore(item, sample);

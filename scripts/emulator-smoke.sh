@@ -7,8 +7,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APK="${1:-${APK:-}}"
 OUT="${ROOT}/artifacts/emulator"
-SEARCH_URL="https://m.youtube.com/results?search_query=official+music+video"
+# Channel videos first: real cards without radio/mix watch URLs.
 CHANNEL_URL="https://m.youtube.com/@Veritasium/videos"
+SEARCH_URL="https://m.youtube.com/results?search_query=veritasium+science"
 SUMMARY="${OUT}/summary.txt"
 FAILS=0
 
@@ -261,6 +262,11 @@ dismiss_blocking_dialogs() {
       sleep 1
       continue
     fi
+    if dump_has_text "$file" "Viewing full screen" || dump_has_text "$file" "Got it"; then
+      tap_if_text "$file" 'text="Got it"|text="OK"|text="Compris"' || true
+      sleep 1
+      continue
+    fi
     # YouTube / Google consent sheets (EN + FR).
     if tap_if_text "$file" 'text="Tout accepter"|text="Accept all"|text="J.accepte"|text="I agree"|text="Accept"|text="Accepter"'; then
       sleep 2
@@ -268,6 +274,18 @@ dismiss_blocking_dialogs() {
     fi
     break
   done
+}
+
+note_bot_wall_if_present() {
+  local file="$1" label="$2"
+  if dump_has_text "$file" "not a bot" \
+    || dump_has_text "$file" "Sign in to confirm" \
+    || dump_has_text "$file" "unusual traffic"; then
+    fail "$label: YouTube bot/captcha wall visible (datacenter IP likely blocked) — see screenshot"
+    dump_summary "$file"
+    return 0
+  fi
+  return 1
 }
 
 wait_for_list_ui() {
@@ -317,9 +335,9 @@ sleep 8
 screenshot "01-launch"
 uidump "01-launch"
 
-# Open a list page via intent (search or channel). Watch itself must be opened by TAP.
-log "Open search results list"
-adb_cmd shell am start -a android.intent.action.VIEW -d "$SEARCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
+# Open a list page via intent (channel or search). Watch itself must be opened by TAP.
+log "Open channel videos list"
+adb_cmd shell am start -a android.intent.action.VIEW -d "$CHANNEL_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
 sleep 10
 wait_for_list_ui "02-search"
 LIST_RC=$?
@@ -327,8 +345,8 @@ screenshot "02-search"
 uidump "02-search"
 
 if [[ "$LIST_RC" != "0" ]]; then
-  log "search list not ready (rc=$LIST_RC); trying channel videos"
-  adb_cmd shell am start -a android.intent.action.VIEW -d "$CHANNEL_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
+  log "channel list not ready (rc=$LIST_RC); trying search results"
+  adb_cmd shell am start -a android.intent.action.VIEW -d "$SEARCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
   sleep 10
   wait_for_list_ui "02-search"
   LIST_RC=$?
@@ -363,8 +381,8 @@ ensure_list_page() {
     && grep -Eq 'content-desc="[^"]*(vues|views)[^"]*"|text="Action menu"|text="Autres actions"' "${OUT}/_list-check.xml"; then
     return 0
   fi
-  log "list page lost; reopening search results"
-  adb_cmd shell am start -a android.intent.action.VIEW -d "$SEARCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
+  log "list page lost; reopening channel videos"
+  adb_cmd shell am start -a android.intent.action.VIEW -d "$CHANNEL_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
   sleep 8
   wait_for_list_ui "_list-reopen" || true
   screenshot "02-list-reopen"
@@ -380,37 +398,46 @@ for attempt in 1 2 3 4; do
     set -- $bounds
     tap_bounds_center "$1" "$2" "$3" "$4"
     LIST_MENU=1
-    sleep 2
+    # Wait for helper injection (retries up to ~2.4s in content.js).
+    sleep 2.5
     break
   fi
   adb_cmd shell input swipe $((W/2)) $((H*2/3)) $((W/2)) $((H/3)) 350 >/dev/null 2>&1 || true
   sleep 1
 done
-screenshot "02c-list-menu"
-uidump "02c-list-menu"
-if dump_has_text "${OUT}/02c-list-menu.xml" "Ajouter à la file"; then
-  pass "list ⋮ menu contains Ajouter à la file"
-  if bounds="$(first_bounds "${OUT}/02c-list-menu.xml" 'Ajouter à la file' 2>/dev/null)"; then
-    set -- $bounds
-    tap_bounds_center "$1" "$2" "$3" "$4"
-    sleep 2
-    screenshot "02d-list-queued"
+ADD_OK=0
+if [[ "$LIST_MENU" == "1" ]]; then
+  for attempt in 1 2 3 4 5; do
+    sleep 0.6
+    screenshot "02c-list-menu"
+    uidump "02c-list-menu"
+    # Empty dumps happen with open sheets — retry.
+    if [[ ! -s "${OUT}/02c-list-menu.xml" ]] || ! grep -q '<node' "${OUT}/02c-list-menu.xml"; then
+      continue
+    fi
+    if dump_has_text "${OUT}/02c-list-menu.xml" "Ajouter à la file"; then
+      pass "list ⋮ menu contains Ajouter à la file"
+      if bounds="$(first_bounds "${OUT}/02c-list-menu.xml" 'Ajouter à la file|youview-menu-queue' 2>/dev/null)"; then
+        set -- $bounds
+        tap_bounds_center "$1" "$2" "$3" "$4"
+        sleep 2
+        screenshot "02d-list-queued"
+        ADD_OK=1
+      fi
+      break
+    fi
+  done
+  if [[ "$ADD_OK" != "1" ]]; then
+    fail "list menu opened but Ajouter à la file missing/not tappable"
+    screenshot "02c-list-menu"
+    uidump "02c-list-menu"
   fi
-  # Close sheet only if it looks open.
-  uidump "02d-after-add"
-  if dump_has_text "${OUT}/02d-after-add.xml" "Ajouter à la file" || dump_has_text "${OUT}/02d-after-add.xml" "Share"; then
-    adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-    sleep 1
-  fi
+  adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+  sleep 1
 else
-  if [[ "$LIST_MENU" == "1" ]]; then
-    fail "list menu opened but Ajouter à la file missing"
-    adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-    sleep 1
-  else
-    fail "could not open Action menu / Autres actions on list"
-    # Do NOT send BACK here — it navigates away from search results.
-  fi
+  fail "could not open Action menu / Autres actions on list"
+  screenshot "02c-list-menu"
+  uidump "02c-list-menu"
 fi
 
 # Tap a real watch card — never open watch via intent.
@@ -441,6 +468,9 @@ else
 fi
 screenshot "03-watch"
 uidump "03-watch"
+dismiss_blocking_dialogs
+uidump "03-watch"
+note_bot_wall_if_present "${OUT}/03-watch.xml" "watch" || true
 
 PLAYER_OPEN=0
 if dump_has_id "${OUT}/03-watch.xml" playerHost; then
@@ -459,15 +489,24 @@ if [[ "$PLAYER_OPEN" == "1" ]]; then
   assert_content_below_status_bar "${OUT}/03-watch.xml" "watch"
 fi
 
-# Pull-down inside the video / playerHost bounds.
+# Pull-down: prefer native playerDragHandle, then JS pull-handle text, then video bounds.
 log "Swipe down inside video to mini-player"
-if bounds="$(first_bounds "${OUT}/03-watch.xml" "$(rid playerHost)|$(rid playerView)|class=.*GeckoView" 2>/dev/null)"; then
+# Close any YouTube sheet first so the drag reaches the player.
+adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+sleep 1
+uidump "03b-before-swipe"
+if bounds="$(first_bounds "${OUT}/03b-before-swipe.xml" "$(rid playerDragHandle)" 2>/dev/null)"; then
   set -- $bounds
-  # Use the upper portion of the player host (video area).
-  swipe_in_bounds "$1" "$2" "$3" "$(( $2 + ($4 - $2) * 2 / 3 ))"
+  swipe_in_bounds "$1" "$2" "$3" "$(( $4 + 400 ))"
+elif bounds="$(first_bounds "${OUT}/03b-before-swipe.xml" 'Glisser vers le bas|youview-pull-handle|réduire le lecteur' 2>/dev/null)"; then
+  set -- $bounds
+  adb_cmd shell input swipe $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 + 500 )) 700 >/dev/null 2>&1 || true
+elif bounds="$(first_bounds "${OUT}/03b-before-swipe.xml" "$(rid playerHost)|$(rid playerView)" 2>/dev/null)"; then
+  set -- $bounds
+  # Upper third of the player host (video area), not H/4 which can miss short videos.
+  swipe_in_bounds "$1" "$2" "$3" "$(( $2 + ($4 - $2) / 2 ))"
 else
-  # Approximate video area under status/actions.
-  adb_cmd shell input swipe $((W/2)) $((H/5)) $((W/2)) $((H*3/5)) 700 >/dev/null 2>&1 || true
+  adb_cmd shell input swipe $((W/2)) $((H/6)) $((W/2)) $((H*3/5)) 700 >/dev/null 2>&1 || true
 fi
 sleep 4
 screenshot "04-mini"
@@ -551,9 +590,18 @@ log "Rotate landscape for immersive fullscreen"
 adb_cmd emu sensor set acceleration 9.81:0:0 >/dev/null 2>&1 || true
 adb_cmd shell settings put system accelerometer_rotation 1 >/dev/null 2>&1 || true
 adb_cmd shell wm user-rotation lock 1 >/dev/null 2>&1 || true
-sleep 6
+sleep 4
+dismiss_blocking_dialogs
+sleep 2
 screenshot "07-landscape"
 uidump "07-landscape"
+# If the immersive tip still covers the app, dismiss and re-dump.
+if dump_has_text "${OUT}/07-landscape.xml" "Viewing full screen" || dump_has_text "${OUT}/07-landscape.xml" "Got it"; then
+  tap_if_text "${OUT}/07-landscape.xml" 'text="Got it"' || true
+  sleep 2
+  screenshot "07-landscape"
+  uidump "07-landscape"
+fi
 
 # Hard landscape assertions: bottomBar must NOT be visible; player must fill.
 set +e
