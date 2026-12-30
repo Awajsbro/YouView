@@ -106,6 +106,22 @@ function assertBundledExtensions() {
   if (!fs.existsSync(helperManifest) || !fs.existsSync(path.join(COMPAT, "content.js"))) {
     throw Object.assign(new Error("compat helper sources missing"), { breakage: true });
   }
+  const requiredSelectors = [
+    "pivotBar",
+    "menuButton",
+    "menuItem",
+    "menuSheet",
+    "videoCard",
+    "watchActions",
+    "fullscreenButton",
+    "player",
+    "homeVideoLinks",
+  ];
+  for (const key of requiredSelectors) {
+    if (!SELECTORS[key]) {
+      throw Object.assign(new Error(`compat selectors missing key: ${key}`), { breakage: true });
+    }
+  }
   const ublockFilters = path.join(ROOT, "app/src/main/assets/extensions/ublock/assets/ublock/filters.min.txt");
   if (!fs.existsSync(ublockFilters)) {
     throw Object.assign(new Error("uBlock Origin filter lists missing"), { breakage: true });
@@ -245,7 +261,34 @@ async function runOnce() {
     if (homeChrome < 1) {
       throw Object.assign(new Error("YouTube mobile chrome missing on home"), { breakage: true });
     }
+    const pivotBefore = await page.locator(SELECTORS.pivotBar.split(",")[0].trim()).count();
+    if (pivotBefore < 1) {
+      throw Object.assign(new Error("YouTube pivot bar missing on home"), { breakage: true });
+    }
     log("ok", "home chrome present");
+
+    await injectHelper(page);
+    await page.evaluate(() => {
+      window.__youviewCompat.hidePivotBar();
+      window.__youviewCompat.tick();
+    });
+    const pivotHidden = await page.evaluate((sel) => {
+      const node = document.querySelector(sel.split(",")[0].trim());
+      if (!node) return true;
+      const style = getComputedStyle(node);
+      return style.display === "none" || style.visibility === "hidden" || node.offsetParent === null;
+    }, SELECTORS.pivotBar);
+    if (!pivotHidden) {
+      throw Object.assign(new Error("YouTube pivot bar still visible after helper CSS"), { breakage: true });
+    }
+    const appPadding = await page.evaluate(() => {
+      const app = document.querySelector("ytm-app");
+      return app ? getComputedStyle(app).paddingBottom : "0px";
+    });
+    if (parseFloat(appPadding) > 8) {
+      throw Object.assign(new Error(`pivot padding gap remains: ${appPadding}`), { breakage: true });
+    }
+    log("ok", "YouTube pivot bar hidden without leftover gap");
 
     await page.goto(SEARCH, { waitUntil: "domcontentloaded", timeout: 30000 });
     await dismissConsent(page);
@@ -259,6 +302,43 @@ async function runOnce() {
       throw Object.assign(new Error("search results have no watch links"), { breakage: true });
     }
     log("ok", `search watch links: ${searchCount}`);
+
+    await injectHelper(page);
+    await page.evaluate(() => window.__youviewCompat.tick());
+    const menuOpened = await page.evaluate(async (selectors) => {
+      const btn = document.querySelector(selectors.menuButton.split(",")[0].trim())
+        || document.querySelector("button[aria-label*=\"Menu d\"]")
+        || document.querySelector("button[aria-label*='Action menu']");
+      if (!btn) return { ok: false, reason: "menu button missing" };
+      const card = btn.closest(selectors.videoCard);
+      if (card) {
+        const link = card.querySelector("a[href*='/watch']");
+        const href = link && (link.href || link.getAttribute("href"));
+        // Seed lastMenuVideo the same way a real click does.
+        btn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      } else {
+        btn.click();
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+      window.__youviewCompat.ensureMenuQueueItem();
+      return {
+        ok: !!document.getElementById("youview-menu-queue"),
+        hasItems: document.querySelectorAll(selectors.menuItem).length,
+      };
+    }, SELECTORS);
+    if (!menuOpened.ok) {
+      throw Object.assign(
+        new Error(`queue menu item missing (${menuOpened.reason || "inject failed"}, items=${menuOpened.hasItems || 0})`),
+        { breakage: true },
+      );
+    }
+    log("ok", "Ajouter à la file menu entry injected");
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.evaluate(() => {
+      const scrim = document.querySelector("ytw-scrim, .ytWebScrimHost");
+      if (scrim) scrim.click();
+    }).catch(() => {});
+    await sleep(500);
 
     const candidates = await collectWatchCandidates(page);
     if (!candidates.length) {
@@ -293,6 +373,11 @@ async function runOnce() {
     }
     log("ok", `player video present, id=${probe.videoId || "?"}`);
 
+    if (!probe.hasWatchQueueButton) {
+      throw Object.assign(new Error("watch page queue button missing"), { breakage: true });
+    }
+    log("ok", "watch page Ajouter à la file button present");
+
     const played = await page.evaluate(async () => {
       const video = window.__youviewCompat.videoEl();
       if (!video) return false;
@@ -320,6 +405,28 @@ async function runOnce() {
     }, SELECTORS);
     log("ok", `ad hooks skip=${ads.skip} showing=${ads.showing} feed=${ads.feed} hidden=${ads.hidden}`);
 
+    await page.evaluate(() => window.__youviewCompat.setUiMode("expanded"));
+    const collapsed = await page.evaluate(() => {
+      window.__youviewMessages = [];
+      const video = document.querySelector("video");
+      if (!video) return false;
+      const fire = (type, y, x = 40) => {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        const point = { identifier: 1, target: video, clientY: y, clientX: x };
+        Object.defineProperty(event, "touches", { value: type === "touchend" || type === "touchcancel" ? [] : [point] });
+        Object.defineProperty(event, "changedTouches", { value: [point] });
+        video.dispatchEvent(event);
+      };
+      fire("touchstart", 40);
+      fire("touchmove", 130);
+      fire("touchend", 160);
+      return (window.__youviewMessages || []).some((msg) => msg.type === "collapse");
+    });
+    if (!collapsed) {
+      throw Object.assign(new Error("mini player pull-down hook missing"), { breakage: true });
+    }
+    log("ok", "mini player pull-down hook fired");
+
     await page.evaluate(() => window.__youviewCompat.setUiMode("mini"));
     const miniHidden = await page.evaluate((sel) => {
       const node = document.querySelector(sel.split(",")[0].trim());
@@ -331,24 +438,12 @@ async function runOnce() {
     }
     log("ok", "mini player hooks applied");
 
-    const collapsed = await page.evaluate(() => {
-      const video = document.querySelector("video");
-      if (!video) return false;
-      const fire = (type, y) => {
-        const event = new Event(type, { bubbles: true });
-        const point = { identifier: 1, target: video, clientY: y, clientX: 40 };
-        Object.defineProperty(event, "touches", { value: type === "touchend" ? [] : [point] });
-        Object.defineProperty(event, "changedTouches", { value: [point] });
-        video.dispatchEvent(event);
-      };
-      fire("touchstart", 40);
-      fire("touchend", 160);
-      return (window.__youviewMessages || []).some((msg) => msg.type === "collapse");
-    });
-    if (!collapsed) {
-      throw Object.assign(new Error("mini player pull-down hook missing"), { breakage: true });
+    await page.evaluate(() => window.__youviewCompat.setUiMode("fullscreen"));
+    const fullscreenApplied = await page.evaluate(() => document.documentElement.classList.contains("youview-fullscreen"));
+    if (!fullscreenApplied) {
+      throw Object.assign(new Error("fullscreen UI mode class missing"), { breakage: true });
     }
-    log("ok", "mini player pull-down hook fired");
+    log("ok", "fullscreen UI mode applied");
 
     await page.evaluate(() => window.__youviewCompat.setUiMode("expanded"));
     await openComments(page);

@@ -2,14 +2,26 @@
   if (window.__youviewHelper) return;
   window.__youviewHelper = true;
 
+  /**
+   * Mini-player architecture (native + helper):
+   * Native keeps two GeckoSessions. browseSession stays on the feed/search/history
+   * page the user came from; playerSession loads the watch URL. Pull-down sends
+   * {type:"collapse"} so MainActivity docks playerSession above the bottom bar
+   * and shows browseSession again — no history.back() required. Close loads
+   * about:blank on the player session.
+   */
   const NATIVE = "browser";
   const messages = [];
   let selectors = window.__YOUVIEW_SELECTORS__ || null;
   let lastVideoId = "";
   let endedSentFor = "";
   let pullStartY = 0;
+  let pullStartX = 0;
   let pullArmed = false;
-  let messageListener = null;
+  let pullMoved = false;
+  let longPressTimer = null;
+  let lastMenuVideo = null;
+  let uiMode = "expanded";
 
   function runtime() {
     try {
@@ -46,6 +58,19 @@
       if (node) return node;
     }
     return null;
+  }
+
+  function videoIdFromHref(href) {
+    if (!href) return "";
+    try {
+      const url = new URL(href, location.href);
+      if (url.searchParams.get("v")) return url.searchParams.get("v");
+      const parts = url.pathname.split("/").filter(Boolean);
+      if (parts[0] === "shorts" || parts[0] === "live" || parts[0] === "embed" || parts[0] === "watch") {
+        return parts[1] || "";
+      }
+    } catch (_) {}
+    return "";
   }
 
   function videoIdFromLocation() {
@@ -113,26 +138,138 @@
     });
   }
 
+  function hidePivotBar() {
+    const sel = (selectors && selectors.pivotBar) || "ytm-pivot-bar-renderer";
+    $all(sel).forEach((node) => {
+      node.style.setProperty("display", "none", "important");
+      node.style.setProperty("height", "0", "important");
+      node.setAttribute("aria-hidden", "true");
+    });
+    document.body && document.body.setAttribute("has-pivot-bar", "false");
+    const app = document.querySelector("ytm-app");
+    if (app) {
+      app.style.setProperty("padding-bottom", "0", "important");
+      app.style.setProperty("margin-bottom", "0", "important");
+    }
+  }
+
   function inPlayerArea(target) {
     if (!target || !target.closest) return false;
+    if (target.closest("#youview-pull-handle")) return true;
     const sel = (selectors && selectors.player) || "video";
     try { return !!target.closest(sel); } catch (_) { return false; }
   }
 
-  document.addEventListener("touchstart", (event) => {
+  function cardFromNode(node) {
+    if (!node || !node.closest) return null;
+    const sel = (selectors && selectors.videoCard) || "ytm-video-with-context-renderer";
+    try { return node.closest(sel); } catch (_) { return null; }
+  }
+
+  function videoInfoFromCard(card) {
+    if (!card) return null;
+    const link = card.querySelector("a[href*='/watch'], a[href*='/shorts/']");
+    const href = link && (link.href || link.getAttribute("href"));
+    const id = videoIdFromHref(href);
+    if (!id) return null;
+    const titleNode = card.querySelector(
+      ".media-item-headline, h3, h4, .yt-core-attributed-string, .video-title, .ytLockupViewModelHostMetadataTitle",
+    );
+    const title = ((titleNode && titleNode.textContent) || id).trim().replace(/\s+/g, " ");
+    return {
+      videoId: id,
+      title,
+      url: "https://m.youtube.com/watch?v=" + id,
+    };
+  }
+
+  function queuePayload(info) {
+    if (!info || !info.videoId) return null;
+    return {
+      type: "addToQueue",
+      videoId: info.videoId,
+      title: info.title || info.videoId,
+      url: info.url || ("https://m.youtube.com/watch?v=" + info.videoId),
+    };
+  }
+
+  function emitCollapse() {
+    if (uiMode === "mini" || uiMode === "pip") return;
+    send({ type: "collapse" });
+  }
+
+  function onTouchStart(event) {
     const touch = event.touches && event.touches[0];
     if (!touch) return;
-    pullArmed = inPlayerArea(event.target);
-    pullStartY = touch.clientY;
-  }, { passive: true });
 
-  document.addEventListener("touchend", (event) => {
+    clearTimeout(longPressTimer);
+    longPressTimer = null;
+
+    const card = cardFromNode(event.target);
+    if (card && !inPlayerArea(event.target) && !videoIdFromLocation()) {
+      const info = videoInfoFromCard(card);
+      if (info) {
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null;
+          const payload = queuePayload(info);
+          if (payload) send(payload);
+        }, 550);
+      }
+    }
+
+    pullArmed = inPlayerArea(event.target) && !!videoIdFromLocation() && uiMode !== "mini" && uiMode !== "pip";
+    pullMoved = false;
+    pullStartY = touch.clientY;
+    pullStartX = touch.clientX;
+  }
+
+  function onTouchMove(event) {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    if (!pullArmed) return;
+    const touch = event.touches && event.touches[0];
+    if (!touch) return;
+    const dy = touch.clientY - pullStartY;
+    const dx = Math.abs(touch.clientX - pullStartX);
+    if (dy > 24 && dy > dx) {
+      pullMoved = true;
+      try { event.preventDefault(); } catch (_) {}
+    }
+    if (dy > 72 && dy > dx * 1.2) {
+      pullArmed = false;
+      emitCollapse();
+    }
+  }
+
+  function onTouchEnd(event) {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
     if (!pullArmed) return;
     const touch = event.changedTouches && event.changedTouches[0];
     pullArmed = false;
     if (!touch) return;
-    if (touch.clientY - pullStartY > 72) send({ type: "collapse" });
-  }, { passive: true });
+    const dy = touch.clientY - pullStartY;
+    const dx = Math.abs(touch.clientX - pullStartX);
+    if ((pullMoved || dy > 72) && dy > 72 && dy > dx) emitCollapse();
+  }
+
+  document.addEventListener("touchstart", onTouchStart, { passive: true, capture: true });
+  document.addEventListener("touchmove", onTouchMove, { passive: false, capture: true });
+  document.addEventListener("touchend", onTouchEnd, { passive: true, capture: true });
+  document.addEventListener("touchcancel", onTouchEnd, { passive: true, capture: true });
+
+  document.addEventListener("click", (event) => {
+    const btn = event.target && event.target.closest && event.target.closest(
+      (selectors && selectors.menuButton) || "button[aria-label*=\"Menu\"]",
+    );
+    if (!btn) return;
+    const card = cardFromNode(btn);
+    lastMenuVideo = videoInfoFromCard(card);
+  }, true);
 
   function commentNodes() {
     return $all(selectors && selectors.commentNodes);
@@ -205,15 +342,176 @@
     });
   }
 
+  function ensurePullHandle() {
+    if (!videoIdFromLocation() || uiMode === "mini" || uiMode === "pip" || uiMode === "fullscreen") {
+      const existing = document.getElementById("youview-pull-handle");
+      if (existing) existing.remove();
+      return;
+    }
+    const player = firstMatch(selectors && selectors.player);
+    if (!player) return;
+    let handle = document.getElementById("youview-pull-handle");
+    if (!handle) {
+      handle = document.createElement("div");
+      handle.id = "youview-pull-handle";
+      handle.setAttribute("role", "button");
+      handle.setAttribute("aria-label", "Réduire le lecteur");
+      handle.addEventListener("touchstart", (event) => {
+        const touch = event.touches && event.touches[0];
+        if (!touch) return;
+        pullArmed = true;
+        pullMoved = false;
+        pullStartY = touch.clientY;
+        pullStartX = touch.clientX;
+      }, { passive: true });
+      handle.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        emitCollapse();
+      });
+    }
+    const host = player.style ? player : player.parentElement;
+    if (!host) return;
+    try {
+      const style = window.getComputedStyle(host);
+      if (style.position === "static") host.style.position = "relative";
+    } catch (_) {}
+    if (handle.parentNode !== host) host.appendChild(handle);
+  }
+
+  function ensureWatchQueueButton() {
+    const id = videoIdFromLocation();
+    if (!id || uiMode === "mini" || uiMode === "pip") {
+      const existing = document.getElementById("youview-watch-queue");
+      if (existing) existing.remove();
+      return false;
+    }
+    if (document.getElementById("youview-watch-queue")) return true;
+    const btn = document.createElement("button");
+    btn.id = "youview-watch-queue";
+    btn.type = "button";
+    btn.textContent = "Ajouter à la file";
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const payload = queuePayload({
+        videoId: id,
+        title: currentTitle(),
+        url: location.href,
+      });
+      if (payload) send(payload);
+    });
+    const anchor = firstMatch(selectors && selectors.watchActions) || firstMatch(selectors && selectors.player);
+    if (anchor && anchor.parentNode) {
+      if (anchor.nextSibling) anchor.parentNode.insertBefore(btn, anchor.nextSibling);
+      else anchor.parentNode.appendChild(btn);
+    } else if (document.body) {
+      document.body.insertBefore(btn, document.body.firstChild);
+    }
+    return true;
+  }
+
+  function findOpenMenuHost() {
+    const items = $all(selectors && selectors.menuItem);
+    if (!items.length) return null;
+    const visible = items.find((node) => {
+      const style = window.getComputedStyle(node);
+      return style.display !== "none" && style.visibility !== "hidden" && node.offsetParent !== null;
+    });
+    if (!visible) return null;
+    return visible.parentElement || visible.closest(".ytSpecBottomSheetLayoutHost, bottom-sheet-container, [role='dialog']");
+  }
+
+  function ensureMenuQueueItem() {
+    const host = findOpenMenuHost();
+    if (!host) return false;
+    if (document.getElementById("youview-menu-queue")) return true;
+    const info = lastMenuVideo || (videoIdFromLocation() ? {
+      videoId: videoIdFromLocation(),
+      title: currentTitle(),
+      url: location.href,
+    } : null);
+    if (!info || !info.videoId) return false;
+
+    const item = document.createElement("button");
+    item.id = "youview-menu-queue";
+    item.type = "button";
+    item.textContent = "Ajouter à la file";
+    item.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const payload = queuePayload(info);
+      if (payload) send(payload);
+      // Close the sheet if possible.
+      const scrim = document.querySelector("ytw-scrim, .ytWebScrimHost");
+      if (scrim) {
+        try { scrim.click(); } catch (_) {}
+      }
+    });
+
+    const firstItem = host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item");
+    if (firstItem && firstItem.parentNode) {
+      firstItem.parentNode.insertBefore(item, firstItem);
+    } else {
+      host.insertBefore(item, host.firstChild);
+    }
+    return true;
+  }
+
+  function clickFullscreenButton() {
+    const btn = firstMatch(selectors && selectors.fullscreenButton);
+    if (!btn) return false;
+    try {
+      btn.click();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function requestPlayerFullscreen() {
+    const video = videoEl();
+    const player = firstMatch(selectors && selectors.player);
+    const targets = [player, video].filter(Boolean);
+    for (const target of targets) {
+      const req = target.requestFullscreen || target.webkitRequestFullscreen || target.mozRequestFullScreen;
+      if (!req) continue;
+      try {
+        const result = req.call(target);
+        if (result && typeof result.catch === "function") result.catch(() => {});
+        return true;
+      } catch (_) {}
+    }
+    return clickFullscreenButton();
+  }
+
+  function exitPlayerFullscreen() {
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    } catch (_) {}
+  }
+
   function setUiMode(mode) {
-    document.documentElement.classList.toggle("youview-mini", mode === "mini");
-    document.documentElement.classList.toggle("youview-pip", mode === "pip");
-    document.documentElement.classList.toggle("youview-fullscreen", mode === "fullscreen");
+    uiMode = mode || "expanded";
+    document.documentElement.classList.toggle("youview-mini", uiMode === "mini");
+    document.documentElement.classList.toggle("youview-pip", uiMode === "pip");
+    document.documentElement.classList.toggle("youview-fullscreen", uiMode === "fullscreen");
+    if (uiMode === "fullscreen") {
+      requestPlayerFullscreen();
+    } else {
+      exitPlayerFullscreen();
+    }
+    ensurePullHandle();
+    ensureWatchQueueButton();
   }
 
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
+    if (message.type === "enterFullscreen") setUiMode("fullscreen");
+    if (message.type === "exitFullscreen") setUiMode("expanded");
     if (message.type === "focusCommentSearch") {
       openComments();
       ensureCommentSearch();
@@ -242,10 +540,14 @@
 
   function tick() {
     if (!selectors) return;
+    hidePivotBar();
     clickSkipAds();
     hideFeedAds();
     hookVideo();
     ensureCommentSearch();
+    ensureWatchQueueButton();
+    ensurePullHandle();
+    ensureMenuQueueItem();
     const id = videoIdFromLocation();
     if (id && id !== lastVideoId) {
       lastVideoId = id;
@@ -273,6 +575,10 @@
     openComments,
     ensureCommentSearch,
     filterComments,
+    ensureWatchQueueButton,
+    ensureMenuQueueItem,
+    hidePivotBar,
+    requestPlayerFullscreen,
     videoEl,
     videoIdFromLocation,
     handleMessage,
@@ -284,6 +590,15 @@
         hasTitle: !!$(selectors && selectors.title),
         hasHomeLinks: $all(selectors && selectors.homeVideoLinks).length,
         hasCommentsRoot: !!$(selectors && selectors.commentsRoot),
+        hasPivotBar: !!firstMatch(selectors && selectors.pivotBar),
+        pivotHidden: (() => {
+          const node = firstMatch(selectors && selectors.pivotBar);
+          if (!node) return true;
+          return getComputedStyle(node).display === "none";
+        })(),
+        hasWatchQueueButton: !!document.getElementById("youview-watch-queue"),
+        hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
+        hasPullHandle: !!document.getElementById("youview-pull-handle"),
         commentCount: commentNodes().length,
         commentSearch: !!document.getElementById("youview-comment-search"),
         videoId: videoIdFromLocation(),
@@ -300,6 +615,7 @@
   }
 
   loadSelectors().then(() => {
+    hidePivotBar();
     setInterval(tick, 700);
     tick();
     reportState();
