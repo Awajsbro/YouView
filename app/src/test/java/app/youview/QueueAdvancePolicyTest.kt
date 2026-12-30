@@ -6,13 +6,41 @@ import org.junit.Test
 
 class QueueAdvancePolicyTest {
     @Test
-    fun forcesAdvanceWhenYoutubeJumpsToUnrelatedId() {
+    fun forcesAdvanceWhenYoutubeJumpsAfterEnd() {
         assertTrue(
             QueueAdvancePolicy.shouldForceQueueAdvance(
                 incomingVideoId = "related",
                 currentVideoId = "a",
                 expectedVideoId = "a",
                 nextQueuedVideoId = "b",
+                currentReachedEnd = true,
+            ),
+        )
+    }
+
+    @Test
+    fun ignoresPreemptWhenCurrentDidNotReachEnd() {
+        assertFalse(
+            QueueAdvancePolicy.shouldForceQueueAdvance(
+                incomingVideoId = "related",
+                currentVideoId = "a",
+                expectedVideoId = "a",
+                nextQueuedVideoId = "b",
+                currentReachedEnd = false,
+            ),
+        )
+    }
+
+    @Test
+    fun ignoresStaleStateAfterManualOpen() {
+        // User opened H; stale state still reports previous related id.
+        assertFalse(
+            QueueAdvancePolicy.shouldForceQueueAdvance(
+                incomingVideoId = "stale",
+                currentVideoId = "H",
+                expectedVideoId = "H",
+                nextQueuedVideoId = "b",
+                currentReachedEnd = false,
             ),
         )
     }
@@ -25,6 +53,7 @@ class QueueAdvancePolicyTest {
                 currentVideoId = "a",
                 expectedVideoId = "b",
                 nextQueuedVideoId = "b",
+                currentReachedEnd = true,
             ),
         )
         assertFalse(
@@ -33,6 +62,7 @@ class QueueAdvancePolicyTest {
                 currentVideoId = "a",
                 expectedVideoId = null,
                 nextQueuedVideoId = "b",
+                currentReachedEnd = true,
             ),
         )
     }
@@ -45,6 +75,7 @@ class QueueAdvancePolicyTest {
                 currentVideoId = "a",
                 expectedVideoId = "a",
                 nextQueuedVideoId = null,
+                currentReachedEnd = true,
             ),
         )
     }

@@ -35,6 +35,11 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${updateManifestUrl.replace("\"", "\\\"")}\"")
+        // Test APKs (prN-test / *-pr*) expose adb debug hooks; production names do not.
+        val enableTestHooks =
+            appVersionName.contains("pr", ignoreCase = true) ||
+                appVersionName.contains("test", ignoreCase = true)
+        buildConfigField("boolean", "ENABLE_TEST_HOOKS", enableTestHooks.toString())
     }
 
     flavorDimensions += "cpu"

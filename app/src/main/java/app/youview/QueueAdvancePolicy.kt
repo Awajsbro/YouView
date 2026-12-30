@@ -7,15 +7,20 @@ package app.youview
  */
 object QueueAdvancePolicy {
     /**
-     * True when an incoming player video id is not the one we intentionally
-     * opened and a queued successor exists — YouTube preempted our advance.
+     * True when YouTube navigated away from our current video after it reached
+     * the end (or near-end), and a queued successor exists.
+     *
+     * Stale helper `videoState` from a previous video must NOT trigger this —
+     * [currentReachedEnd] gates that.
      */
     fun shouldForceQueueAdvance(
         incomingVideoId: String?,
         currentVideoId: String?,
         expectedVideoId: String?,
         nextQueuedVideoId: String?,
+        currentReachedEnd: Boolean,
     ): Boolean {
+        if (!currentReachedEnd) return false
         val incoming = incomingVideoId?.takeIf { it.isNotBlank() } ?: return false
         val next = nextQueuedVideoId?.takeIf { it.isNotBlank() } ?: return false
         if (incoming == expectedVideoId) return false

@@ -43,11 +43,15 @@ ytm-app {
   white-space: nowrap;
 }
 
-/* Styled like YouTube bottom-sheet menu rows (icon + label).
-   Colors are set from the neighboring menu item's computed ink so light and
-   dark sheets both stay readable. */
+/* Cloned YouTube menu rows keep their native layout; only ensure visibility.
+   Synthetic fallback rows use .youview-menu-queue-item. */
 #youview-menu-queue {
   display: block !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  cursor: pointer;
+}
+#youview-menu-queue.youview-menu-queue-item {
   width: 100%;
   border: 0;
   background: transparent !important;
@@ -57,11 +61,8 @@ ytm-app {
   box-sizing: border-box;
   padding: 0;
   margin: 0;
-  cursor: pointer;
-  opacity: 1 !important;
-  visibility: visible !important;
 }
-#youview-menu-queue .youview-menu-queue-row {
+#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-row {
   display: flex;
   align-items: center;
   gap: 18px;
@@ -70,7 +71,7 @@ ytm-app {
   box-sizing: border-box;
   color: inherit;
 }
-#youview-menu-queue .youview-menu-queue-icon {
+#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-icon {
   display: inline-flex;
   width: 24px;
   height: 24px;
@@ -78,13 +79,13 @@ ytm-app {
   fill: currentColor;
   flex: 0 0 auto;
 }
-#youview-menu-queue .youview-menu-queue-label {
+#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-label {
   color: inherit;
   font-size: inherit;
   line-height: inherit;
   font-weight: inherit;
 }
-#youview-menu-queue:active .youview-menu-queue-row {
+#youview-menu-queue.youview-menu-queue-item:active .youview-menu-queue-row {
   background: rgba(128, 128, 128, 0.18);
 }
 

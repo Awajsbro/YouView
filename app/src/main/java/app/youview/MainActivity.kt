@@ -121,6 +121,12 @@ class MainActivity : AppCompatActivity() {
     private var forcePlayUntilElapsed = 0L
     private var userPausedPlayback = false
     private var playAttemptGeneration = 0
+    /**
+     * Set when the helper reports ended/nearEnd/upNext for the video we are
+     * playing. ytPreempt is only allowed while this matches [currentVideoId].
+     */
+    private var endReachedForVideoId: String? = null
+    private var debugSeekReceiver: android.content.BroadcastReceiver? = null
     private var rootInsetsApplied = false
     private var expandedPlayerW = 0
     private var expandedPlayerH = 0
@@ -156,8 +162,44 @@ class MainActivity : AppCompatActivity() {
         updateChecker.check(false)
         setupWindowInsets()
         applyOrientation(resources.configuration)
+        registerDebugHooksIfEnabled()
         // After the first frame so a prior crash dialog does not race session setup.
         window.decorView.post { CrashReport.promptIfPresent(this) }
+    }
+
+    /**
+     * Test APKs only ([BuildConfig.ENABLE_TEST_HOOKS]). Seek the current player
+     * video to ~5s before the end so queue advance can be exercised quickly:
+     *
+     * ```
+     * adb shell am broadcast -a app.youview.DEBUG_SEEK_NEAR_END -p app.youview
+     * ```
+     */
+    private fun registerDebugHooksIfEnabled() {
+        if (!BuildConfig.ENABLE_TEST_HOOKS) return
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+                if (intent?.action != ACTION_DEBUG_SEEK_NEAR_END) return
+                val before = intent.getIntExtra("seconds", 5).coerceIn(1, 30)
+                Log.i(TAG, "debugSeekNearEnd before=${before}s playerOpen=$playerOpen")
+                if (!playerOpen) return
+                sendHelper(
+                    playerSession,
+                    JSONObject()
+                        .put("type", "debugSeekNearEnd")
+                        .put("secondsBeforeEnd", before),
+                )
+            }
+        }
+        debugSeekReceiver = receiver
+        val filter = android.content.IntentFilter(ACTION_DEBUG_SEEK_NEAR_END)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, android.content.Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, filter)
+        }
+        Log.i(TAG, "test hooks enabled: $ACTION_DEBUG_SEEK_NEAR_END")
     }
 
     /**
@@ -286,6 +328,25 @@ class MainActivity : AppCompatActivity() {
                 // v16 bug: feed taps often arrive as isDirectNavigation=true or as
                 // SPA LocationChange only. Always divert watch URLs out of browse.
                 if (browsing && UrlPolicy.isWatchUrl(uri)) {
+                    val id = UrlPolicy.videoId(uri)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    // navigateWatch is broadcast to every tab; browse must NOT
+                    // re-open the player (that was wiping preserveChrome / mini / FS).
+                    if (
+                        playerOpen &&
+                        (
+                            id != null && (id == expectedVideoId || id == currentVideoId) ||
+                                now < autoAdvancingUntilElapsed
+                            )
+                    ) {
+                        Log.i(
+                            TAG,
+                            "onLoadRequest watch divert ignored (player owns) " +
+                                "direct=${request.isDirectNavigation} uri=$uri " +
+                                "expected=$expectedVideoId current=$currentVideoId",
+                        )
+                        return GeckoResult.deny()
+                    }
                     Log.i(TAG, "onLoadRequest watch divert direct=${request.isDirectNavigation} uri=$uri")
                     runOnUiThread {
                         // Feed stays put — preserve scroll/items; only the player loads watch.
@@ -664,6 +725,7 @@ class MainActivity : AppCompatActivity() {
                 if (fromBrowse) return
                 val id = json.optString("videoId").ifBlank { currentVideoId.orEmpty() }
                 val reason = json.optString("reason", "ended")
+                if (id.isNotBlank()) endReachedForVideoId = id
                 Log.i(
                     TAG,
                     "endDetect reason=$reason id=$id current=$currentVideoId " +
@@ -671,6 +733,24 @@ class MainActivity : AppCompatActivity() {
                         "queue=${queueStore.snapshot().size}",
                 )
                 playNextFromQueue(reason)
+            }
+            "playAttempt" -> {
+                if (fromBrowse) return
+                val id = json.optString("videoId")
+                val paused = json.optBoolean("paused", true)
+                val rejected = json.optString("error")
+                val currentTime = json.optDouble("currentTime", 0.0)
+                Log.i(
+                    TAG,
+                    "playAttempt id=$id expected=$expectedVideoId paused=$paused " +
+                        "t=$currentTime error=${rejected.ifBlank { "-" }} " +
+                        "method=${json.optString("method")}",
+                )
+                if (id.isNotBlank() && expectedVideoId != null && id != expectedVideoId) return
+                if (!userPausedPlayback && android.os.SystemClock.elapsedRealtime() < forcePlayUntilElapsed) {
+                    playing = !paused && rejected.isBlank()
+                    updateMiniPlayButton()
+                }
             }
             "pauseDiag" -> {
                 if (fromBrowse) return
@@ -685,10 +765,14 @@ class MainActivity : AppCompatActivity() {
                     handlePlayerVideoId(id, UrlPolicy.watchUrl(id), source = type, title = title)
                 }
                 applyKnownTitle(title)
-                playing = json.optBoolean("playing", playing)
+                // Trust the page's paused bit over a stale native playing flag.
+                if (json.has("playing")) {
+                    playing = json.optBoolean("playing")
+                }
                 updateMiniPlayButton()
                 rememberVideoDiag(json)
                 if (json.optBoolean("ended", false) && type == "videoState") {
+                    if (id.isNotBlank()) endReachedForVideoId = id
                     Log.i(TAG, "endDetect reason=videoStateEnded id=$id")
                     playNextFromQueue("videoStateEnded")
                 }
@@ -708,22 +792,25 @@ class MainActivity : AppCompatActivity() {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now < autoAdvancingUntilElapsed && expectedVideoId != null && id != expectedVideoId) {
             Log.i(TAG, "autoAdvance ignore foreign id=$id expected=$expectedVideoId source=$source")
-            playerSession.loadUri(UrlPolicy.watchUrl(expectedVideoId!!))
+            // Do not loadUri here — that stacked a second navigation on navigateWatch.
             return
         }
         val nextQueued = queueStore.snapshot().getOrNull(1)?.videoId
+        val reachedEnd = endReachedForVideoId != null && endReachedForVideoId == currentVideoId
         if (
             QueueAdvancePolicy.shouldForceQueueAdvance(
                 incomingVideoId = id,
                 currentVideoId = currentVideoId,
                 expectedVideoId = expectedVideoId,
                 nextQueuedVideoId = nextQueued,
+                currentReachedEnd = reachedEnd,
             )
         ) {
             Log.i(
                 TAG,
                 "endDetect reason=ytPreempt source=$source incoming=$id " +
-                    "current=$currentVideoId expected=$expectedVideoId next=$nextQueued",
+                    "current=$currentVideoId expected=$expectedVideoId next=$nextQueued " +
+                    "endArmed=$endReachedForVideoId",
             )
             playNextFromQueue("ytPreempt:$source")
             return
@@ -815,6 +902,8 @@ class MainActivity : AppCompatActivity() {
         if (w < 8f || h < 8f || innerW < 8f || innerH < 8f) return false
         // Reject scrolled content (player far down) and landscape pillarbox leftovers.
         if (top > innerH * 0.2f) return false
+        // top≈0 usually means the measured box still includes the YT header.
+        if (top < 24f) return false
         if (left > innerW * 0.15f) return false
         if (w < innerW * 0.7f) return false
         // Horizontal 16:9-ish player in a portrait page.
@@ -881,17 +970,20 @@ class MainActivity : AppCompatActivity() {
         if (!preserveChrome) {
             miniPlayer = false
             suppressFullscreenUntilElapsed = 0L
+            // Manual / diverted open — not an end-driven advance.
+            endReachedForVideoId = null
         }
         val id = UrlPolicy.videoId(url)
+        // Capture previous id BEFORE we overwrite currentVideoId.
+        val previousId = currentVideoId
         val sameDocument =
             preserveChrome &&
-                playerOpen &&
-                !currentVideoId.isNullOrBlank() &&
+                !previousId.isNullOrBlank() &&
                 id != null &&
-                id != currentVideoId
+                id != previousId
         // Drop previous title so a new watch never inherits another video's name
         // or a stale "YouTube" placeholder.
-        if (id != null && id != currentVideoId) {
+        if (id != null && id != previousId) {
             currentTitle = ""
             hasStableMiniCrop = false
             videoCssLeft = 0f
@@ -904,6 +996,8 @@ class MainActivity : AppCompatActivity() {
         expectedVideoId = id
         currentVideoId = id
         userPausedPlayback = false
+        playing = false
+        updateMiniPlayButton()
         // Load a clean watch URL (drop radio/mix playlist params) so the player
         // session is not buried under YouTube Mix sheets that break pull-down.
         val playUrl = if (!id.isNullOrBlank()) UrlPolicy.watchUrl(id) else url
@@ -989,14 +1083,24 @@ class MainActivity : AppCompatActivity() {
         if (!playerOpen) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (userPausedPlayback || now >= forcePlayUntilElapsed) return
-        Log.i(TAG, "forcePlay try reason=$reason mini=$miniPlayer fs=$fullscreen pip=${isInPictureInPictureMode}")
-        playing = true
-        updateMiniPlayButton()
+        Log.i(
+            TAG,
+            "forcePlay try reason=$reason mini=$miniPlayer fs=$fullscreen " +
+                "pip=${isInPictureInPictureMode} expected=$expectedVideoId playingHint=$playing",
+        )
+        // Do not set playing=true here — wait for playAttempt / onPlay / videoState
+        // so a stale previous-video "playing" cannot mask a paused successor.
         try {
             geckoMedia?.play()
         } catch (_: Exception) {
         }
-        sendHelper(playerSession, JSONObject().put("type", "play"))
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "play")
+                .put("expectedVideoId", expectedVideoId ?: "")
+                .put("reason", reason),
+        )
         startPlaybackService()
     }
 
@@ -1294,7 +1398,13 @@ class MainActivity : AppCompatActivity() {
             else -> viewH
         }
         val cssLeft = if (hasStableMiniCrop) videoCssLeft else 0f
-        val cssTop = if (hasStableMiniCrop) videoCssTop else 0f
+        // Unstable crop at y=0 paints the YouTube header into the mini strip.
+        // Skip a typical mobile header (~48–56 CSS px) until a real video rect arrives.
+        val cssTop = when {
+            hasStableMiniCrop -> videoCssTop
+            videoCssTop > 1f -> videoCssTop
+            else -> 56f.coerceAtMost(innerH * 0.12f)
+        }
         val cssW = when {
             hasStableMiniCrop && videoCssW > 1f -> videoCssW
             else -> innerW
@@ -1400,6 +1510,8 @@ class MainActivity : AppCompatActivity() {
         autoAdvancingUntilElapsed = now + 12_000L
         expectedVideoId = next.videoId
         currentTitle = next.title
+        // End-arm consumed by this advance; successor starts clean.
+        endReachedForVideoId = null
         Log.i(
             TAG,
             "autoAdvance reason=$reason next=${next.videoId} " +
@@ -1695,6 +1807,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        debugSeekReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Exception) {}
+            debugSeekReceiver = null
+        }
         if (instance == this) instance = null
         super.onDestroy()
     }
@@ -1709,6 +1825,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "YouViewNav"
+        const val ACTION_DEBUG_SEEK_NEAR_END = "app.youview.DEBUG_SEEK_NEAR_END"
         var instance: MainActivity? = null
 
         /** Reject document.title placeholders like "YouTube". */

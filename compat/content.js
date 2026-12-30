@@ -595,7 +595,65 @@
     return { textColor, iconColor, fontSize, fontWeight, lineHeight, pad, gap, iconSize };
   }
 
+  const QUEUE_ICON_PATH =
+    "M3 6h14v2H3V6zm0 5h14v2H3v-2zm0 5h10v2H3v-2zm14 0v-4h-2v2h-2v2h2v2h2v-2h2v-2h-2z";
+
+  function bindQueueMenuClick(item, info) {
+    item.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+      const payload = queuePayload(info);
+      if (payload) send(payload);
+      const scrim = document.querySelector("ytw-scrim, .ytWebScrimHost");
+      if (scrim) {
+        try { scrim.click(); } catch (_) {}
+      }
+    }, true);
+  }
+
   function buildQueueMenuItem(info, sample) {
+    // Prefer cloning a real YouTube row so padding/icon/type match exactly.
+    if (sample && sample.cloneNode) {
+      const item = sample.cloneNode(true);
+      item.id = "youview-menu-queue";
+      item.setAttribute("role", "menuitem");
+      item.setAttribute("aria-label", "Ajouter à la file");
+      item.setAttribute("title", "Ajouter à la file");
+      try { item.removeAttribute("href"); } catch (_) {}
+      const labels = item.querySelectorAll(
+        "yt-formatted-string, .yt-core-attributed-string, span, p",
+      );
+      let labeled = false;
+      labels.forEach((node) => {
+        const text = (node.textContent || "").trim();
+        if (!text) return;
+        if (labeled) return;
+        // Skip tiny accessibility-only nodes inside icons.
+        if (text.length < 2) return;
+        node.textContent = "Ajouter à la file";
+        labeled = true;
+      });
+      if (!labeled) {
+        const fallback = document.createElement("span");
+        fallback.textContent = "Ajouter à la file";
+        item.appendChild(fallback);
+      }
+      const path = item.querySelector("svg path, c3-icon path, yt-icon path");
+      if (path) {
+        try { path.setAttribute("d", QUEUE_ICON_PATH); } catch (_) {}
+      } else {
+        const iconHost = item.querySelector("c3-icon, yt-icon, svg") || item;
+        try {
+          iconHost.innerHTML =
+            '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">' +
+            '<path fill="currentColor" d="' + QUEUE_ICON_PATH + '"/></svg>';
+        } catch (_) {}
+      }
+      bindQueueMenuClick(item, info);
+      return item;
+    }
+
     const item = document.createElement(menuItemLooksLikeYouTube(sample) ? sample.tagName.toLowerCase() : "button");
     item.id = "youview-menu-queue";
     item.setAttribute("role", "menuitem");
@@ -610,7 +668,7 @@
       '<div class="youview-menu-queue-row">' +
       '<span class="youview-menu-queue-icon" aria-hidden="true">' +
       '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
-      '<path fill="currentColor" d="M3 6h14v2H3V6zm0 5h14v2H3v-2zm0 5h10v2H3v-2zm14 0v-4h-2v2h-2v2h2v2h2v-2h2v-2h-2z"/>' +
+      '<path fill="currentColor" d="' + QUEUE_ICON_PATH + '"/>' +
       "</svg></span>" +
       '<span class="youview-menu-queue-label">Ajouter à la file</span>' +
       "</div>";
@@ -632,16 +690,7 @@
         "color:" + style.textColor + ";font-size:" + style.fontSize +
         ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
     }
-    item.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const payload = queuePayload(info);
-      if (payload) send(payload);
-      const scrim = document.querySelector("ytw-scrim, .ytWebScrimHost");
-      if (scrim) {
-        try { scrim.click(); } catch (_) {}
-      }
-    });
+    bindQueueMenuClick(item, info);
     return item;
   }
 
@@ -814,6 +863,120 @@
     return true;
   }
 
+  function ytPlayerApi() {
+    const nodes = [
+      document.querySelector("#movie_player"),
+      document.querySelector(".html5-video-player"),
+      document.querySelector("ytm-player"),
+    ].filter(Boolean);
+    for (const node of nodes) {
+      if (node && typeof node.loadVideoById === "function") return node;
+      if (node && node.player_ && typeof node.player_.loadVideoById === "function") return node.player_;
+    }
+    try {
+      if (window.ytplayer && window.ytplayer.config && window.ytplayer.player_response) {
+        /* keep looking */
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function tryLoadVideoById(nextId) {
+    if (!nextId) return false;
+    const player = ytPlayerApi();
+    if (!player) return false;
+    try {
+      player.loadVideoById(nextId);
+      send({
+        type: "playAttempt",
+        method: "loadVideoById",
+        videoId: nextId,
+        currentTime: 0,
+        paused: false,
+        error: "",
+      });
+      return true;
+    } catch (err) {
+      try {
+        player.loadVideoById({ videoId: nextId });
+        send({
+          type: "playAttempt",
+          method: "loadVideoByIdObject",
+          videoId: nextId,
+          currentTime: 0,
+          paused: false,
+          error: "",
+        });
+        return true;
+      } catch (err2) {
+        send({
+          type: "playAttempt",
+          method: "loadVideoById",
+          videoId: nextId,
+          currentTime: 0,
+          paused: true,
+          error: String(err2 && err2.message ? err2.message : err2),
+        });
+        return false;
+      }
+    }
+  }
+
+  function attemptPlay(method) {
+    const video = videoEl();
+    const id = videoIdFromLocation();
+    const report = (error) => {
+      send({
+        type: "playAttempt",
+        method: method || "play",
+        videoId: id,
+        currentTime: video ? video.currentTime : 0,
+        paused: video ? !!video.paused : true,
+        error: error || "",
+      });
+    };
+    if (!video) {
+      report("no-video");
+      return;
+    }
+    try { video.muted = false; } catch (_) {}
+    let rejected = "";
+    try {
+      const result = video.play();
+      if (result && typeof result.then === "function") {
+        result.then(() => report("")).catch((err) => {
+          rejected = String(err && err.message ? err.message : err);
+          report(rejected);
+          // Fallback: tap YT's big play button if HTML5 play() was blocked.
+          try {
+            const btn = document.querySelector(
+              ".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button[data-title-no-tooltip='Play']",
+            );
+            if (btn && video.paused) btn.click();
+          } catch (_) {}
+          try {
+            const api = ytPlayerApi();
+            if (api && typeof api.playVideo === "function") api.playVideo();
+          } catch (_) {}
+        });
+        return;
+      }
+    } catch (err) {
+      rejected = String(err && err.message ? err.message : err);
+    }
+    report(rejected);
+    if (video.paused) {
+      try {
+        const btn = document.querySelector(".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button");
+        if (btn) btn.click();
+      } catch (_) {}
+      try {
+        const api = ytPlayerApi();
+        if (api && typeof api.playVideo === "function") api.playVideo();
+      } catch (_) {}
+    }
+  }
+
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
@@ -828,27 +991,54 @@
       restoreBrowseScroll(message.y, message.reason || "native");
     }
     if (message.type === "navigateWatch") {
+      // background.js broadcasts to every tab — browse must ignore this or it
+      // location.assigns a watch URL and native re-opens with preserve=false.
+      const onWatch =
+        !!videoIdFromLocation() ||
+        location.pathname.indexOf("/watch") >= 0 ||
+        /[?&]v=/.test(location.search);
+      if (!onWatch) return;
       const nextUrl = message.url || "";
       const nextId = message.videoId || videoIdFromHref(nextUrl);
       if (!nextUrl && !nextId) return;
       endedSentFor = "";
       lastVideoId = nextId || "";
       const target = nextUrl || ("https://m.youtube.com/watch?v=" + nextId);
-      try {
-        // Navigate inside the existing player session (not a native loadUri).
-        location.assign(target);
-      } catch (_) {
-        try { location.href = target; } catch (__) {}
+      const loaded = tryLoadVideoById(nextId);
+      if (!loaded) {
+        try {
+          location.assign(target);
+        } catch (_) {
+          try { location.href = target; } catch (__) {}
+        }
       }
-      const kickPlay = () => {
-        const video = videoEl();
-        if (!video) return;
-        try { video.muted = false; } catch (_) {}
-        const result = video.play();
-        if (result && typeof result.catch === "function") result.catch(() => {});
-      };
-      [300, 800, 1600, 3000].forEach((ms) => setTimeout(kickPlay, ms));
+      [300, 800, 1600, 3000].forEach((ms) => setTimeout(() => attemptPlay("navigateWatch@" + ms), ms));
       setTimeout(() => reportState({ type: "videoChanged" }), 500);
+    }
+    if (message.type === "debugSeekNearEnd") {
+      const video = videoEl();
+      if (!video || !isFinite(video.duration) || video.duration < 6) return;
+      const before = Math.max(1, Number(message.secondsBeforeEnd) || 5);
+      try {
+        video.currentTime = Math.max(0, video.duration - before);
+        send({
+          type: "playAttempt",
+          method: "debugSeekNearEnd",
+          videoId: videoIdFromLocation(),
+          currentTime: video.currentTime,
+          paused: video.paused,
+          error: "",
+        });
+      } catch (err) {
+        send({
+          type: "playAttempt",
+          method: "debugSeekNearEnd",
+          videoId: videoIdFromLocation(),
+          currentTime: video ? video.currentTime : 0,
+          paused: true,
+          error: String(err && err.message ? err.message : err),
+        });
+      }
     }
     if (message.type === "focusCommentSearch") {
       openComments();
@@ -860,17 +1050,7 @@
       }
     }
     if (message.type === "play") {
-      const video = videoEl();
-      if (video) {
-        try { video.muted = false; } catch (_) {}
-        const result = video.play();
-        if (result && typeof result.catch === "function") result.catch(() => {});
-      }
-      // Fallback: tap YT's big play button if HTML5 play() was blocked.
-      try {
-        const btn = document.querySelector(".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button");
-        if (btn && video && video.paused) btn.click();
-      } catch (_) {}
+      attemptPlay(message.reason || "nativePlay");
     }
     if (message.type === "pause") {
       const video = videoEl();
