@@ -197,17 +197,34 @@ async function openWatch(page, videoId) {
 }
 
 async function openComments(page) {
-  await page.evaluate(() => {
-    if (window.__youviewCompat && window.__youviewCompat.openComments) {
-      window.__youviewCompat.openComments();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await page.evaluate(() => {
+      if (window.__youviewCompat && window.__youviewCompat.openComments) {
+        window.__youviewCompat.openComments();
+      }
+    });
+    const opener = page.locator(SELECTORS.commentOpen).first();
+    if (await opener.count()) {
+      await opener.click({ force: true, timeout: 3000 }).catch(() => {});
     }
-  });
-  const opener = page.locator(SELECTORS.commentOpen).first();
-  if (await opener.count()) {
-    await opener.click({ force: true, timeout: 3000 }).catch(() => {});
+    // French / English comment entry chip on the metadata carousel.
+    const byLabel = page.getByRole("button", { name: /commentair|comments?/i }).first();
+    if (await byLabel.count()) {
+      await byLabel.click({ force: true, timeout: 2000 }).catch(() => {});
+    }
+    await sleep(700 + attempt * 400);
+    const ready = await page.evaluate(() => {
+      if (!window.__youviewCompat) return false;
+      window.__youviewCompat.openComments();
+      return !!(
+        window.__youviewCompat.ensureCommentSearch() ||
+        window.__youviewCompat.filterComments("").total > 0
+      );
+    });
+    if (ready) return;
+    await page.waitForSelector(SELECTORS.commentNodes.split(",")[0].trim(), { timeout: 2500 }).catch(() => {});
   }
-  await page.waitForSelector(SELECTORS.commentNodes.split(",")[0].trim(), { timeout: 8000 }).catch(() => {});
-  await sleep(800);
+  await sleep(500);
 }
 
 async function injectHelper(page) {
@@ -455,17 +472,24 @@ async function runOnce() {
       window.__youviewCompat.openComments();
       window.__youviewCompat.tick();
     });
-    await sleep(800);
+    await sleep(1000);
     // Search field lives inside the open comments panel (closed shadow) — not on the teaser.
-    const comments = await page.evaluate(() => {
-      window.__youviewCompat.openComments();
-      window.__youviewCompat.ensureCommentSearch();
-      return window.__youviewCompat.filterComments("e");
-    });
-    const searchBox = await page.evaluate(() => {
-      window.__youviewCompat.ensureCommentSearch();
-      return window.__youviewCompat.probe().commentSearch ? 1 : 0;
-    });
+    let comments = { total: 0, visible: 0 };
+    let searchBox = 0;
+    for (let i = 0; i < 5; i++) {
+      comments = await page.evaluate(() => {
+        window.__youviewCompat.openComments();
+        window.__youviewCompat.ensureCommentSearch();
+        return window.__youviewCompat.filterComments("e");
+      });
+      searchBox = await page.evaluate(() => {
+        window.__youviewCompat.ensureCommentSearch();
+        return window.__youviewCompat.probe().commentSearch ? 1 : 0;
+      });
+      if (searchBox || comments.total > 0) break;
+      await sleep(700);
+      await openComments(page);
+    }
     if (!searchBox && comments.total < 1) {
       throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
     }

@@ -387,6 +387,47 @@
     }
   }
 
+  function panelLooksLikeComments(node) {
+    if (!node) return false;
+    // Skip tiny teasers on the watch page (closed entry point).
+    if (
+      node.matches &&
+      node.matches(
+        "comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model, yt-video-metadata-carousel-view-model",
+      )
+    ) {
+      return false;
+    }
+    const target = (
+      node.getAttribute("target-id") ||
+      node.getAttribute("panel-id") ||
+      node.getAttribute("visibility") ||
+      node.id ||
+      ""
+    ).toLowerCase();
+    if (/playlist|chapter|transcript|donation|fundraiser|product|shop|poll|live-chat|chat-panel/.test(target)) {
+      return false;
+    }
+    if (/comment/.test(target)) return true;
+    if (
+      node.querySelector(
+        "ytm-comments-header-renderer, ytm-comments-section-renderer, ytm-comment-section-renderer, " +
+          "ytm-comment-thread-renderer, yt-comment-thread-view-model, ytm-comment-view-model, " +
+          "yt-comment-view-model, ytm-comment-simplebox-renderer, sort-filter-sub-menu-renderer",
+      )
+    ) {
+      return true;
+    }
+    // Freshly opened sheets often paint the title before threads hydrate.
+    const text = foldText((node.innerText || "").slice(0, 160));
+    return (
+      text.indexOf("commentaire") >= 0 ||
+      /(^|\n|\s)comments?(\s|\n|$)/.test(text) ||
+      text.indexOf("comentarios") >= 0 ||
+      text.indexOf("kommentare") >= 0
+    );
+  }
+
   function commentsPanelEl() {
     const sels = (selectors && selectors.commentsPanel) ||
       "ytm-engagement-panel-section-list-renderer, bottom-sheet-container, .ytSpecBottomSheetLayoutHost, [role='dialog']";
@@ -396,23 +437,7 @@
       try { nodes = Array.from(document.querySelectorAll(part)); } catch (_) { continue; }
       for (const node of nodes) {
         if (!isDisplayed(node)) continue;
-        const target = (
-          node.getAttribute("target-id") ||
-          node.getAttribute("panel-id") ||
-          node.id ||
-          ""
-        ).toLowerCase();
-        const looksComments =
-          /comment/.test(target) ||
-          !!node.querySelector(
-            "ytm-comments-header-renderer, ytm-comment-thread-renderer, yt-comment-thread-view-model, " +
-              "ytm-comment-view-model, yt-comment-view-model",
-          );
-        if (!looksComments) continue;
-        // Skip tiny teasers on the watch page (closed entry point).
-        if (node.matches && node.matches("comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model, yt-video-metadata-carousel-view-model")) {
-          continue;
-        }
+        if (!panelLooksLikeComments(node)) continue;
         return node;
       }
     }
@@ -457,12 +482,37 @@
 
   function openComments() {
     if (commentsPanelEl()) return true;
-    const opener = firstMatch(selectors && selectors.commentOpen);
-    if (!opener) return false;
-    try { opener.click(); } catch (_) {}
-    const inner = opener.querySelector && opener.querySelector("button, [role='button'], a");
-    if (inner) {
-      try { inner.click(); } catch (_) {}
+    const openers = [];
+    const primary = firstMatch(selectors && selectors.commentOpen);
+    if (primary) openers.push(primary);
+    try {
+      Array.from(
+        document.querySelectorAll(
+          "comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model, " +
+            "yt-video-metadata-carousel-view-model, ytm-comments-entry-point-header-renderer, " +
+            "button, [role='button'], a",
+        ),
+      ).forEach((el) => {
+        const label = foldText(el.getAttribute("aria-label") || "");
+        const text = foldText((el.textContent || "").slice(0, 48));
+        if (
+          label.indexOf("comment") >= 0 ||
+          label.indexOf("commentaire") >= 0 ||
+          text.indexOf("commentaire") >= 0 ||
+          /(^|\s)comments?(\s|$)/.test(text)
+        ) {
+          openers.push(el);
+        }
+      });
+    } catch (_) {}
+    for (const opener of openers) {
+      try { opener.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+      try { opener.click(); } catch (_) {}
+      const inner = opener.querySelector && opener.querySelector("button, [role='button'], a");
+      if (inner && inner !== opener) {
+        try { inner.click(); } catch (_) {}
+      }
+      if (commentsPanelEl()) return true;
     }
     return !!commentsPanelEl();
   }
