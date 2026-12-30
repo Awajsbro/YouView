@@ -19,21 +19,39 @@ class YouViewApp : Application() {
 
     fun whenHelperReady(listener: (WebExtension) -> Unit) {
         val current = helperExtension
-        if (current != null) listener(current) else helperReadyListeners.add(listener)
+        if (current != null) {
+            listener(current)
+        } else {
+            synchronized(helperReadyListeners) {
+                helperReadyListeners.add(listener)
+            }
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
+        // Safe in every process: only installs an uncaught-exception hook.
+        CrashReport.install(this)
         instance = this
+
+        // Child Gecko processes (:gpu, :tab, crash helper, …) also get this
+        // Application instance. Creating GeckoRuntime there launches a second
+        // GeckoThread before ServiceChildProcess can init the child, which
+        // stalls at LIBS_READY and ends with the main process SIGKILL'd.
+        if (!ProcessUtils.isMainProcess(this)) {
+            Log.i(TAG, "Skipping GeckoRuntime init in non-main process")
+            return
+        }
+
         runtime = GeckoRuntime.create(
             this,
             GeckoRuntimeSettings.Builder()
                 .javaScriptEnabled(true)
                 .extensionsProcessEnabled(true)
+                .extensionsWebAPIEnabled(true)
                 .consoleOutput(true)
                 .build(),
         )
-        runtime.settings.extensionsWebAPIEnabled = true
         installExtensions()
     }
 
@@ -49,6 +67,18 @@ class YouViewApp : Application() {
                 WebExtension.PermissionPromptResponse(true, true, false),
             )
         }
+        controller.setExtensionProcessDelegate(
+            object : WebExtensionController.ExtensionProcessDelegate {
+                override fun onDisabledProcessSpawning() {
+                    Log.e(TAG, "Extension process spawning disabled after repeated crashes; retrying")
+                    try {
+                        controller.enableExtensionProcessSpawning()
+                    } catch (error: Exception) {
+                        Log.e(TAG, "Could not re-enable extension process spawning", error)
+                    }
+                }
+            },
+        )
 
         data class BuiltIn(val path: String, val id: String)
         val builtins = listOf(
@@ -58,17 +88,33 @@ class YouViewApp : Application() {
             BuiltIn("resource://android/assets/extensions/youview-helper/", "helper@youview.local"),
         )
         builtins.forEach { item ->
-            controller.ensureBuiltIn(item.path, item.id).accept(
-                { extension ->
-                    Log.i(TAG, "Extension ready: ${item.id}")
-                    if (item.id == "helper@youview.local" && extension != null) {
-                        helperExtension = extension
-                        helperReadyListeners.toList().forEach { it(extension) }
-                        helperReadyListeners.clear()
-                    }
-                },
-                { error -> Log.e(TAG, "Extension failed: ${item.id}", error) },
-            )
+            try {
+                controller.ensureBuiltIn(item.path, item.id).accept(
+                    { extension ->
+                        Log.i(TAG, "Extension ready: ${item.id}")
+                        if (item.id == "helper@youview.local" && extension != null) {
+                            onHelperReady(extension)
+                        }
+                    },
+                    { error -> Log.e(TAG, "Extension failed: ${item.id}", error) },
+                )
+            } catch (error: Exception) {
+                Log.e(TAG, "ensureBuiltIn threw for ${item.id}", error)
+            }
+        }
+    }
+
+    private fun onHelperReady(extension: WebExtension) {
+        helperExtension = extension
+        val listeners = synchronized(helperReadyListeners) {
+            helperReadyListeners.toList().also { helperReadyListeners.clear() }
+        }
+        listeners.forEach { listener ->
+            try {
+                listener(extension)
+            } catch (error: Exception) {
+                Log.e(TAG, "helperReady listener failed", error)
+            }
         }
     }
 

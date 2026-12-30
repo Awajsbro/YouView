@@ -84,6 +84,8 @@ class MainActivity : AppCompatActivity() {
         requestNotificationPermission()
         updateChecker.check(false)
         applyOrientation(resources.configuration)
+        // After the first frame so a prior crash dialog does not race session setup.
+        window.decorView.post { CrashReport.promptIfPresent(this) }
     }
 
     private var browseSessionNeedsHome = true
