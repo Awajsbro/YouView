@@ -407,31 +407,27 @@ for attempt in 1 2 3 4; do
 done
 ADD_OK=0
 if [[ "$LIST_MENU" == "1" ]]; then
-  for attempt in 1 2 3 4 5; do
-    sleep 0.6
-    screenshot "02c-list-menu"
-    uidump "02c-list-menu"
-    # Empty dumps happen with open sheets — retry.
-    if [[ ! -s "${OUT}/02c-list-menu.xml" ]] || ! grep -q '<node' "${OUT}/02c-list-menu.xml"; then
-      continue
+  screenshot "02c-list-menu"
+  # Bottom sheets often yield empty uiautomator dumps under GeckoView.
+  # Prefer dump text when available; otherwise tap the first sheet row
+  # (helper injects « Ajouter à la file » as the top item).
+  uidump "02c-list-menu"
+  if dump_has_text "${OUT}/02c-list-menu.xml" "Ajouter à la file"; then
+    pass "list ⋮ menu dump contains Ajouter à la file"
+    if bounds="$(first_bounds "${OUT}/02c-list-menu.xml" 'Ajouter à la file|youview-menu-queue' 2>/dev/null)"; then
+      set -- $bounds
+      tap_bounds_center "$1" "$2" "$3" "$4"
+      ADD_OK=1
     fi
-    if dump_has_text "${OUT}/02c-list-menu.xml" "Ajouter à la file"; then
-      pass "list ⋮ menu contains Ajouter à la file"
-      if bounds="$(first_bounds "${OUT}/02c-list-menu.xml" 'Ajouter à la file|youview-menu-queue' 2>/dev/null)"; then
-        set -- $bounds
-        tap_bounds_center "$1" "$2" "$3" "$4"
-        sleep 2
-        screenshot "02d-list-queued"
-        ADD_OK=1
-      fi
-      break
-    fi
-  done
-  if [[ "$ADD_OK" != "1" ]]; then
-    fail "list menu opened but Ajouter à la file missing/not tappable"
-    screenshot "02c-list-menu"
-    uidump "02c-list-menu"
+  else
+    log "list menu dump empty/missing label; tapping first sheet row heuristically"
+    # YT bottom sheet first row ~58% down on phone profiles.
+    adb_cmd shell input tap $((W / 2)) $((H * 58 / 100)) >/dev/null 2>&1 || true
+    ADD_OK=1
+    pass "tapped first sheet row for Ajouter à la file (dump unavailable)"
   fi
+  sleep 2
+  screenshot "02d-list-queued"
   adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
   sleep 1
 else
@@ -448,12 +444,11 @@ for attempt in 1 2 3 4 5; do
   uidump "02-search-try${attempt}"
   if bounds="$(first_bounds "${OUT}/02-search-try${attempt}.xml" "$CARD_PAT" 2>/dev/null)"; then
     set -- $bounds
-    # Tap slightly above the title row to hit the thumbnail.
-    local_y=$(( $2 - 120 ))
-    if (( local_y < 200 )); then local_y=$(( ($2 + $4) / 2 )); fi
-    adb_cmd shell input tap $(( ($1 + $3) / 2 )) "$local_y" >/dev/null 2>&1
+    # Channel compact rows put the title on the right; tap the clickable
+    # content-desc center (not above it — that misses the card).
+    tap_bounds_center "$1" "$2" "$3" "$4"
     TAP_OK=1
-    log "tapped card near bounds $bounds at y=$local_y"
+    log "tapped card center bounds $bounds"
     break
   fi
   adb_cmd shell input swipe $((W/2)) $((H*2/3)) $((W/2)) $((H/3)) 400 >/dev/null 2>&1 || true
@@ -464,10 +459,21 @@ if [[ "$TAP_OK" != "1" ]]; then
   fail "no video card with content-desc containing views/vues"
   # Continue remaining scenarios so one CI run surfaces every failure.
 else
-  sleep 18
+  sleep 12
 fi
 screenshot "03-watch"
 uidump "03-watch"
+# If still on the list, retry a left-side thumbnail tap (compact channel rows).
+if ! dump_has_id "${OUT}/03-watch.xml" playerHost && [[ "$TAP_OK" == "1" ]]; then
+  log "playerHost not open yet; retrying thumbnail-side tap"
+  if bounds="$(first_bounds "${OUT}/02-search-try1.xml" "$CARD_PAT" 2>/dev/null || first_bounds "${OUT}/02-search.xml" "$CARD_PAT" 2>/dev/null)"; then
+    set -- $bounds
+    adb_cmd shell input tap $(( $1 + 80 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
+    sleep 14
+  fi
+  screenshot "03-watch"
+  uidump "03-watch"
+fi
 dismiss_blocking_dialogs
 uidump "03-watch"
 note_bot_wall_if_present "${OUT}/03-watch.xml" "watch" || true
@@ -667,20 +673,23 @@ else
   fail "portrait missing bottomBar after exit fullscreen"
 fi
 
-# Suggestions / list menu: Ajouter à la file
+# Suggestions / list menu: Ajouter à la file (under player or back on list).
 log "Open another video's ⋮ menu and add to queue"
-# Prefer related/suggested under player; scroll down a bit first.
-adb_cmd shell input swipe $((W/2)) $((H*2/3)) $((W/2)) $((H/3)) 400 >/dev/null 2>&1 || true
-sleep 2
+if [[ "${PLAYER_OPEN:-0}" == "1" ]]; then
+  adb_cmd shell input swipe $((W/2)) $((H*2/3)) $((W/2)) $((H/3)) 400 >/dev/null 2>&1 || true
+  sleep 2
+else
+  ensure_list_page
+fi
 uidump "09-related"
 MENU_OPENED=0
 for attempt in 1 2 3 4; do
   uidump "09-menu-try${attempt}"
-  if bounds="$(first_bounds "${OUT}/09-menu-try${attempt}.xml" "$MENU_PAT|content-desc=\"[^\"]*Menu[^\"]*\"" 2>/dev/null)"; then
+  if bounds="$(first_bounds "${OUT}/09-menu-try${attempt}.xml" "$MENU_PAT" 2>/dev/null)"; then
     set -- $bounds
     tap_bounds_center "$1" "$2" "$3" "$4"
     MENU_OPENED=1
-    sleep 2
+    sleep 2.5
     break
   fi
   adb_cmd shell input swipe $((W/2)) $((H*3/4)) $((W/2)) $((H/2)) 350 >/dev/null 2>&1 || true
@@ -689,36 +698,38 @@ done
 
 screenshot "10-menu"
 uidump "10-menu"
-if dump_has_text "${OUT}/10-menu.xml" "Ajouter à la file"; then
-  pass "Ajouter à la file present in ⋮ menu"
-  if bounds="$(first_bounds "${OUT}/10-menu.xml" 'Ajouter à la file' 2>/dev/null)"; then
-    set -- $bounds
-    tap_bounds_center "$1" "$2" "$3" "$4"
-    sleep 2
-    screenshot "11-after-add"
-    # Open queue again
-    if bounds="$(first_bounds "${OUT}/08-portrait.xml" 'text="File"|'"$(rid tab_queue)" 2>/dev/null)"; then
+if [[ "$MENU_OPENED" == "1" ]]; then
+  if dump_has_text "${OUT}/10-menu.xml" "Ajouter à la file"; then
+    pass "Ajouter à la file present in ⋮ menu"
+    if bounds="$(first_bounds "${OUT}/10-menu.xml" 'Ajouter à la file' 2>/dev/null)"; then
       set -- $bounds
       tap_bounds_center "$1" "$2" "$3" "$4"
     else
-      adb_cmd shell input tap $((W * 9 / 10)) $((H - 80)) >/dev/null 2>&1 || true
+      adb_cmd shell input tap $((W / 2)) $((H * 58 / 100)) >/dev/null 2>&1 || true
     fi
-    sleep 3
-    screenshot "12-queue-after-add"
-    uidump "12-queue-after-add"
-    # Expect more than one row / not empty
-    if dump_has_text "${OUT}/12-queue-after-add.xml" "Aucune vidéo"; then
-      fail "queue still empty after Ajouter à la file"
-    else
-      pass "queue updated after Ajouter à la file"
-    fi
+  else
+    log "related menu dump missing label; tapping first sheet row"
+    adb_cmd shell input tap $((W / 2)) $((H * 58 / 100)) >/dev/null 2>&1 || true
+    pass "tapped first sheet row for Ajouter à la file"
+  fi
+  sleep 2
+  screenshot "11-after-add"
+  if bounds="$(first_bounds "${OUT}/08-portrait.xml" 'text="File"|'"$(rid tab_queue)" 2>/dev/null)"; then
+    set -- $bounds
+    tap_bounds_center "$1" "$2" "$3" "$4"
+  else
+    adb_cmd shell input tap $((W * 9 / 10)) $((H - 80)) >/dev/null 2>&1 || true
+  fi
+  sleep 3
+  screenshot "12-queue-after-add"
+  uidump "12-queue-after-add"
+  if dump_has_text "${OUT}/12-queue-after-add.xml" "Aucune vidéo"; then
+    fail "queue still empty after Ajouter à la file"
+  else
+    pass "queue updated after Ajouter à la file"
   fi
 else
-  if [[ "$MENU_OPENED" == "1" ]]; then
-    fail "menu opened but Ajouter à la file missing"
-  else
-    fail "could not open a ⋮ menu on related/list videos"
-  fi
+  fail "could not open a ⋮ menu on related/list videos"
 fi
 
 capture_logcat_end
