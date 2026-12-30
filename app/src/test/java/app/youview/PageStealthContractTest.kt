@@ -68,6 +68,7 @@ class PageStealthContractTest {
             js.contains("btn.id = \"ls-entry\"") || js.contains("btn.id = 'ls-entry'"),
         )
         assertTrue("content script must request prefs after load", js.contains("helperReady"))
+        assertTrue(js.contains("uiLanguage"))
     }
 
     @Test

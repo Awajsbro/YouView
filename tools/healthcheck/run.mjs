@@ -451,33 +451,25 @@ async function runOnce() {
 
     await page.evaluate(() => window.__youviewCompat.setUiMode("expanded"));
     await openComments(page);
-    await page.evaluate(() => window.__youviewCompat.tick());
+    await page.evaluate(() => {
+      window.__youviewCompat.openComments();
+      window.__youviewCompat.tick();
+    });
+    await sleep(800);
+    // Search field lives inside the open comments panel (closed shadow) — not on the teaser.
     const comments = await page.evaluate(() => {
       window.__youviewCompat.openComments();
       window.__youviewCompat.ensureCommentSearch();
       return window.__youviewCompat.filterComments("e");
     });
-    // Comment search input lives in a closed shadow root — probe via harness API.
     const searchBox = await page.evaluate(() => {
-      const probe = window.__youviewCompat.probe();
-      return probe.commentSearch ? 1 : 0;
-    });
-    const teaserCount = await page.locator("comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model").count();
-    if (!searchBox && comments.total < 1 && teaserCount < 1) {
-      throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
-    }
-    if (!searchBox && teaserCount > 0) {
-      // Teaser-only watch pages: inject search next to the teaser entry point.
-      await page.evaluate(() => window.__youviewCompat.ensureCommentSearch());
-    }
-    const searchBox2 = await page.evaluate(() => {
       window.__youviewCompat.ensureCommentSearch();
       return window.__youviewCompat.probe().commentSearch ? 1 : 0;
     });
-    if (!searchBox2 && comments.total < 1) {
+    if (!searchBox && comments.total < 1) {
       throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
     }
-    log("ok", `comment search ready, nodes=${comments.total}`);
+    log("ok", `comment search ready, nodes=${comments.total} search=${!!searchBox}`);
 
     const ended = await page.evaluate(() => {
       const video = window.__youviewCompat.videoEl();

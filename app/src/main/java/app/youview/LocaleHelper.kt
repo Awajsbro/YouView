@@ -6,7 +6,8 @@ import androidx.core.os.LocaleListCompat
 
 /**
  * App UI language. "auto" follows the system; otherwise a BCP-47 tag.
- * Injected web strings follow the YouTube page language separately.
+ * When non-auto, the helper uses the same tag for injected web strings;
+ * in auto mode injected strings follow the YouTube page language.
  */
 object LocaleHelper {
     const val AUTO = "auto"

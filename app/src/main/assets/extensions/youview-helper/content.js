@@ -362,12 +362,101 @@
     });
   }, true);
 
-  function commentNodes() {
-    return $all(selectors && selectors.commentNodes);
+  function foldText(value) {
+    const raw = String(value || "");
+    try {
+      return raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+    } catch (_) {
+      return raw.toLowerCase();
+    }
+  }
+
+  function isDisplayed(node) {
+    if (!node) return false;
+    try {
+      const style = window.getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+        return false;
+      }
+      if (node.offsetParent === null && style.position !== "fixed" && style.position !== "sticky") {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function commentsPanelEl() {
+    const sels = (selectors && selectors.commentsPanel) ||
+      "ytm-engagement-panel-section-list-renderer, bottom-sheet-container, .ytSpecBottomSheetLayoutHost, [role='dialog']";
+    const parts = String(sels).split(",").map((p) => p.trim()).filter(Boolean);
+    for (const part of parts) {
+      let nodes = [];
+      try { nodes = Array.from(document.querySelectorAll(part)); } catch (_) { continue; }
+      for (const node of nodes) {
+        if (!isDisplayed(node)) continue;
+        const target = (
+          node.getAttribute("target-id") ||
+          node.getAttribute("panel-id") ||
+          node.id ||
+          ""
+        ).toLowerCase();
+        const looksComments =
+          /comment/.test(target) ||
+          !!node.querySelector(
+            "ytm-comments-header-renderer, ytm-comment-thread-renderer, yt-comment-thread-view-model, " +
+              "ytm-comment-view-model, yt-comment-view-model",
+          );
+        if (!looksComments) continue;
+        // Skip tiny teasers on the watch page (closed entry point).
+        if (node.matches && node.matches("comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model, yt-video-metadata-carousel-view-model")) {
+          continue;
+        }
+        return node;
+      }
+    }
+    const header = document.querySelector("ytm-comments-header-renderer");
+    if (header && isDisplayed(header)) {
+      return (
+        header.closest(
+          "ytm-engagement-panel-section-list-renderer, ytm-comments-section-renderer, " +
+            "bottom-sheet-container, .ytSpecBottomSheetLayoutHost, [role='dialog']",
+        ) || header.parentElement
+      );
+    }
+    return null;
+  }
+
+  function commentThreadSelector() {
+    return (
+      (selectors && selectors.commentNodes) ||
+      "ytm-comment-thread-renderer, yt-comment-thread-view-model, ytm-comment-view-model, yt-comment-view-model, ytd-comment-thread-renderer"
+    );
+  }
+
+  function commentNodes(panel) {
+    const root = panel || commentsPanelEl() || document;
+    const sel = commentThreadSelector();
+    const raw = (() => {
+      try { return Array.from(root.querySelectorAll(sel)); } catch (_) { return []; }
+    })();
+    // Prefer thread roots; drop nested replies / composer / teasers.
+    const threads = [];
+    raw.forEach((node) => {
+      const tag = (node.tagName || "").toLowerCase();
+      if (tag.indexOf("simplebox") >= 0) return;
+      if (tag.indexOf("teaser") >= 0) return;
+      if (tag.indexOf("entry-point") >= 0) return;
+      // Keep outermost matching ancestor only once.
+      if (raw.some((other) => other !== node && other.contains(node))) return;
+      threads.push(node);
+    });
+    return threads;
   }
 
   function openComments() {
-    if (commentNodes().length) return true;
+    if (commentsPanelEl()) return true;
     const opener = firstMatch(selectors && selectors.commentOpen);
     if (!opener) return false;
     try { opener.click(); } catch (_) {}
@@ -375,19 +464,24 @@
     if (inner) {
       try { inner.click(); } catch (_) {}
     }
-    return commentNodes().length > 0;
+    return !!commentsPanelEl();
   }
 
-  function commentsAnchor() {
-    return firstMatch(selectors && selectors.commentsPanel) || firstMatch(selectors && selectors.commentsRoot);
+  function commentsHeader(panel) {
+    if (!panel) return null;
+    return (
+      panel.querySelector(
+        "ytm-comments-header-renderer, #header, .engagement-panel-title-header, " +
+          "[class*='engagement-panel'][class*='header'], h2, h1",
+      ) || null
+    );
   }
 
   function styleCommentSearchBar(bar, input, count) {
-    // Match surrounding comments chrome (light/dark) instead of a hard-coded dark pill.
     let sample = null;
     try {
       sample =
-        firstMatch(selectors && selectors.commentsRoot) ||
+        commentsHeader(commentsPanelEl()) ||
         document.querySelector("ytm-comments-header-renderer, ytm-comment-simplebox-renderer, yt-formatted-string");
     } catch (_) {}
     const style = sampleMenuStyle(sample);
@@ -400,7 +494,7 @@
         "flex:1;border:0;outline:none;background:transparent;color:" + style.textColor +
         ";font-size:" + style.fontSize + ";font-family:" + style.fontFamily +
         ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
-      try { input.dir = pageLangTag() === "ar" ? "rtl" : "auto"; } catch (_) {}
+      try { input.dir = injectLangTag() === "ar" ? "rtl" : "auto"; } catch (_) {}
     }
     if (count) {
       count.style.cssText =
@@ -409,10 +503,40 @@
     }
   }
 
+  function removeCommentSearch() {
+    if (commentSearchHost) {
+      try { commentSearchHost.remove(); } catch (_) {}
+    }
+    commentSearchHost = null;
+    commentSearchShadow = null;
+    const leftover = document.getElementById("cs-host");
+    if (leftover) leftover.remove();
+  }
+
+  function bindCommentSearchInput(input, count) {
+    const stop = (event) => {
+      try {
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+      } catch (_) {}
+    };
+    ["keydown", "keyup", "keypress", "input"].forEach((name) => {
+      input.addEventListener(name, stop, true);
+    });
+    input.addEventListener("input", () => filterComments(input.value, count));
+    input.addEventListener("search", () => filterComments(input.value, count));
+  }
+
   function ensureCommentSearch() {
-    const commentsRoot = commentsAnchor();
-    if (!commentsRoot || !commentsRoot.parentNode) return false;
+    const panel = commentsPanelEl();
+    if (!panel) {
+      removeCommentSearch();
+      return false;
+    }
     if (commentSearchHost && commentSearchHost.isConnected && commentSearchShadow) {
+      if (!panel.contains(commentSearchHost)) {
+        placeCommentSearch(panel);
+      }
       const input = commentSearchShadow.querySelector("input");
       const count = commentSearchShadow.querySelector("span");
       if (input && input.placeholder !== t("comment_search_hint")) {
@@ -432,35 +556,121 @@
       "span{color:inherit;opacity:0.7;font-size:12px;white-space:nowrap;}";
     const bar = document.createElement("div");
     bar.className = "bar";
-    bar.innerHTML = '<input type="search" /><span></span>';
+    bar.innerHTML = '<input type="search" autocomplete="off" enterkeyhint="search" /><span></span>';
     commentSearchShadow.appendChild(style);
     commentSearchShadow.appendChild(bar);
     const input = bar.querySelector("input");
     const count = bar.querySelector("span");
     styleCommentSearchBar(bar, input, count);
-    input.addEventListener("input", () => filterComments(input.value, count));
-    commentsRoot.parentNode.insertBefore(commentSearchHost, commentsRoot);
+    bindCommentSearchInput(input, count);
+    placeCommentSearch(panel);
     return true;
   }
 
+  function placeCommentSearch(panel) {
+    if (!commentSearchHost || !panel) return;
+    const header = commentsHeader(panel);
+    if (header && header.parentNode) {
+      if (header.nextSibling) {
+        header.parentNode.insertBefore(commentSearchHost, header.nextSibling);
+      } else {
+        header.parentNode.appendChild(commentSearchHost);
+      }
+      return;
+    }
+    if (panel.firstChild) {
+      panel.insertBefore(commentSearchHost, panel.firstChild);
+    } else {
+      panel.appendChild(commentSearchHost);
+    }
+  }
+
+  let commentLoadMoreBudget = 0;
+
+  function loadMoreComments(panel) {
+    if (!panel || commentLoadMoreBudget <= 0) return false;
+    const contSel =
+      (selectors && selectors.commentMore) ||
+      "ytm-continuation-item-renderer, yt-continuation-item-renderer";
+    let cont = null;
+    try { cont = panel.querySelector(contSel.split(",")[0].trim()); } catch (_) {}
+    if (!cont) {
+      try {
+        const parts = String(contSel).split(",").map((p) => p.trim()).filter(Boolean);
+        for (const part of parts) {
+          cont = panel.querySelector(part);
+          if (cont) break;
+        }
+      } catch (_) {}
+    }
+    if (!cont || !panel.contains(cont)) return false;
+    commentLoadMoreBudget -= 1;
+    try { cont.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    const btn = cont.querySelector("button");
+    if (btn) {
+      try { btn.click(); } catch (_) {}
+    }
+    return true;
+  }
+
+  function collectCommentCandidateTags(panel) {
+    if (!panel) return [];
+    const counts = {};
+    Array.from(panel.querySelectorAll("*")).forEach((el) => {
+      const tag = (el.tagName || "").toLowerCase();
+      if (!/comment|thread|continuation|engagement/i.test(tag)) return;
+      counts[tag] = (counts[tag] || 0) + 1;
+    });
+    return Object.keys(counts)
+      .sort()
+      .slice(0, 24)
+      .map((tag) => tag + ":" + counts[tag]);
+  }
+
   function filterComments(query, countEl) {
-    const q = (query || "").trim().toLowerCase();
-    const nodes = commentNodes();
+    const panel = commentsPanelEl();
+    const q = foldText((query || "").trim());
+    const nodes = commentNodes(panel);
     let visible = 0;
     nodes.forEach((node) => {
-      const text = (node.textContent || "").toLowerCase();
-      const match = !q || text.includes(q);
-      node.style.display = match ? "" : "none";
+      const text = foldText(node.textContent || "");
+      const match = !q || text.indexOf(q) >= 0;
+      try {
+        if (match) {
+          node.style.removeProperty("display");
+        } else {
+          node.style.setProperty("display", "none", "important");
+        }
+      } catch (_) {}
       if (match) visible += 1;
     });
     const label = countEl || (commentSearchShadow && commentSearchShadow.querySelector("span"));
-    if (label) label.textContent = q ? formatCommentResults(visible) : "";
-    if (q) {
-      const more = $(selectors && selectors.commentMore);
-      if (more && nodes.length < 40) {
-        try { more.click(); } catch (_) {}
+    if (label) {
+      if (!q) {
+        // Cleared — restore every row and clear the counter.
+        nodes.forEach((node) => {
+          try { node.style.removeProperty("display"); } catch (_) {}
+        });
+        label.textContent = "";
+        visible = nodes.length;
+      } else {
+        label.textContent = formatCommentResults(visible);
       }
     }
+    if (q && panel) {
+      commentLoadMoreBudget = Math.max(commentLoadMoreBudget, 4);
+      if (nodes.length < 60) loadMoreComments(panel);
+    } else {
+      commentLoadMoreBudget = 0;
+    }
+    const payload = {
+      type: "commentFilter",
+      total: nodes.length,
+      visible: visible,
+      query: (query || "").trim().slice(0, 48),
+      candidateTags: nodes.length === 0 ? collectCommentCandidateTags(panel) : [],
+    };
+    send(payload);
     return { total: nodes.length, visible };
   }
 
@@ -850,9 +1060,10 @@
     return true;
   }
 
-  /** Prefs pushed from native (hide Shorts shelves, etc.). */
+  /** Prefs pushed from native (hide Shorts shelves, ui language, etc.). */
   let helperPrefs = {
     hideShortsShelves: false,
+    uiLanguage: "auto",
   };
 
   const SETTINGS_ICON_PATH =
@@ -885,11 +1096,61 @@
     return "en";
   }
 
+  function injectLangTag() {
+    const pref = helperPrefs && helperPrefs.uiLanguage;
+    if (!pref || pref === "auto") return pageLangTag();
+    return normalizeLangTag(pref);
+  }
+
   function t(key) {
-    const lang = pageLangTag();
+    const lang = injectLangTag();
     const entry = i18nCatalog && i18nCatalog[key];
     if (!entry) return key;
     return entry[lang] || entry.en || key;
+  }
+
+  function refreshInjectedLabels() {
+    const queueLabel = t("queue_add_label");
+    const settingsLabel = appSettingsLabel();
+    const aq = document.getElementById("aq-entry");
+    if (aq) {
+      try {
+        aq.setAttribute("aria-label", queueLabel);
+        aq.setAttribute("title", queueLabel);
+      } catch (_) {}
+      const labels = aq.querySelectorAll(
+        "yt-formatted-string, .yt-core-attributed-string, span, p, .aq-label",
+      );
+      let labeled = false;
+      labels.forEach((node) => {
+        const text = (node.textContent || "").trim();
+        if (!text || labeled || text.length < 2) return;
+        node.textContent = queueLabel;
+        labeled = true;
+      });
+    }
+    const as = document.getElementById("as-entry");
+    if (as) {
+      try {
+        as.setAttribute("aria-label", settingsLabel);
+        as.setAttribute("title", settingsLabel);
+      } catch (_) {}
+      const labels = as.querySelectorAll(
+        "yt-formatted-string, .yt-core-attributed-string, span, p, .as-label",
+      );
+      let labeled = false;
+      labels.forEach((node) => {
+        const text = (node.textContent || "").trim();
+        if (!text || labeled || text.length < 2) return;
+        node.textContent = settingsLabel;
+        labeled = true;
+      });
+    }
+    if (commentSearchShadow) {
+      const input = commentSearchShadow.querySelector("input");
+      const count = commentSearchShadow.querySelector("span");
+      if (input) styleCommentSearchBar(input.parentElement, input, count);
+    }
   }
 
   function appSettingsLabel() {
@@ -897,7 +1158,7 @@
   }
 
   function formatCommentResults(count) {
-    const lang = pageLangTag();
+    const lang = injectLangTag();
     const n = Number(count) || 0;
     // Lightweight pluralization for the injected comment search label.
     const forms = {
@@ -1126,7 +1387,9 @@
   function applyHelperPrefs(message) {
     helperPrefs = {
       hideShortsShelves: !!(message && message.hideShortsShelves),
+      uiLanguage: (message && message.uiLanguage) || "auto",
     };
+    refreshInjectedLabels();
     try {
       document.documentElement.classList.toggle(
         "hide-shorts-rails",
@@ -1876,6 +2139,12 @@
     hookVideo();
     maybeAdvanceFromUpNext();
     ensureCommentSearch();
+    if (commentSearchShadow) {
+      const input = commentSearchShadow.querySelector("input");
+      if (input && (input.value || "").trim()) {
+        filterComments(input.value, commentSearchShadow.querySelector("span"));
+      }
+    }
     ensureWatchQueueButton();
     ensurePullHandle();
     ensureMenuQueueItem();
@@ -1956,7 +2225,9 @@
         readyState: video ? video.readyState : 0,
         strategy: NAV_METHOD,
         hideShortsShelves: !!helperPrefs.hideShortsShelves,
-        pageLang: pageLangTag(),
+        pageLang: injectLangTag(),
+        pageLangAuto: pageLangTag(),
+        uiLanguage: helperPrefs.uiLanguage || "auto",
         accountAvatar: lastAvatarUrl || "",
         accountSignedIn: !!lastAvatarSignedIn,
       };

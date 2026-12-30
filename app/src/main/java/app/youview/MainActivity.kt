@@ -2,12 +2,15 @@ package app.youview
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.util.Rational
 import android.view.Gravity
@@ -118,6 +121,9 @@ class MainActivity : AppCompatActivity() {
     private var divertingWatchFromBrowse = false
     /** Dedupes end→advance while openPlayer is loading the successor. */
     private var autoAdvancingUntilElapsed = 0L
+    /** Dedupes duplicate external browser launches (redirect + onNewSession). */
+    private var lastExternalOpenUrl: String? = null
+    private var lastExternalOpenElapsed = 0L
     /** After a feed open, ignore browseScroll that would shrink the saved y. */
     private var freezeBrowseScroll = false
     /**
@@ -170,9 +176,11 @@ class MainActivity : AppCompatActivity() {
         applyTabVisibility(selectFirstVisible = savedInstanceState == null)
         applySensorOrientationPolicy()
         handleIncoming(intent)
-        if (savedInstanceState == null && browseSessionNeedsHome) {
-            browseSession.loadUri(UrlPolicy.tabUrl(firstVisibleHomeTab()))
-        }
+        // GeckoSessions are always new after recreate — never leave browse empty
+        // (blank/white page after locale change was caused by skipping load when
+        // savedInstanceState != null).
+        ensureBrowseContent(savedInstanceState)
+        restorePlayerIfNeeded(savedInstanceState)
         requestNotificationPermission()
         updateChecker.check(false)
         setupWindowInsets()
@@ -186,9 +194,9 @@ class MainActivity : AppCompatActivity() {
      * Test APKs only ([BuildConfig.ENABLE_TEST_HOOKS]):
      *
      * ```
-     * adb shell am broadcast -a app.youview.DEBUG_SEEK_NEAR_END -p app.youview
-     * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p app.youview --es ids "id1,id2,id3"
-     * adb shell am broadcast -a app.youview.DEBUG_OPEN_SETTINGS -p app.youview
+     * adb shell am broadcast -a app.youview.DEBUG_SEEK_NEAR_END -p io.github.awajsbro.youview.debug
+     * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p io.github.awajsbro.youview.debug --es ids "id1,id2,id3"
+     * adb shell am broadcast -a app.youview.DEBUG_OPEN_SETTINGS -p io.github.awajsbro.youview.debug
      * ```
      */
     private fun registerDebugHooksIfEnabled() {
@@ -372,9 +380,35 @@ class MainActivity : AppCompatActivity() {
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny>? {
                 val uri = request.uri
+                val userInitiated =
+                    request.hasUserGesture ||
+                        request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW
+
+                // Description links: youtube.com/redirect?q=… or direct external http(s).
+                // Deny so the current page / playback stay untouched.
+                val external = UrlPolicy.externalBrowserUrl(uri)
+                if (external != null) {
+                    if (userInitiated) {
+                        runOnUiThread { openInExternalBrowser(external) }
+                    } else {
+                        Log.i(
+                            TAG,
+                            "blocked navigation (no gesture) ${UrlPolicy.describeForLog(uri)}",
+                        )
+                    }
+                    return GeckoResult.deny()
+                }
+
                 if (!UrlPolicy.isAllowed(uri)) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, R.string.blocked_navigation, Toast.LENGTH_SHORT).show()
+                    Log.i(TAG, "blocked navigation ${UrlPolicy.describeForLog(uri)}")
+                    if (userInitiated) {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this@MainActivity,
+                                R.string.blocked_navigation,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
                     return GeckoResult.deny()
                 }
@@ -382,7 +416,7 @@ class MainActivity : AppCompatActivity() {
                 // SPA LocationChange only. Always divert watch URLs out of browse.
                 if (browsing && UrlPolicy.isWatchUrl(uri)) {
                     val id = UrlPolicy.videoId(uri)
-                    val now = android.os.SystemClock.elapsedRealtime()
+                    val now = SystemClock.elapsedRealtime()
                     // navigateWatch is broadcast to every tab; browse must NOT
                     // re-open the player (that was wiping preserveChrome / mini / FS).
                     if (
@@ -412,7 +446,16 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
-                if (!UrlPolicy.isAllowed(uri)) return null
+                // target=_blank external links — open the system browser, no popup session.
+                val external = UrlPolicy.externalBrowserUrl(uri)
+                if (external != null) {
+                    runOnUiThread { openInExternalBrowser(external) }
+                    return null
+                }
+                if (!UrlPolicy.isAllowed(uri)) {
+                    Log.i(TAG, "blocked new-session ${UrlPolicy.describeForLog(uri)}")
+                    return null
+                }
                 val child = GeckoSession(sessionSettings())
                 child.contentDelegate = object : GeckoSession.ContentDelegate {
                     override fun onCloseRequest(closed: GeckoSession) {
@@ -780,6 +823,7 @@ class MainActivity : AppCompatActivity() {
                 "openYouViewSettings",
                 "helperReady",
                 "prefsAck",
+                "commentFilter",
                 "accountAvatar",
             )
         ) {
@@ -799,6 +843,14 @@ class MainActivity : AppCompatActivity() {
                     TAG,
                     "prefsAck hideShortsShelves=${json.optBoolean("hideShortsShelves")} " +
                         "hiddenShelves=${json.optInt("hiddenShelves", -1)}",
+                )
+            }
+            "commentFilter" -> {
+                val tags = json.optJSONArray("candidateTags")
+                Log.i(
+                    TAG,
+                    "commentFilter total=${json.optInt("total")} visible=${json.optInt("visible")} " +
+                        "query=${json.optString("query")} candidateTags=${tags ?: "[]"}",
                 )
             }
             "accountAvatar" -> {
@@ -2161,7 +2213,86 @@ class MainActivity : AppCompatActivity() {
             openPlayer(data)
         } else if (UrlPolicy.isAllowed(data)) {
             browseSessionNeedsHome = false
+            lastBrowseUrl = data
             browseSession.loadUri(data)
+        }
+    }
+
+    /**
+     * Opens an http(s) URL in the user's default browser. Leaves Gecko sessions alone.
+     * Debounces duplicate launches from redirect + onNewSession pairs.
+     */
+    private fun openInExternalBrowser(raw: String) {
+        if (!UrlPolicy.isHttpOrHttps(raw)) {
+            Log.i(TAG, "external open refused (scheme) ${UrlPolicy.describeForLog(raw)}")
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (
+            raw == lastExternalOpenUrl &&
+            now - lastExternalOpenElapsed < EXTERNAL_OPEN_DEBOUNCE_MS
+        ) {
+            Log.i(TAG, "external open debounced host=${UrlPolicy.hostForLog(raw)}")
+            return
+        }
+        lastExternalOpenUrl = raw
+        lastExternalOpenElapsed = now
+        Log.i(TAG, "external open host=${UrlPolicy.hostForLog(raw)}")
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(raw)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Log.i(TAG, "external open: no browser for host=${UrlPolicy.hostForLog(raw)}")
+            Toast.makeText(this, R.string.blocked_navigation, Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            Log.w(TAG, "external open failed host=${UrlPolicy.hostForLog(raw)}", t)
+        }
+    }
+
+    /**
+     * After locale / config recreate the activity builds fresh GeckoSessions.
+     * Always give browse a document; restore the previous feed URL when known.
+     */
+    private fun ensureBrowseContent(savedInstanceState: Bundle?) {
+        if (!browseSessionNeedsHome) return
+        val restored = savedInstanceState?.getString(STATE_BROWSE_URL)
+        val url =
+            if (!restored.isNullOrBlank() &&
+                UrlPolicy.isAllowed(restored) &&
+                !UrlPolicy.isWatchUrl(restored)
+            ) {
+                restored
+            } else {
+                UrlPolicy.tabUrl(firstVisibleHomeTab())
+            }
+        lastBrowseUrl = url
+        Log.i(
+            TAG,
+            "ensureBrowseContent url=$url recreate=${savedInstanceState != null} " +
+                "restored=${!restored.isNullOrBlank()}",
+        )
+        browseSession.loadUri(url)
+    }
+
+    private fun restorePlayerIfNeeded(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) return
+        if (playerOpen) return
+        val id = savedInstanceState.getString(STATE_PLAYER_ID) ?: return
+        if (id.isBlank()) return
+        Log.i(TAG, "restorePlayerIfNeeded id=$id")
+        openPlayer(UrlPolicy.watchUrl(id))
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_BROWSE_URL, lastBrowseUrl)
+        if (playerOpen) {
+            currentVideoId?.takeIf { it.isNotBlank() }?.let {
+                outState.putString(STATE_PLAYER_ID, it)
+            }
         }
     }
 
@@ -2209,6 +2340,14 @@ class MainActivity : AppCompatActivity() {
             try { unregisterReceiver(it) } catch (_: Exception) {}
             debugHookReceiver = null
         }
+        // Close sessions created for this activity instance so locale recreate
+        // does not leak Gecko processes / blank orphaned views.
+        if (::browseSession.isInitialized) {
+            try { browseSession.close() } catch (_: Exception) {}
+        }
+        if (::playerSession.isInitialized) {
+            try { playerSession.close() } catch (_: Exception) {}
+        }
         if (instance == this) instance = null
         super.onDestroy()
     }
@@ -2223,6 +2362,9 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "YouViewNav"
+        private const val STATE_BROWSE_URL = "browse_url"
+        private const val STATE_PLAYER_ID = "player_id"
+        private const val EXTERNAL_OPEN_DEBOUNCE_MS = 800L
         const val ACTION_DEBUG_SEEK_NEAR_END = "app.youview.DEBUG_SEEK_NEAR_END"
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
         const val ACTION_DEBUG_OPEN_SETTINGS = "app.youview.DEBUG_OPEN_SETTINGS"
