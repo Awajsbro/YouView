@@ -20,23 +20,6 @@ ytm-app {
   margin-bottom: 0 !important;
 }
 
-/*
- * Watch page only (html.youview-watch): hide the mobile top bar with "Open App"
- * so the player sits at the top. Scoped to watch so browse/search keep search UI.
- */
-html.youview-watch ytm-mobile-topbar-renderer,
-html.youview-watch ytm-topbar-menu-button-renderer,
-html.youview-watch .mobile-topbar-header,
-html.youview-watch #header-bar {
-  display: none !important;
-  height: 0 !important;
-  max-height: 0 !important;
-  min-height: 0 !important;
-  opacity: 0 !important;
-  pointer-events: none !important;
-  overflow: hidden !important;
-}
-
 #youview-comment-search {
   display: flex;
   gap: 8px;
@@ -126,8 +109,9 @@ html.youview-watch #header-bar {
   background: rgba(255, 255, 255, 0.7);
 }
 
-/* Chrome-only mode classes. Do NOT force position:fixed / inset:0 on the player —
-   that blacks the GeckoView TextureView. Mini is native clip/scale; FS is YouTube. */
+/* Chrome-only: hide our pull-handle / comment search in mini/pip/fullscreen.
+   Do NOT hide YouTube's top bar here — that left an empty band and cropped FS.
+   Do NOT force position:fixed player fill — that blacks the GeckoView surface. */
 html.youview-mini #youview-pull-handle,
 html.youview-pip #youview-pull-handle,
 html.youview-fullscreen #youview-pull-handle,
@@ -135,17 +119,4 @@ html.youview-fullscreen #youview-comment-search,
 html.youview-pip #youview-comment-search,
 html.youview-mini #youview-comment-search {
   display: none !important;
-}
-
-html.youview-fullscreen ytm-mobile-topbar-renderer,
-html.youview-fullscreen ytm-pivot-bar-renderer,
-html.youview-fullscreen .mobile-topbar-header,
-html.youview-fullscreen #header-bar,
-html.youview-pip ytm-mobile-topbar-renderer,
-html.youview-pip ytm-pivot-bar-renderer {
-  display: none !important;
-  height: 0 !important;
-  max-height: 0 !important;
-  opacity: 0 !important;
-  pointer-events: none !important;
 }

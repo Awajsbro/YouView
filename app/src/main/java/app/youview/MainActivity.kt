@@ -79,6 +79,8 @@ class MainActivity : AppCompatActivity() {
     private var holdPortraitFullscreen = false
     /** Ignore gecko fullscreen transitions briefly after a deliberate collapse. */
     private var suppressFullscreenUntilElapsed = 0L
+    /** True after we captured a portrait watch-page video rect suitable for mini crop. */
+    private var hasStableMiniCrop = false
     private var playing = false
     private var currentVideoId: String? = null
     private var currentTitle: String = ""
@@ -327,8 +329,13 @@ class MainActivity : AppCompatActivity() {
                     if (miniPlayer ||
                         android.os.SystemClock.elapsedRealtime() < suppressFullscreenUntilElapsed
                     ) {
-                        Log.i(TAG, "ignore gecko fullscreen while mini/suppressed; exiting DOM FS")
-                        clearGeckoFullscreen()
+                        Log.i(TAG, "ignore gecko fullscreen while mini/suppressed")
+                        // Defer exitFullScreen — clearing immediately blacks the
+                        // TextureView before the mini crop can paint a frame.
+                        playerHost.postDelayed({
+                            if (miniPlayer && geckoFullscreen) clearGeckoFullscreen()
+                        }, 750L)
+                        scheduleMiniTransform()
                         return
                     }
                     enterFullscreen(requestYoutube = false, fromGecko = true)
@@ -556,7 +563,7 @@ class MainActivity : AppCompatActivity() {
                 updateMiniPlayButton()
                 rememberVideoDiag(json)
                 Log.i(TAG, "playerState playing=$playing mini=$miniPlayer id=$currentVideoId $lastVideoDiag")
-                if (miniPlayer) applyMiniTransform()
+                if (miniPlayer) scheduleMiniTransform()
             }
         }
     }
@@ -573,17 +580,53 @@ class MainActivity : AppCompatActivity() {
     private fun rememberVideoDiag(json: JSONObject) {
         val diag = json.optJSONObject("diag") ?: return
         val rect = diag.optJSONObject("rect")
-        if (rect != null) {
-            videoCssLeft = rect.optDouble("left", 0.0).toFloat()
-            videoCssTop = rect.optDouble("top", 0.0).toFloat()
-            videoCssW = rect.optDouble("width", 0.0).toFloat()
-            videoCssH = rect.optDouble("height", 0.0).toFloat()
-        }
-        videoInnerW = diag.optDouble("innerWidth", videoInnerW.toDouble()).toFloat()
-        videoInnerH = diag.optDouble("innerHeight", videoInnerH.toDouble()).toFloat()
+        val innerW = diag.optDouble("innerWidth", videoInnerW.toDouble()).toFloat()
+        val innerH = diag.optDouble("innerHeight", videoInnerH.toDouble()).toFloat()
         videoPixelW = diag.optInt("videoWidth", videoPixelW)
         videoPixelH = diag.optInt("videoHeight", videoPixelH)
         lastVideoDiag = diag.toString()
+        // Transient DOM fullscreen / scrolled watch pages report a useless rect for
+        // the mini crop (top>>0, left>>0, or a landscape leftover). Keep the last
+        // stable portrait player rect instead.
+        if (rect != null && !diag.optBoolean("fullscreen", false)) {
+            val left = rect.optDouble("left", 0.0).toFloat()
+            val top = rect.optDouble("top", 0.0).toFloat()
+            val w = rect.optDouble("width", 0.0).toFloat()
+            val h = rect.optDouble("height", 0.0).toFloat()
+            if (isStableMiniCropRect(left, top, w, h, innerW, innerH)) {
+                videoCssLeft = left
+                videoCssTop = top
+                videoCssW = w
+                videoCssH = h
+                videoInnerW = innerW
+                videoInnerH = innerH
+                hasStableMiniCrop = true
+            }
+        }
+        if (!hasStableMiniCrop) {
+            if (innerW > 1f) videoInnerW = innerW
+            if (innerH > 1f && innerH >= innerW && !diag.optBoolean("fullscreen", false)) {
+                videoInnerH = innerH
+            }
+        }
+    }
+
+    private fun isStableMiniCropRect(
+        left: Float,
+        top: Float,
+        w: Float,
+        h: Float,
+        innerW: Float,
+        innerH: Float,
+    ): Boolean {
+        if (w < 8f || h < 8f || innerW < 8f || innerH < 8f) return false
+        // Reject scrolled content (player far down) and landscape pillarbox leftovers.
+        if (top > innerH * 0.2f) return false
+        if (left > innerW * 0.15f) return false
+        if (w < innerW * 0.7f) return false
+        // Horizontal 16:9-ish player in a portrait page.
+        val aspect = w / h
+        return aspect in 1.2f..2.2f
     }
 
     private fun horizontalVideo(): Boolean {
@@ -631,6 +674,11 @@ class MainActivity : AppCompatActivity() {
         // or a stale "YouTube" placeholder.
         if (id != null && id != currentVideoId) {
             currentTitle = ""
+            hasStableMiniCrop = false
+            videoCssLeft = 0f
+            videoCssTop = 0f
+            videoCssW = 0f
+            videoCssH = 0f
         }
         currentVideoId = id
         // Load a clean watch URL (drop radio/mix playlist params) so the player
@@ -670,13 +718,15 @@ class MainActivity : AppCompatActivity() {
             showSystemBars()
         }
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-        clearGeckoFullscreen()
+        // Do not clearGeckoFullscreen() here — if YT emits FS during the swipe,
+        // clearing in the same frame blacks the mini strip. Deferred in onFullScreen.
         browseSession.setActive(true)
         playerSession.setActive(true)
         applyPlayerLayout()
         // Mini is a native clip/scale. Do not restyle the watch page.
         sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "mini"))
-        playerHost.post { applyMiniTransform() }
+        // Recompute after layout + after transient gecko FS settles.
+        scheduleMiniTransform()
     }
 
     private fun expandPlayer() {
@@ -758,7 +808,7 @@ class MainActivity : AppCompatActivity() {
             updateMiniPlayButton()
             playerHost.bringToFront()
             bottomBar.bringToFront()
-            playerHost.post { applyMiniTransform() }
+            scheduleMiniTransform()
         } else {
             browseView.visibility = View.GONE
             bottomBar.visibility = View.VISIBLE
@@ -808,18 +858,41 @@ class MainActivity : AppCompatActivity() {
         miniChrome.layoutParams = chromeLp
     }
 
+    private fun scheduleMiniTransform() {
+        if (!miniPlayer || !playerOpen) return
+        playerHost.post { applyMiniTransform() }
+        playerHost.postDelayed({ applyMiniTransform() }, 120L)
+        playerHost.postDelayed({ applyMiniTransform() }, 400L)
+        playerHost.postDelayed({ applyMiniTransform() }, 900L)
+    }
+
     private fun applyMiniTransform() {
         if (!miniPlayer || !playerOpen) return
         val hostH = playerHost.height.takeIf { it > 0 } ?: return
         val viewW = (if (expandedPlayerW > 0) expandedPlayerW else playerView.width).toFloat()
         val viewH = (if (expandedPlayerH > 0) expandedPlayerH else playerView.height).toFloat()
         if (viewW <= 1f || viewH <= 1f) return
-        val innerW = if (videoInnerW > 1f) videoInnerW else viewW
-        val innerH = if (videoInnerH > 1f) videoInnerH else viewH
-        val cssW = if (videoCssW > 1f) videoCssW else innerW
-        val cssH = if (videoCssH > 1f) videoCssH else cssW * 9f / 16f
-        val leftPx = videoCssLeft * (viewW / innerW)
-        val topPx = videoCssTop * (viewH / innerH)
+        // Prefer the last stable portrait crop; otherwise assume a top-aligned 16:9 strip.
+        val innerW = when {
+            hasStableMiniCrop && videoInnerW > 1f -> videoInnerW
+            else -> viewW
+        }
+        val innerH = when {
+            hasStableMiniCrop && videoInnerH > 1f -> videoInnerH
+            else -> viewH
+        }
+        val cssLeft = if (hasStableMiniCrop) videoCssLeft else 0f
+        val cssTop = if (hasStableMiniCrop) videoCssTop else 0f
+        val cssW = when {
+            hasStableMiniCrop && videoCssW > 1f -> videoCssW
+            else -> innerW
+        }
+        val cssH = when {
+            hasStableMiniCrop && videoCssH > 1f -> videoCssH
+            else -> cssW * 9f / 16f
+        }
+        val leftPx = cssLeft * (viewW / innerW)
+        val topPx = cssTop * (viewH / innerH)
         val videoPxH = (cssH * (viewH / innerH)).coerceAtLeast(1f)
         val scale = hostH / videoPxH
         playerView.pivotX = 0f
@@ -841,7 +914,8 @@ class MainActivity : AppCompatActivity() {
         miniChrome.layoutParams = chromeLp
         Log.i(
             TAG,
-            "miniTransform scale=$scale strip=$stripW hostH=$hostH video=${cssW}x$cssH@$videoCssLeft,$videoCssTop $lastVideoDiag",
+            "miniTransform scale=$scale strip=$stripW hostH=$hostH stable=$hasStableMiniCrop " +
+                "video=${cssW}x$cssH@$cssLeft,$cssTop $lastVideoDiag",
         )
     }
 
@@ -918,9 +992,11 @@ class MainActivity : AppCompatActivity() {
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (fullscreen && landscape) {
             fullscreenReachedLandscape = true
-            holdPortraitFullscreen = false
-            // Unlock so the user can rotate back to portrait and exit FS.
-            if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR) {
+            // Sensor path stays on FULL_SENSOR. Button path keeps SENSOR_LANDSCAPE
+            // locked — unlocking here caused a ~1s portrait bounce that auto-exited.
+            if (!holdPortraitFullscreen &&
+                requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            ) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             }
         }
@@ -933,7 +1009,6 @@ class MainActivity : AppCompatActivity() {
             OrientationPolicy.shouldExitFullscreen(
                 isLandscape = landscape,
                 fullscreen = fullscreen,
-                reachedLandscape = fullscreenReachedLandscape,
                 holdPortraitFullscreen = holdPortraitFullscreen,
             ) && !isInPictureInPictureMode
         ) {
@@ -977,31 +1052,46 @@ class MainActivity : AppCompatActivity() {
         fullscreen = true
         miniPlayer = false
         if (isLandscape()) {
+            // Sensor path: allow rotate-back to portrait to exit.
             fullscreenReachedLandscape = true
             holdPortraitFullscreen = false
-        } else if (!already) {
-            // Manual FS from portrait: hold until landscape is seen so we don't bounce out.
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        } else {
+            // Button path from portrait: force + keep landscape lock so we do not
+            // unlock→sensor-portrait→auto-exit within ~1s.
             holdPortraitFullscreen = true
-            fullscreenReachedLandscape = false
+            if (!already) fullscreenReachedLandscape = false
+            if (horizontalVideo()) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
         }
         hideSystemBars()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
-        if (horizontalVideo() && !isLandscape()) {
-            // Nudge into landscape, then unlock once reached (see applyOrientation).
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else if (isLandscape()) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-        }
-        // Always tell the helper so the pull-handle / chrome class updates, even when
-        // Gecko already entered DOM fullscreen (avoid re-clicking the YT button).
+        // Tell the helper to hide the pull-handle. Only click YT FS when needed —
+        // re-clicking while already fullscreen toggles it off (sensor path bug).
+        val wantYoutube = requestYoutube && !geckoFullscreen && !fromGecko
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "enterFullscreen")
-                .put("requestYoutube", requestYoutube && !geckoFullscreen && !fromGecko)
+                .put("requestYoutube", wantYoutube)
                 .put("alreadyFullscreen", fromGecko || geckoFullscreen),
         )
+        // Sensor landscape sometimes misses the first FS click; retry once.
+        if (wantYoutube && isLandscape()) {
+            playerHost.postDelayed({
+                if (fullscreen && !geckoFullscreen && !miniPlayer) {
+                    sendHelper(
+                        playerSession,
+                        JSONObject()
+                            .put("type", "enterFullscreen")
+                            .put("requestYoutube", true)
+                            .put("alreadyFullscreen", false),
+                    )
+                }
+            }, 600L)
+        }
     }
 
     private fun exitFullscreen() {

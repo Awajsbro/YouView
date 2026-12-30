@@ -13,41 +13,23 @@ class OrientationPolicyTest {
     }
 
     @Test
-    fun portraitLeavesFullscreenAfterLandscapeWasSeen() {
+    fun sensorPortraitExitsFullscreen() {
         assertTrue(
             OrientationPolicy.shouldExitFullscreen(
                 isLandscape = false,
                 fullscreen = true,
-                reachedLandscape = true,
                 holdPortraitFullscreen = false,
-            ),
-        )
-        assertTrue(
-            OrientationPolicy.shouldExitFullscreen(
-                isLandscape = false,
-                fullscreen = true,
-                reachedLandscape = true,
-                holdPortraitFullscreen = true,
             ),
         )
     }
 
     @Test
-    fun portraitHoldKeepsManualFullscreenUntilLandscape() {
+    fun buttonPortraitFullscreenDoesNotExitViaOrientation() {
         assertFalse(
             OrientationPolicy.shouldExitFullscreen(
                 isLandscape = false,
                 fullscreen = true,
-                reachedLandscape = false,
                 holdPortraitFullscreen = true,
-            ),
-        )
-        assertTrue(
-            OrientationPolicy.shouldExitFullscreen(
-                isLandscape = false,
-                fullscreen = true,
-                reachedLandscape = false,
-                holdPortraitFullscreen = false,
             ),
         )
     }
@@ -58,8 +40,14 @@ class OrientationPolicyTest {
             OrientationPolicy.shouldExitFullscreen(
                 isLandscape = true,
                 fullscreen = true,
-                reachedLandscape = true,
                 holdPortraitFullscreen = false,
+            ),
+        )
+        assertFalse(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = true,
+                fullscreen = true,
+                holdPortraitFullscreen = true,
             ),
         )
     }

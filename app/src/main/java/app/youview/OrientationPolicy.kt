@@ -1,12 +1,12 @@
 package app.youview
 
 /**
- * Landscape while a video is open (expanded) enters fullscreen; portrait leaves it
- * once fullscreen has observed landscape (or immediately for sensor-driven FS).
- * Reverse portrait is treated as portrait.
+ * Landscape while a video is open (expanded) enters fullscreen.
  *
- * Manual YouTube-fullscreen while still in portrait may hold until the device
- * has been landscape once, so the forced rotation does not bounce straight out.
+ * Sensor-driven fullscreen (entered already in landscape) exits when the device
+ * returns to portrait. Button-driven fullscreen from portrait keeps a landscape
+ * lock ([holdPortraitFullscreen]) so orientation policy must not bounce it out —
+ * only YouTube's exit / Back leaves that mode.
  */
 object OrientationPolicy {
     fun shouldEnterFullscreen(isLandscape: Boolean, playerOpenExpanded: Boolean): Boolean =
@@ -15,11 +15,12 @@ object OrientationPolicy {
     fun shouldExitFullscreen(
         isLandscape: Boolean,
         fullscreen: Boolean,
-        reachedLandscape: Boolean,
         holdPortraitFullscreen: Boolean,
     ): Boolean {
         if (!fullscreen || isLandscape) return false
-        if (holdPortraitFullscreen && !reachedLandscape) return false
+        // Button/forced-landscape path: stay until user/YT exits.
+        if (holdPortraitFullscreen) return false
+        // Sensor path: portrait means leave immersive.
         return true
     }
 }
