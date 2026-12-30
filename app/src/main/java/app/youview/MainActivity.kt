@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.util.Rational
 import android.view.MotionEvent
 import android.view.View
@@ -18,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -71,6 +73,10 @@ class MainActivity : AppCompatActivity() {
     private var helperPort: WebExtension.Port? = null
     private var dragStartY = 0f
     private var dragArmed = false
+    /** Last non-watch URL shown in the browse session (for SPA divert restore). */
+    private var lastBrowseUrl: String = UrlPolicy.tabUrl(HomeTab.HOME)
+    private var divertingWatchFromBrowse = false
+    private var rootInsetsApplied = false
 
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -92,9 +98,31 @@ class MainActivity : AppCompatActivity() {
         }
         requestNotificationPermission()
         updateChecker.check(false)
+        setupWindowInsets()
         applyOrientation(resources.configuration)
         // After the first frame so a prior crash dialog does not race session setup.
         window.decorView.post { CrashReport.promptIfPresent(this) }
+    }
+
+    /**
+     * Android 15+ draws edge-to-edge by default. Pad the root with system bar
+     * insets outside immersive fullscreen so the YouTube header no longer sits
+     * under the clock / status icons.
+     */
+    private fun setupWindowInsets() {
+        val root = findViewById<View>(R.id.root)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
+            val bars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            if (fullscreen) {
+                view.setPadding(0, 0, 0, 0)
+            } else {
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
+            rootInsetsApplied = true
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private var browseSessionNeedsHome = true
@@ -195,7 +223,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     return GeckoResult.deny()
                 }
-                if (browsing && UrlPolicy.isWatchUrl(uri) && !request.isDirectNavigation) {
+                // v16 bug: feed taps often arrive as isDirectNavigation=true or as
+                // SPA LocationChange only. Always divert watch URLs out of browse.
+                if (browsing && UrlPolicy.isWatchUrl(uri)) {
+                    Log.i(TAG, "onLoadRequest watch divert direct=${request.isDirectNavigation} uri=$uri")
                     runOnUiThread { openPlayer(uri) }
                     return GeckoResult.deny()
                 }
@@ -228,9 +259,19 @@ class MainActivity : AppCompatActivity() {
                 perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean,
             ) {
+                if (session == browseSession) {
+                    handleBrowseLocation(url)
+                    return
+                }
                 if (session == playerSession && UrlPolicy.isWatchUrl(url)) {
-                    currentVideoId = UrlPolicy.videoId(url)
-                    currentVideoId?.let { queueStore.setCurrentById(it) }
+                    val id = UrlPolicy.videoId(url)
+                    currentVideoId = id
+                    if (!id.isNullOrBlank()) {
+                        queueStore.ensureNowPlaying(
+                            QueueItem(id, currentTitle.ifBlank { id }, url ?: UrlPolicy.watchUrl(id)),
+                        )
+                        refreshQueue()
+                    }
                 }
             }
         }
@@ -303,7 +344,6 @@ class MainActivity : AppCompatActivity() {
             if (playerOpen && !miniPlayer && item.itemId != R.id.tab_queue) collapsePlayer()
             true
         }
-        findViewById<View>(R.id.btnAddQueue).setOnClickListener { addCurrentToQueue() }
         findViewById<View>(R.id.btnOpenQueue).setOnClickListener {
             queuePanel.visibility = View.VISIBLE
             refreshQueue()
@@ -390,20 +430,63 @@ class MainActivity : AppCompatActivity() {
         queueEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
     }
 
+    private fun handleBrowseLocation(url: String?) {
+        if (url.isNullOrBlank()) return
+        if (divertingWatchFromBrowse) {
+            if (!UrlPolicy.isWatchUrl(url) && UrlPolicy.isAllowed(url)) {
+                lastBrowseUrl = url
+                divertingWatchFromBrowse = false
+                Log.i(TAG, "Browse restored after watch divert: $url")
+            }
+            return
+        }
+        if (UrlPolicy.isWatchUrl(url)) {
+            // SPA navigations skip onLoadRequest; catch them here and keep browse
+            // on the previous feed/search/history page for mini-player restore.
+            Log.i(TAG, "onLocationChange watch divert uri=$url lastBrowse=$lastBrowseUrl")
+            divertingWatchFromBrowse = true
+            openPlayer(url)
+            if (browseCanGoBack) {
+                browseSession.goBack()
+            } else {
+                browseSession.loadUri(lastBrowseUrl)
+            }
+            return
+        }
+        if (UrlPolicy.isAllowed(url) && !url.startsWith("about:")) {
+            lastBrowseUrl = url
+        }
+    }
+
     private fun handleHelperMessage(session: GeckoSession, message: Any) {
         val json = message as? JSONObject ?: return
         val type = json.optString("type")
         // Feed/search pages run in browseSession and may emit queue / collapse hooks.
         val fromBrowse = session != playerSession
-        if (fromBrowse && type !in setOf("videoChanged", "addToQueue", "collapse")) return
+        if (fromBrowse && type !in setOf("videoChanged", "addToQueue", "collapse", "openWatch")) return
         when (type) {
-            "collapse" -> requestCollapsePlayer()
+            "collapse" -> {
+                Log.i(TAG, "helper collapse playerOpen=$playerOpen mini=$miniPlayer fs=$fullscreen")
+                requestCollapsePlayer()
+            }
+            "openWatch" -> {
+                val url = json.optString("url")
+                if (UrlPolicy.isWatchUrl(url)) {
+                    Log.i(TAG, "helper openWatch $url")
+                    openPlayer(url)
+                }
+            }
             "addToQueue" -> {
                 val id = json.optString("videoId")
                 if (id.isBlank()) return
+                // Never queue-add the video that is already now playing.
+                if (id == currentVideoId || id == queueStore.nowPlaying()?.videoId) {
+                    Toast.makeText(this, R.string.queue_already, Toast.LENGTH_SHORT).show()
+                    return
+                }
                 val title = json.optString("title").ifBlank { id }
                 val url = json.optString("url").ifBlank { UrlPolicy.watchUrl(id) }
-                val added = queueStore.add(QueueItem(id, title, url))
+                val added = queueStore.addAfterCurrent(QueueItem(id, title, url))
                 Toast.makeText(
                     this,
                     if (added) R.string.queue_added else R.string.queue_already,
@@ -413,8 +496,15 @@ class MainActivity : AppCompatActivity() {
             }
             "ended" -> playNextFromQueue()
             "videoChanged", "videoState" -> {
+                if (fromBrowse) return
                 val id = json.optString("videoId")
-                if (id.isNotBlank()) currentVideoId = id
+                if (id.isNotBlank()) {
+                    currentVideoId = id
+                    queueStore.ensureNowPlaying(
+                        QueueItem(id, json.optString("title").ifBlank { currentTitle.ifBlank { id } }, UrlPolicy.watchUrl(id)),
+                    )
+                    refreshQueue()
+                }
                 val title = json.optString("title")
                 if (title.isNotBlank()) {
                     currentTitle = title
@@ -442,7 +532,15 @@ class MainActivity : AppCompatActivity() {
         if (!UrlPolicy.isAllowed(url)) return
         playerOpen = true
         miniPlayer = false
-        currentVideoId = UrlPolicy.videoId(url)
+        val id = UrlPolicy.videoId(url)
+        currentVideoId = id
+        if (!id.isNullOrBlank()) {
+            queueStore.ensureNowPlaying(
+                QueueItem(id, currentTitle.ifBlank { id }, url),
+            )
+            refreshQueue()
+        }
+        Log.i(TAG, "openPlayer id=$id url=$url")
         playerSession.loadUri(url)
         playerSession.setActive(true)
         applyPlayerLayout()
@@ -531,13 +629,6 @@ class MainActivity : AppCompatActivity() {
             params.bottomToBottom = ConstraintLayout.LayoutParams.UNSET
         }
         playerHost.layoutParams = params
-    }
-
-    private fun addCurrentToQueue() {
-        val id = currentVideoId ?: return
-        val added = queueStore.add(QueueItem(id, currentTitle.ifBlank { id }, UrlPolicy.watchUrl(id)))
-        Toast.makeText(this, if (added) R.string.queue_added else R.string.queue_already, Toast.LENGTH_SHORT).show()
-        refreshQueue()
     }
 
     fun playNextFromQueue() {
@@ -629,10 +720,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterFullscreen() {
         if (!playerOpen) return
+        Log.i(TAG, "enterFullscreen")
         fullscreen = true
         miniPlayer = false
         hideSystemBars()
         applyPlayerLayout()
+        findViewById<View>(R.id.root).requestApplyInsets()
         // Prefer the privileged helper path (CSS fill + fullscreen button / requestFullscreen).
         sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "fullscreen"))
         sendHelper(playerSession, JSONObject().put("type", "enterFullscreen"))
@@ -640,10 +733,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun exitFullscreen() {
         val wasFullscreen = fullscreen
+        Log.i(TAG, "exitFullscreen was=$wasFullscreen")
         fullscreen = false
         showSystemBars()
         try { playerSession.exitFullScreen() } catch (_: Exception) {}
         applyPlayerLayout()
+        findViewById<View>(R.id.root).requestApplyInsets()
         if (wasFullscreen || playerOpen) {
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
             sendHelper(playerSession, JSONObject().put("type", "exitFullscreen"))
@@ -711,6 +806,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val TAG = "YouViewNav"
         var instance: MainActivity? = null
     }
 }

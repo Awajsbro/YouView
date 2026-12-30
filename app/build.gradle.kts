@@ -35,8 +35,23 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${updateManifestUrl.replace("\"", "\\\"")}\"")
-        ndk {
-            abiFilters += listOf("arm64-v8a")
+    }
+
+    flavorDimensions += "cpu"
+    productFlavors {
+        create("arm64") {
+            dimension = "cpu"
+            ndk {
+                abiFilters.clear()
+                abiFilters += "arm64-v8a"
+            }
+        }
+        create("x86_64") {
+            dimension = "cpu"
+            ndk {
+                abiFilters.clear()
+                abiFilters += "x86_64"
+            }
         }
     }
 
@@ -109,7 +124,14 @@ fun missingReleaseSigning(): List<String> {
 }
 
 tasks.configureEach {
-    if (name == "assembleRelease" || name == "packageRelease" || name == "bundleRelease") {
+    if (
+        name == "assembleRelease" ||
+        name == "assembleArm64Release" ||
+        name == "packageRelease" ||
+        name == "packageArm64Release" ||
+        name == "bundleRelease" ||
+        name == "bundleArm64Release"
+    ) {
         doFirst {
             val missing = missingReleaseSigning()
             if (missing.isNotEmpty()) {
@@ -138,7 +160,8 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.media:media:1.7.0")
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
-    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:162.0.20261218144139")
+    add("arm64Implementation", "org.mozilla.geckoview:geckoview-arm64-v8a:162.0.20261218144139")
+    add("x86_64Implementation", "org.mozilla.geckoview:geckoview-x86_64:162.0.20261218144139")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

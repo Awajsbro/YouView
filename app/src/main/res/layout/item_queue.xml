@@ -8,9 +8,10 @@
 
     <TextView
         android:id="@+id/queueIndex"
-        android:layout_width="28dp"
+        android:layout_width="48dp"
         android:layout_height="wrap_content"
-        android:textColor="@color/yt_muted" />
+        android:textColor="@color/yt_muted"
+        android:textSize="12sp" />
 
     <TextView
         android:id="@+id/queueTitle"
@@ -19,7 +20,8 @@
         android:layout_weight="1"
         android:ellipsize="end"
         android:maxLines="2"
-        android:textColor="@color/yt_text" />
+        android:textColor="@color/yt_text"
+        android:textSize="15sp" />
 
     <ImageButton
         android:id="@+id/queueRemove"
@@ -27,5 +29,5 @@
         android:layout_height="40dp"
         android:background="?attr/selectableItemBackgroundBorderless"
         android:contentDescription="@string/queue_removed"
-        android:src="@android:drawable/ic_menu_delete" />
+        android:src="@android:drawable/ic_menu_close_clear_cancel" />
 </LinearLayout>

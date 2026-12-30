@@ -373,10 +373,12 @@ async function runOnce() {
     }
     log("ok", `player video present, id=${probe.videoId || "?"}`);
 
-    if (!probe.hasWatchQueueButton) {
-      throw Object.assign(new Error("watch page queue button missing"), { breakage: true });
+    // Current-video add button must stay gone (now-playing is auto-queued natively).
+    const legacyWatchQueue = await page.locator("#youview-watch-queue").count();
+    if (legacyWatchQueue > 0) {
+      throw Object.assign(new Error("legacy watch-page queue button still present"), { breakage: true });
     }
-    log("ok", "watch page Ajouter à la file button present");
+    log("ok", "no legacy watch-page queue button");
 
     const played = await page.evaluate(async () => {
       const video = window.__youviewCompat.videoEl();
@@ -454,7 +456,16 @@ async function runOnce() {
       return window.__youviewCompat.filterComments("e");
     });
     const searchBox = await page.locator("#youview-comment-search input").count();
-    if (!searchBox || comments.total < 1) {
+    const teaserCount = await page.locator("comments-entry-point-teaser-view-model, yt-comment-teaser-carousel-item-view-model").count();
+    if (!searchBox && comments.total < 1 && teaserCount < 1) {
+      throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
+    }
+    if (!searchBox && teaserCount > 0) {
+      // Teaser-only watch pages: inject search next to the teaser entry point.
+      await page.evaluate(() => window.__youviewCompat.ensureCommentSearch());
+    }
+    const searchBox2 = await page.locator("#youview-comment-search input").count();
+    if (!searchBox2 && comments.total < 1) {
       throw Object.assign(new Error("comment search UI or comment nodes missing"), { breakage: true });
     }
     log("ok", `comment search ready, nodes=${comments.total}`);

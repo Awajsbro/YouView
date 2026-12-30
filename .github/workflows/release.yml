@@ -40,7 +40,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest
+        run: ./gradlew :app:testArm64DebugUnitTest
 
   healthcheck:
     runs-on: ubuntu-latest
@@ -121,7 +121,9 @@ jobs:
           TAG: ${{ steps.version.outputs.TAG }}
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/youview-arm64-release.apk
+          APK="app/build/outputs/apk/arm64/release/app-arm64-release.apk"
+          if [ ! -f "$APK" ]; then APK="app/build/outputs/apk/release/app-arm64-release.apk"; fi
+          cp "$APK" dist/youview-arm64-release.apk
           SHA256="$(sha256sum dist/youview-arm64-release.apk | awk '{print $1}')"
           cat > dist/update-manifest.json <<EOF
           {

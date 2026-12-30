@@ -163,7 +163,20 @@
   function cardFromNode(node) {
     if (!node || !node.closest) return null;
     const sel = (selectors && selectors.videoCard) || "ytm-video-with-context-renderer";
-    try { return node.closest(sel); } catch (_) { return null; }
+    try {
+      const direct = node.closest(sel);
+      if (direct) return direct;
+    } catch (_) {}
+    // Logged-in lockups sometimes nest the menu outside the media-item; walk up
+    // until we find a container that holds a watch link.
+    let cur = node.parentElement;
+    for (let i = 0; i < 8 && cur; i++) {
+      if (cur.querySelector && cur.querySelector("a[href*='/watch'], a[href*='/shorts/']")) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
   }
 
   function videoInfoFromCard(card) {
@@ -173,7 +186,7 @@
     const id = videoIdFromHref(href);
     if (!id) return null;
     const titleNode = card.querySelector(
-      ".media-item-headline, h3, h4, .yt-core-attributed-string, .video-title, .ytLockupViewModelHostMetadataTitle",
+      ".media-item-headline, h3, h4, .yt-core-attributed-string, .video-title, .ytLockupViewModelHostMetadataTitle, .yt-lockup-metadata-view-model-wiz__title",
     );
     const title = ((titleNode && titleNode.textContent) || id).trim().replace(/\s+/g, " ");
     return {
@@ -264,11 +277,14 @@
 
   document.addEventListener("click", (event) => {
     const btn = event.target && event.target.closest && event.target.closest(
-      (selectors && selectors.menuButton) || "button[aria-label*=\"Menu\"]",
+      (selectors && selectors.menuButton) || "button[aria-label*=\"Menu\"], button[aria-label*=\"Autres\"]",
     );
     if (!btn) return;
     const card = cardFromNode(btn);
     lastMenuVideo = videoInfoFromCard(card);
+    // Retry injection shortly after YouTube paints the bottom sheet.
+    setTimeout(() => ensureMenuQueueItem(), 120);
+    setTimeout(() => ensureMenuQueueItem(), 400);
   }, true);
 
   function commentNodes() {
@@ -380,35 +396,10 @@
   }
 
   function ensureWatchQueueButton() {
-    const id = videoIdFromLocation();
-    if (!id || uiMode === "mini" || uiMode === "pip") {
-      const existing = document.getElementById("youview-watch-queue");
-      if (existing) existing.remove();
-      return false;
-    }
-    if (document.getElementById("youview-watch-queue")) return true;
-    const btn = document.createElement("button");
-    btn.id = "youview-watch-queue";
-    btn.type = "button";
-    btn.textContent = "Ajouter à la file";
-    btn.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const payload = queuePayload({
-        videoId: id,
-        title: currentTitle(),
-        url: location.href,
-      });
-      if (payload) send(payload);
-    });
-    const anchor = firstMatch(selectors && selectors.watchActions) || firstMatch(selectors && selectors.player);
-    if (anchor && anchor.parentNode) {
-      if (anchor.nextSibling) anchor.parentNode.insertBefore(btn, anchor.nextSibling);
-      else anchor.parentNode.appendChild(btn);
-    } else if (document.body) {
-      document.body.insertBefore(btn, document.body.firstChild);
-    }
-    return true;
+    // Current-video "add to queue" UI removed: now-playing is auto-queued.
+    const existing = document.getElementById("youview-watch-queue");
+    if (existing) existing.remove();
+    return false;
   }
 
   function findOpenMenuHost() {
@@ -422,36 +413,51 @@
     return visible.parentElement || visible.closest(".ytSpecBottomSheetLayoutHost, bottom-sheet-container, [role='dialog']");
   }
 
-  function ensureMenuQueueItem() {
-    const host = findOpenMenuHost();
-    if (!host) return false;
-    if (document.getElementById("youview-menu-queue")) return true;
-    const info = lastMenuVideo || (videoIdFromLocation() ? {
-      videoId: videoIdFromLocation(),
-      title: currentTitle(),
-      url: location.href,
-    } : null);
-    if (!info || !info.videoId) return false;
+  function menuItemLooksLikeYouTube(sample) {
+    return !!(sample && sample.tagName && /YTM-MENU|YT-LIST-ITEM|MENU-ITEM/i.test(sample.tagName));
+  }
 
-    const item = document.createElement("button");
+  function buildQueueMenuItem(info, sample) {
+    const item = document.createElement(menuItemLooksLikeYouTube(sample) ? sample.tagName.toLowerCase() : "button");
     item.id = "youview-menu-queue";
-    item.type = "button";
-    item.textContent = "Ajouter à la file";
+    item.setAttribute("role", "menuitem");
+    item.className = (sample && sample.className) || "youview-menu-queue-item";
+    item.innerHTML =
+      '<div class="youview-menu-queue-row">' +
+      '<span class="youview-menu-queue-icon" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" width="24" height="24">' +
+      '<path fill="currentColor" d="M3 6h14v2H3V6zm0 5h14v2H3v-2zm0 5h10v2H3v-2zm14 0v-4h-2v2h-2v2h2v2h2v-2h2v-2h-2z"/>' +
+      "</svg></span>" +
+      '<span class="youview-menu-queue-label">Ajouter à la file</span>' +
+      "</div>";
     item.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       const payload = queuePayload(info);
       if (payload) send(payload);
-      // Close the sheet if possible.
       const scrim = document.querySelector("ytw-scrim, .ytWebScrimHost");
       if (scrim) {
         try { scrim.click(); } catch (_) {}
       }
     });
+    return item;
+  }
 
-    const firstItem = host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item");
-    if (firstItem && firstItem.parentNode) {
-      firstItem.parentNode.insertBefore(item, firstItem);
+  function ensureMenuQueueItem() {
+    const existing = document.getElementById("youview-menu-queue");
+    if (existing) existing.remove();
+    const host = findOpenMenuHost();
+    if (!host) return false;
+    const info = lastMenuVideo;
+    if (!info || !info.videoId) return false;
+    // Do not offer "add to queue" for the video that is already playing.
+    const playingId = videoIdFromLocation();
+    if (playingId && info.videoId === playingId) return false;
+
+    const sample = host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item");
+    const item = buildQueueMenuItem(info, sample);
+    if (sample && sample.parentNode) {
+      sample.parentNode.insertBefore(item, sample);
     } else {
       host.insertBefore(item, host.firstChild);
     }
@@ -504,7 +510,7 @@
       exitPlayerFullscreen();
     }
     ensurePullHandle();
-    ensureWatchQueueButton();
+    ensureWatchQueueButton(); // removes legacy injected button if present
   }
 
   function handleMessage(message) {
@@ -575,7 +581,6 @@
     openComments,
     ensureCommentSearch,
     filterComments,
-    ensureWatchQueueButton,
     ensureMenuQueueItem,
     hidePivotBar,
     requestPlayerFullscreen,
@@ -596,7 +601,6 @@
           if (!node) return true;
           return getComputedStyle(node).display === "none";
         })(),
-        hasWatchQueueButton: !!document.getElementById("youview-watch-queue"),
         hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
         hasPullHandle: !!document.getElementById("youview-pull-handle"),
         commentCount: commentNodes().length,

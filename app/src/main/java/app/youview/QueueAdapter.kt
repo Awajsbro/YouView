@@ -30,9 +30,14 @@ class QueueAdapter(
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val item = items[position]
-        holder.index.text = (position + 1).toString()
+        val playing = position == 0
+        holder.index.text = if (playing) {
+            holder.itemView.context.getString(R.string.queue_now_playing)
+        } else {
+            (position + 1).toString()
+        }
         holder.title.text = item.title.ifBlank { item.videoId }
-        holder.title.alpha = if (position == currentIndex) 1f else 0.8f
+        holder.title.alpha = if (playing) 1f else 0.85f
         holder.itemView.setOnClickListener { onPlay(holder.bindingAdapterPosition) }
         holder.remove.setOnClickListener { onRemove(holder.bindingAdapterPosition) }
     }

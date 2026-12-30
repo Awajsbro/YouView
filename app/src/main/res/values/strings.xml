@@ -8,12 +8,13 @@
     <string name="tab_library">Vous</string>
     <string name="tab_queue">File</string>
     <string name="mini_close">Fermer</string>
-    <string name="player_add_queue">Ajouter à la file</string>
     <string name="player_open_queue">File de lecture</string>
     <string name="player_search_comments">Commentaires</string>
     <string name="player_pull_down">Glisser vers le bas pour réduire le lecteur</string>
     <string name="queue_title">File de lecture</string>
-    <string name="queue_empty">Aucune vidéo dans la file. Ouvrez une vidéo puis touchez « Ajouter à la file ».</string>
+    <string name="queue_now_playing">En cours</string>
+    <string name="queue_empty">Aucune vidéo dans la file. Ouvrez une vidéo, ou ajoutez-en depuis le menu ⋮ d’une autre vidéo.</string>
+    <string name="queue_add_label">Ajouter à la file</string>
     <string name="queue_clear">Vider</string>
     <string name="queue_added">Vidéo ajoutée à la file</string>
     <string name="queue_already">Cette vidéo est déjà dans la file</string>
