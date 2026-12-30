@@ -3,11 +3,11 @@
 # applicationId gets the .debug suffix; ENABLE_TEST_HOOKS is on via version name.
 #
 # Usage:
-#   ./scripts/build-test-apk.sh           # x86_64 debug (emulator)
-#   ./scripts/build-test-apk.sh arm64     # arm64 debug (device)
+#   ./scripts/build-test-apk.sh           # arm64 debug (default; device / arm64 emulator)
+#   ./scripts/build-test-apk.sh x86_64    # x86_64 debug (CI emulator-smoke)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FLAVOR="${1:-x86_64}"
+FLAVOR="${1:-arm64}"
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
 
 case "$FLAVOR" in
@@ -27,7 +27,7 @@ esac
 
 # Force test hooks on even if version.properties is plain semver.
 export YOUVIEW_VERSION_NAME="${YOUVIEW_VERSION_NAME:-1.0.0-test}"
-export YOUVIEW_VERSION_CODE="${YOUVIEW_VERSION_CODE:-99}"
+export YOUVIEW_VERSION_CODE="${YOUVIEW_VERSION_CODE:-100000}"
 
 cd "$ROOT"
 ./gradlew "$TASK"

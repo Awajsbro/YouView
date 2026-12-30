@@ -50,8 +50,8 @@ En local, `version.properties` fournit `VERSION_CODE`. En CI, le workflow de rel
 Aucun secret de release n’est requis. L’APK est signé avec la clé debug Android, `applicationId` = `io.github.awajsbro.youview.debug`, hooks de test activés :
 
 ```bash
-./scripts/build-test-apk.sh           # x86_64 (émulateur)
-./scripts/build-test-apk.sh arm64     # appareil
+./scripts/build-test-apk.sh           # arm64 (défaut ; appareil / émulateur arm64)
+./scripts/build-test-apk.sh x86_64    # x86_64 (CI emulator-smoke)
 ```
 
 Voir aussi `AGENTS.md` pour les agents / CI.

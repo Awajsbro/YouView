@@ -45,7 +45,8 @@ fi
 
 mask_value "$YOUVIEW_SIGNING_BUNDLE"
 
-BUNDLE="$YOUVIEW_SIGNING_BUNDLE"
+# Strip all whitespace so a pasted trailing newline/space still parses.
+BUNDLE="$(printf '%s' "$YOUVIEW_SIGNING_BUNDLE" | tr -d '[:space:]')"
 PASSWORD="${BUNDLE%%:*}"
 B64="${BUNDLE#*:}"
 

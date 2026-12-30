@@ -26,11 +26,11 @@ if [[ ! "$EXPECTED" =~ ^[0-9A-F]{64}$ ]]; then
   exit 1
 fi
 
-# keytool prints "SHA256: AB:CD:..."
+# keytool prints "SHA256: AB:CD:..." — pass the password via env, not argv.
 ACTUAL_RAW="$(
   keytool -list -v \
     -keystore "$YOUVIEW_KEYSTORE" \
-    -storepass "$YOUVIEW_STORE_PASSWORD" \
+    -storepass:env YOUVIEW_STORE_PASSWORD \
     -alias "$YOUVIEW_KEY_ALIAS" 2>/dev/null \
     | grep -E '^\s*SHA256:' | head -n 1 | awk '{print $2}'
 )"

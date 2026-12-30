@@ -44,6 +44,13 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Build arm64 debug test APK
+        run: |
+          chmod +x ./scripts/build-test-apk.sh
+          ./scripts/build-test-apk.sh arm64
+          test -f app/build/outputs/apk/arm64/debug/app-arm64-debug.apk \
+            || find app/build/outputs/apk/arm64 -name '*.apk'
+
       - name: Build x86_64 debug test APK
         run: |
           chmod +x ./scripts/build-test-apk.sh
@@ -70,10 +77,22 @@ jobs:
             fi
             printf '%s\n' "$match"
           }
+          ARM64_APK="$(find_apk arm64 debug)"
           X86_APK="$(find_apk x86_64 debug)"
+          cp "$ARM64_APK" dist/youview-arm64-debug.apk
           cp "$X86_APK" dist/youview-x86_64-debug.apk
           ls -l dist
           sha256sum dist/*.apk | tee dist/SHA256SUMS
+
+      - name: Upload arm64 debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: youview-arm64-debug
+          path: |
+            dist/youview-arm64-debug.apk
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Upload x86_64 debug APK
         uses: actions/upload-artifact@v4

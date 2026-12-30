@@ -1,9 +1,14 @@
 name: Verify signing secret
 
-# Manual check that YOUVIEW_SIGNING_BUNDLE decodes and matches release-cert-sha256.txt.
+# Check that YOUVIEW_SIGNING_BUNDLE decodes and matches release-cert-sha256.txt.
 # Does not build or publish an APK.
+# workflow_dispatch is only available after this file exists on the default branch;
+# also run on pushes to the signing PR branch so the secret can be validated pre-merge.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - cursor/replace-release-signing-38db
 
 permissions:
   contents: read

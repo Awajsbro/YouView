@@ -17,19 +17,18 @@ class ApkInstallGuardTest {
     }
 
     @Test
-    fun fingerprintsMatchRequiresSharedCert() {
-        val installed = listOf(
-            "5A:2E:50:4D:03:32:EF:DA:94:2A:1D:46:1B:41:C9:94:37:B8:BF:AD:DD:EC:75:F2:1F:E6:B4:FB:4C:1D:FE:0D",
-        )
-        val matching = listOf(
-            "5a2e504d0332efda942a1d461b41c99437b8bfadddec75f21fe6b4fb4c1dfe0d",
-        )
-        val other = listOf(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        )
-        assertTrue(ApkInstallGuard.fingerprintsMatch(installed, matching))
-        assertFalse(ApkInstallGuard.fingerprintsMatch(installed, other))
-        assertFalse(ApkInstallGuard.fingerprintsMatch(emptyList(), matching))
+    fun fingerprintsMatchRequiresEqualSignerSets() {
+        val certA =
+            "5A:2E:50:4D:03:32:EF:DA:94:2A:1D:46:1B:41:C9:94:37:B8:BF:AD:DD:EC:75:F2:1F:E6:B4:FB:4C:1D:FE:0D"
+        val certANorm =
+            "5a2e504d0332efda942a1d461b41c99437b8bfadddec75f21fe6b4fb4c1dfe0d"
+        val certB =
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        assertTrue(ApkInstallGuard.fingerprintsMatch(listOf(certA), listOf(certANorm)))
+        // Overlap with an extra history cert must not count as a match.
+        assertFalse(ApkInstallGuard.fingerprintsMatch(listOf(certA, certB), listOf(certA)))
+        assertFalse(ApkInstallGuard.fingerprintsMatch(listOf(certA), listOf(certB)))
+        assertFalse(ApkInstallGuard.fingerprintsMatch(emptyList(), listOf(certANorm)))
     }
 
     @Test
