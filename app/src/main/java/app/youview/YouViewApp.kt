@@ -34,6 +34,7 @@ class YouViewApp : Application() {
         // Safe in every process: only installs an uncaught-exception hook.
         CrashReport.install(this)
         ThumbnailLoader.init(this)
+        LocaleHelper.apply(YouViewPrefs(this).uiLanguage)
         instance = this
 
         // Child Gecko processes (:gpu, :tab, crash helper, …) also get this

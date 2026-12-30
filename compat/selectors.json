@@ -43,5 +43,6 @@
     "#captcha-form",
     "iframe[src*='recaptcha']",
     "iframe[src*='sorry']"
-  ]
+  ],
+  "accountAvatar": "ytm-pivot-bar-item-renderer img, ytm-pivot-bar-renderer img, button[aria-label*='Account'] img, button[aria-label*='Compte'] img, button[aria-label*='account'] img, ytm-topbar-menu-button-renderer img, #avatar-btn img, img.ytm-profile-icon, yt-img-shadow#avatar img"
 }

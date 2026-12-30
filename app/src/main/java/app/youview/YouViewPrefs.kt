@@ -47,6 +47,14 @@ class YouViewPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_REVERSE_PORTRAIT, true)
         set(value) = prefs.edit().putBoolean(KEY_REVERSE_PORTRAIT, value).apply()
 
+    /**
+     * Native UI language: [LocaleHelper.AUTO] follows the system, otherwise a
+     * BCP-47 tag such as "fr" or "pt-BR".
+     */
+    var uiLanguage: String
+        get() = prefs.getString(KEY_UI_LANGUAGE, LocaleHelper.AUTO) ?: LocaleHelper.AUTO
+        set(value) = prefs.edit().putString(KEY_UI_LANGUAGE, value).apply()
+
     fun toHelperPayload(): JSONObject =
         JSONObject()
             .put("type", "prefs")
@@ -58,6 +66,7 @@ class YouViewPrefs(context: Context) {
             .put("tabShortsVisible", tabShortsVisible)
             .put("tabSubscriptionsVisible", tabSubscriptionsVisible)
             .put("tabQueueVisible", tabQueueVisible)
+            .put("uiLanguage", uiLanguage)
 
     companion object {
         const val PREFS_NAME = "youview_prefs"
@@ -69,6 +78,7 @@ class YouViewPrefs(context: Context) {
         const val KEY_AUTO_FS = "auto_fs_landscape"
         const val KEY_HIDE_SHORTS = "hide_shorts_shelves"
         const val KEY_REVERSE_PORTRAIT = "reverse_portrait"
+        const val KEY_UI_LANGUAGE = "ui_language"
 
         /** Historical v39 defaults (also used by unit tests). */
         data class Defaults(
@@ -80,6 +90,7 @@ class YouViewPrefs(context: Context) {
             val autoFullscreenLandscape: Boolean = true,
             val hideShortsShelves: Boolean = false,
             val reversePortrait: Boolean = true,
+            val uiLanguage: String = LocaleHelper.AUTO,
         )
 
         val DEFAULTS = Defaults()

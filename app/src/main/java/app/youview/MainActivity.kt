@@ -15,6 +15,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.graphics.drawable.Drawable
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.TextView
@@ -23,6 +24,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
+import androidx.core.view.MenuItemCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -56,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var queueAdapter: QueueAdapter
     private lateinit var updateChecker: UpdateChecker
     private lateinit var prefs: YouViewPrefs
+    private lateinit var avatarStore: AccountAvatarStore
     private var queueDragActive = false
     private var queueItemTouchHelper: ItemTouchHelper? = null
 
@@ -155,12 +158,15 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         bindViews()
         prefs = YouViewPrefs(this)
+        LocaleHelper.apply(prefs.uiLanguage)
+        avatarStore = AccountAvatarStore(this)
         queueStore = QueueStore(File(filesDir, "queue.json"))
         updateChecker = UpdateChecker(this)
         ThumbnailLoader.prefetch(queueStore.snapshot().map { it.videoId })
         setupQueue()
         setupSessions()
         setupUi()
+        applyCachedLibraryAvatar()
         applyTabVisibility(selectFirstVisible = savedInstanceState == null)
         applySensorOrientationPolicy()
         handleIncoming(intent)
@@ -771,6 +777,7 @@ class MainActivity : AppCompatActivity() {
                 "browseScrollRestore",
                 "openYouViewSettings",
                 "helperReady",
+                "accountAvatar",
             )
         ) {
             return
@@ -781,6 +788,19 @@ class MainActivity : AppCompatActivity() {
                 openYouViewSettings()
             }
             "helperReady" -> pushPrefsToHelper()
+            "accountAvatar" -> {
+                val url = json.optString("url")
+                val signedIn = json.optBoolean("signedIn", url.isNotBlank())
+                Log.i(TAG, "accountAvatar signedIn=$signedIn url=${url.take(80)}")
+                if (!signedIn || url.isBlank()) {
+                    avatarStore.clear()
+                    applyLibraryAvatar(avatarStore.defaultIcon(), tinted = true)
+                } else {
+                    avatarStore.update(url) { drawable ->
+                        applyLibraryAvatar(drawable, tinted = false)
+                    }
+                }
+            }
             "collapse" -> {
                 Log.i(TAG, "helper collapse playerOpen=$playerOpen mini=$miniPlayer fs=$fullscreen")
                 requestCollapsePlayer()
@@ -1969,6 +1989,29 @@ class MainActivity : AppCompatActivity() {
                 bottomBar.selectedItemId = firstId
             }
         }
+    }
+
+    private fun applyCachedLibraryAvatar() {
+        if (!::avatarStore.isInitialized || !::bottomBar.isInitialized) return
+        val bmp = avatarStore.loadCachedBitmap()
+        if (bmp != null) {
+            val size = (24f * resources.displayMetrics.density).toInt().coerceAtLeast(48)
+            applyLibraryAvatar(avatarStore.circularDrawable(bmp, size), tinted = false)
+        } else {
+            applyLibraryAvatar(avatarStore.defaultIcon(), tinted = true)
+        }
+    }
+
+    private fun applyLibraryAvatar(drawable: Drawable, tinted: Boolean) {
+        if (!::bottomBar.isInitialized) return
+        val item = bottomBar.menu.findItem(R.id.tab_library) ?: return
+        item.icon = drawable
+        // Avatar bitmaps must not be recolored by the nav tint; the default
+        // silhouette still uses the shared itemIconTintList.
+        MenuItemCompat.setIconTintList(
+            item,
+            if (tinted) bottomBar.itemIconTintList else null,
+        )
     }
 
     private fun isLandscape(): Boolean =

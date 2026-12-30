@@ -20,13 +20,14 @@ ytm-app {
   margin-bottom: 0 !important;
 }
 
+/* Inline styles from sampleMenuStyle win for light/dark; these are fallbacks. */
 #youview-comment-search {
   display: flex;
   gap: 8px;
   align-items: center;
   margin: 8px 12px 4px;
   padding: 8px 10px;
-  background: #212121;
+  background: rgba(128, 128, 128, 0.14);
   border-radius: 18px;
 }
 #youview-comment-search input {
@@ -34,11 +35,13 @@ ytm-app {
   border: 0;
   outline: none;
   background: transparent;
-  color: #f1f1f1;
+  color: inherit;
+  font: inherit;
   font-size: 14px;
 }
 #youview-comment-search span {
-  color: #aaa;
+  color: inherit;
+  opacity: 0.7;
   font-size: 12px;
   white-space: nowrap;
 }

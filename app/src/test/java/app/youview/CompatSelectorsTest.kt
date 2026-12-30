@@ -24,6 +24,7 @@ class CompatSelectorsTest {
             "player",
             "homeVideoLinks",
             "miniHide",
+            "accountAvatar",
         )
         required.forEach { key ->
             val value = json.optString(key)

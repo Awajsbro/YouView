@@ -163,6 +163,39 @@
                 android:paddingHorizontal="16dp"
                 android:paddingTop="8dp"
                 android:paddingBottom="4dp"
+                android:text="@string/settings_section_language"
+                android:textColor="@color/yt_muted"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingHorizontal="16dp"
+                android:paddingTop="4dp"
+                android:text="@string/settings_language"
+                android:textColor="@color/yt_text"
+                android:textSize="15sp" />
+
+            <Spinner
+                android:id="@+id/spinnerLanguage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="12dp"
+                android:layout_marginBottom="8dp"
+                android:popupBackground="@color/yt_surface" />
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginVertical="8dp"
+                android:background="@color/yt_divider" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingHorizontal="16dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="4dp"
                 android:text="@string/settings_section_about"
                 android:textColor="@color/yt_muted"
                 android:textSize="13sp" />

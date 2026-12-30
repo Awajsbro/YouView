@@ -1,8 +1,15 @@
 # youView
 
+[![Download latest APK](https://img.shields.io/badge/Download-latest%20APK-red?style=for-the-badge&logo=android)](https://github.com/Awajsbro/YouView/releases/latest/download/youview-arm64-release.apk)
+
+**Direct download (latest release):**  
+https://github.com/Awajsbro/YouView/releases/latest/download/youview-arm64-release.apk
+
+> `releases/latest` always points at the newest **non-prerelease** GitHub Release (e.g. `v39`). Test tags like `pr8-test` are prereleases and cannot replace this link.
+
 Application Android personnelle, à installer hors store. youView affiche YouTube mobile dans le moteur **GeckoView** (Firefox) et embarque des extensions maintenues plutôt qu’un bloqueur de publicité écrit à la main.
 
-L’interface de l’application est en français.
+L’interface native suit la langue du système (anglais par défaut, avec choix dans les réglages). Les textes injectés dans YouTube suivent la langue de la page.
 
 Le dépôt public de référence est [Awajsbro/YouView](https://github.com/Awajsbro/YouView). Les mises à jour sont distribuées par les GitHub Releases.
 

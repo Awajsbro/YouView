@@ -1,5 +1,6 @@
 package app.youview
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -18,5 +19,6 @@ class YouViewPrefsDefaultsTest {
         assertTrue(YouViewPrefs.DEFAULTS.autoFullscreenLandscape)
         assertFalse(YouViewPrefs.DEFAULTS.hideShortsShelves)
         assertTrue(YouViewPrefs.DEFAULTS.reversePortrait)
+        assertEquals(LocaleHelper.AUTO, YouViewPrefs.DEFAULTS.uiLanguage)
     }
 }

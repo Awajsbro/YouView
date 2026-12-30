@@ -13,6 +13,9 @@
   const NATIVE = "browser";
   const messages = [];
   let selectors = window.__YOUVIEW_SELECTORS__ || null;
+  let i18nCatalog = window.__YOUVIEW_I18N__ || null;
+  let lastAvatarUrl = "";
+  let lastAvatarSignedIn = null;
   let lastVideoId = "";
   let endedSentFor = "";
   let pullStartY = 0;
@@ -374,15 +377,51 @@
     return firstMatch(selectors && selectors.commentsPanel) || firstMatch(selectors && selectors.commentsRoot);
   }
 
+  function styleCommentSearchBar(bar, input, count) {
+    // Match surrounding comments chrome (light/dark) instead of a hard-coded dark pill.
+    let sample = null;
+    try {
+      sample =
+        firstMatch(selectors && selectors.commentsRoot) ||
+        document.querySelector("ytm-comments-header-renderer, ytm-comment-simplebox-renderer, yt-formatted-string");
+    } catch (_) {}
+    const style = sampleMenuStyle(sample);
+    bar.style.cssText =
+      "display:flex;gap:8px;align-items:center;margin:8px 12px 4px;padding:8px 10px;" +
+      "border-radius:18px;background:rgba(128,128,128,0.14);color:" + style.textColor + ";";
+    if (input) {
+      input.placeholder = t("comment_search_hint");
+      input.style.cssText =
+        "flex:1;border:0;outline:none;background:transparent;color:" + style.textColor +
+        ";font-size:" + style.fontSize + ";font-family:" + style.fontFamily +
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
+      try { input.dir = pageLangTag() === "ar" ? "rtl" : "auto"; } catch (_) {}
+    }
+    if (count) {
+      count.style.cssText =
+        "color:" + style.iconColor + ";font-size:12px;white-space:nowrap;font-family:" +
+        style.fontFamily + ";";
+    }
+  }
+
   function ensureCommentSearch() {
     const commentsRoot = commentsAnchor();
     if (!commentsRoot || !commentsRoot.parentNode) return false;
-    if (document.getElementById("youview-comment-search")) return true;
-    const bar = document.createElement("div");
+    let bar = document.getElementById("youview-comment-search");
+    if (bar) {
+      const input = bar.querySelector("input");
+      const count = bar.querySelector("span");
+      if (input && input.placeholder !== t("comment_search_hint")) {
+        styleCommentSearchBar(bar, input, count);
+      }
+      return true;
+    }
+    bar = document.createElement("div");
     bar.id = "youview-comment-search";
-    bar.innerHTML = '<input type="search" placeholder="Rechercher dans les commentaires" /><span></span>';
+    bar.innerHTML = '<input type="search" /><span></span>';
     const input = bar.querySelector("input");
     const count = bar.querySelector("span");
+    styleCommentSearchBar(bar, input, count);
     input.addEventListener("input", () => filterComments(input.value, count));
     commentsRoot.parentNode.insertBefore(bar, commentsRoot);
     return true;
@@ -399,7 +438,7 @@
       if (match) visible += 1;
     });
     const label = countEl || document.querySelector("#youview-comment-search span");
-    if (label) label.textContent = q ? visible + " résultat(s)" : "";
+    if (label) label.textContent = q ? formatCommentResults(visible) : "";
     if (q) {
       const more = $(selectors && selectors.commentMore);
       if (more && nodes.length < 40) {
@@ -529,7 +568,7 @@
       handle = document.createElement("div");
       handle.id = "youview-pull-handle";
       handle.setAttribute("role", "button");
-      handle.setAttribute("aria-label", "Réduire le lecteur");
+      handle.setAttribute("aria-label", t("reduce_player"));
       handle.addEventListener("touchstart", (event) => {
         const touch = event.touches && event.touches[0];
         if (!touch) return;
@@ -576,14 +615,18 @@
   }
 
   function sampleMenuStyle(sample) {
-    // Match neighboring row ink + typography so light/dark sheets look native.
+    // Copy computed styles from a sibling native entry so light/dark, font,
+    // spacing and row height match YouTube exactly.
     let textColor = "";
     let iconColor = "";
     let fontSize = "";
     let fontWeight = "";
+    let fontFamily = "";
+    let letterSpacing = "";
     let lineHeight = "";
     let pad = "";
     let gap = "";
+    let minHeight = "";
     let iconSize = 24;
     try {
       if (sample) {
@@ -594,9 +637,16 @@
         textColor = textStyle.color || "";
         fontSize = textStyle.fontSize || "";
         fontWeight = textStyle.fontWeight || "";
+        fontFamily = textStyle.fontFamily || "";
+        letterSpacing = textStyle.letterSpacing || "";
         lineHeight = textStyle.lineHeight || "";
         const rowStyle = window.getComputedStyle(sample);
         pad = rowStyle.padding || "";
+        minHeight = rowStyle.minHeight || "";
+        if (!minHeight || minHeight === "0px") {
+          const h = sample.getBoundingClientRect().height;
+          if (h > 0) minHeight = Math.round(h) + "px";
+        }
         if (iconEl) {
           const iconStyle = window.getComputedStyle(iconEl);
           iconColor = iconStyle.color || textColor;
@@ -616,14 +666,34 @@
         textColor = window.getComputedStyle(document.body).color || "";
       } catch (_) {}
     }
+    if (!fontFamily) {
+      try {
+        fontFamily = window.getComputedStyle(document.body).fontFamily || "";
+      } catch (_) {}
+    }
     if (!textColor) textColor = "#f1f1f1";
     if (!iconColor) iconColor = textColor;
-    if (!fontSize) fontSize = "16px";
+    if (!fontSize) fontSize = "14px";
     if (!fontWeight) fontWeight = "400";
-    if (!lineHeight || lineHeight === "normal") lineHeight = "22px";
+    if (!fontFamily) fontFamily = "Roboto, Arial, sans-serif";
+    if (!letterSpacing) letterSpacing = "normal";
+    if (!lineHeight || lineHeight === "normal") lineHeight = "20px";
     if (!pad) pad = "12px 16px";
     if (!gap) gap = "16px";
-    return { textColor, iconColor, fontSize, fontWeight, lineHeight, pad, gap, iconSize };
+    if (!minHeight) minHeight = "48px";
+    return {
+      textColor,
+      iconColor,
+      fontSize,
+      fontWeight,
+      fontFamily,
+      letterSpacing,
+      lineHeight,
+      pad,
+      gap,
+      minHeight,
+      iconSize,
+    };
   }
 
   const QUEUE_ICON_PATH =
@@ -644,13 +714,14 @@
   }
 
   function buildQueueMenuItem(info, sample) {
+    const labelText = t("queue_add_label");
     // Prefer cloning a real YouTube row so padding/icon/type match exactly.
     if (sample && sample.cloneNode) {
       const item = sample.cloneNode(true);
       item.id = "youview-menu-queue";
       item.setAttribute("role", "menuitem");
-      item.setAttribute("aria-label", "Ajouter à la file");
-      item.setAttribute("title", "Ajouter à la file");
+      item.setAttribute("aria-label", labelText);
+      item.setAttribute("title", labelText);
       try { item.removeAttribute("href"); } catch (_) {}
       const labels = item.querySelectorAll(
         "yt-formatted-string, .yt-core-attributed-string, span, p",
@@ -662,12 +733,12 @@
         if (labeled) return;
         // Skip tiny accessibility-only nodes inside icons.
         if (text.length < 2) return;
-        node.textContent = "Ajouter à la file";
+        node.textContent = labelText;
         labeled = true;
       });
       if (!labeled) {
         const fallback = document.createElement("span");
-        fallback.textContent = "Ajouter à la file";
+        fallback.textContent = labelText;
         item.appendChild(fallback);
       }
       const path = item.querySelector("svg path, c3-icon path, yt-icon path");
@@ -688,12 +759,13 @@
     const item = document.createElement(menuItemLooksLikeYouTube(sample) ? sample.tagName.toLowerCase() : "button");
     item.id = "youview-menu-queue";
     item.setAttribute("role", "menuitem");
-    item.setAttribute("aria-label", "Ajouter à la file");
-    item.setAttribute("title", "Ajouter à la file");
+    item.setAttribute("aria-label", labelText);
+    item.setAttribute("title", labelText);
     item.className = (sample && sample.className) || "youview-menu-queue-item";
     const style = sampleMenuStyle(sample);
     item.style.cssText =
-      "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;";
+      "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;" +
+      "font-family:" + style.fontFamily + ";";
     item.style.color = style.textColor;
     item.innerHTML =
       '<div class="youview-menu-queue-row">' +
@@ -701,14 +773,15 @@
       '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
       '<path fill="currentColor" d="' + QUEUE_ICON_PATH + '"/>' +
       "</svg></span>" +
-      '<span class="youview-menu-queue-label">Ajouter à la file</span>' +
+      '<span class="youview-menu-queue-label"></span>' +
       "</div>";
     const row = item.querySelector(".youview-menu-queue-row");
     const icon = item.querySelector(".youview-menu-queue-icon");
     const label = item.querySelector(".youview-menu-queue-label");
+    if (label) label.textContent = labelText;
     if (row) {
       row.style.cssText =
-        "display:flex;align-items:center;box-sizing:border-box;min-height:48px;" +
+        "display:flex;align-items:center;box-sizing:border-box;min-height:" + style.minHeight + ";" +
         "gap:" + style.gap + ";padding:" + style.pad + ";color:" + style.textColor + ";";
     }
     if (icon) {
@@ -719,7 +792,8 @@
     if (label) {
       label.style.cssText =
         "color:" + style.textColor + ";font-size:" + style.fontSize +
-        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight +
+        ";font-family:" + style.fontFamily + ";letter-spacing:" + style.letterSpacing + ";";
     }
     bindQueueMenuClick(item, info);
     return item;
@@ -754,21 +828,66 @@
   const SETTINGS_ICON_PATH =
     "M19.14,12.94a7.43,7.43,0,0,0,.05-.94,7.43,7.43,0,0,0-.05-.94l2.03-1.58a.5.5,0,0,0,.12-.64l-1.92-3.32a.5.5,0,0,0-.6-.22l-2.39.96a7.2,7.2,0,0,0-1.62-.94l-.36-2.54A.5.5,0,0,0,13.9,1h-3.8a.5.5,0,0,0-.49.42l-.36,2.54a7.2,7.2,0,0,0-1.62.94l-2.39-.96a.5.5,0,0,0-.6.22L2.72,8.48a.5.5,0,0,0,.12.64l2.03,1.58a7.43,7.43,0,0,0-.05.94,7.43,7.43,0,0,0,.05.94L2.84,14.52a.5.5,0,0,0-.12.64l1.92,3.32a.5.5,0,0,0,.6.22l2.39-.96a7.2,7.2,0,0,0,1.62.94l.36,2.54a.5.5,0,0,0,.49.42h3.8a.5.5,0,0,0,.49-.42l.36-2.54a7.2,7.2,0,0,0,1.62-.94l2.39.96a.5.5,0,0,0,.6-.22l1.92-3.32a.5.5,0,0,0-.12-.64ZM12,15.5A3.5,3.5,0,1,1,15.5,12,3.5,3.5,0,0,1,12,15.5Z";
 
-  function pageIsFrench() {
+  function pageLangTag() {
     try {
-      const lang = (
+      const raw = (
         document.documentElement.lang ||
         document.documentElement.getAttribute("xml:lang") ||
-        (navigator.language || "")
-      ).toLowerCase();
-      return lang.indexOf("fr") === 0 || /[/\-]fr\b/.test(lang);
+        (navigator.language || "en")
+      ).trim();
+      return normalizeLangTag(raw);
     } catch (_) {
-      return false;
+      return "en";
     }
   }
 
+  function normalizeLangTag(raw) {
+    const lower = String(raw || "en").toLowerCase().replace("_", "-");
+    if (lower.indexOf("zh") === 0) return "zh-CN";
+    if (lower.indexOf("pt") === 0) return "pt-BR";
+    if (lower.indexOf("in") === 0) return "id";
+    const primary = lower.split("-")[0];
+    const supported = [
+      "en", "fr", "es", "pt-BR", "de", "it", "ru", "ar", "hi", "zh-CN", "ja", "ko", "id", "tr",
+    ];
+    if (supported.indexOf(lower) >= 0) return lower;
+    if (supported.indexOf(primary) >= 0) return primary;
+    return "en";
+  }
+
+  function t(key) {
+    const lang = pageLangTag();
+    const entry = i18nCatalog && i18nCatalog[key];
+    if (!entry) return key;
+    return entry[lang] || entry.en || key;
+  }
+
   function youViewSettingsLabel() {
-    return pageIsFrench() ? "Réglages youView" : "youView settings";
+    return t("settings_title");
+  }
+
+  function formatCommentResults(count) {
+    const lang = pageLangTag();
+    const n = Number(count) || 0;
+    // Lightweight pluralization for the injected comment search label.
+    const forms = {
+      en: [n + " result", n + " results"],
+      fr: [n + " résultat", n + " résultats"],
+      es: [n + " resultado", n + " resultados"],
+      "pt-BR": [n + " resultado", n + " resultados"],
+      de: [n + " Ergebnis", n + " Ergebnisse"],
+      it: [n + " risultato", n + " risultati"],
+      ru: [n + " результат", n + " результатов"],
+      ar: [n + " نتيجة", n + " نتائج"],
+      hi: [n + " परिणाम", n + " परिणाम"],
+      "zh-CN": [n + " 个结果", n + " 个结果"],
+      ja: [n + " 件", n + " 件"],
+      ko: ["결과 " + n + "개", "결과 " + n + "개"],
+      id: [n + " hasil", n + " hasil"],
+      tr: [n + " sonuç", n + " sonuç"],
+    };
+    const pair = forms[lang] || forms.en;
+    return n === 1 ? pair[0] : pair[1];
   }
 
   function isLibraryPage() {
@@ -919,7 +1038,7 @@
     const labelEl = item.querySelector(".youview-menu-settings-label");
     if (row) {
       row.style.cssText =
-        "display:flex;align-items:center;box-sizing:border-box;min-height:48px;" +
+        "display:flex;align-items:center;box-sizing:border-box;min-height:" + style.minHeight + ";" +
         "gap:" + style.gap + ";padding:" + style.pad + ";color:" + style.textColor + ";";
     }
     if (icon) {
@@ -930,8 +1049,10 @@
     if (labelEl) {
       labelEl.style.cssText =
         "color:" + style.textColor + ";font-size:" + style.fontSize +
-        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight +
+        ";font-family:" + style.fontFamily + ";letter-spacing:" + style.letterSpacing + ";";
     }
+    item.style.fontFamily = style.fontFamily;
     item.addEventListener("click", openNativeYouViewSettings, true);
     return item;
   }
@@ -1012,6 +1133,38 @@
     try {
       document.documentElement.classList.add("youview-hide-shorts-shelves");
     } catch (_) {}
+  }
+
+  function detectAccountAvatarUrl() {
+    const sel =
+      (selectors && selectors.accountAvatar) ||
+      "ytm-pivot-bar-item-renderer img, ytm-pivot-bar-renderer img, button[aria-label*='Account'] img, button[aria-label*='Compte'] img, ytm-topbar-menu-button-renderer img, #avatar-btn img, img.ytm-profile-icon";
+    const nodes = $all(sel);
+    for (let i = 0; i < nodes.length; i++) {
+      const img = nodes[i];
+      try {
+        const src = img.currentSrc || img.src || img.getAttribute("src") || "";
+        if (!src) continue;
+        if (!/ggpht\.com|googleusercontent\.com|yt3\.ggpht|ytimg\.com\/.*s(88|100|176|512)/i.test(src)) {
+          // Still accept common avatar hosts.
+          if (!/ggpht|googleusercontent|yt3\./i.test(src)) continue;
+        }
+        // Ignore tiny decorative icons.
+        const w = img.naturalWidth || img.width || 0;
+        if (w > 0 && w < 20) continue;
+        return src;
+      } catch (_) {}
+    }
+    return "";
+  }
+
+  function reportAccountAvatar() {
+    const url = detectAccountAvatarUrl();
+    const signedIn = !!url;
+    if (url === lastAvatarUrl && signedIn === lastAvatarSignedIn) return;
+    lastAvatarUrl = url;
+    lastAvatarSignedIn = signedIn;
+    send({ type: "accountAvatar", url: url, signedIn: signedIn });
   }
 
   function clickFullscreenButton() {
@@ -1487,6 +1640,7 @@
     ensureMenuQueueItem();
     ensureSettingsMenuEntry();
     ensureLibrarySettingsFallback();
+    reportAccountAvatar();
     const id = videoIdFromLocation();
     if (id && id !== lastVideoId) {
       lastVideoId = id;
@@ -1496,14 +1650,26 @@
   }
 
   async function loadSelectors() {
-    if (selectors) return selectors;
     const rt = runtime();
-    if (rt && rt.getURL) {
-      const response = await fetch(rt.getURL("selectors.json"));
-      selectors = await response.json();
-      return selectors;
+    if (!selectors) {
+      if (rt && rt.getURL) {
+        const response = await fetch(rt.getURL("selectors.json"));
+        selectors = await response.json();
+      } else {
+        throw new Error("youView selectors missing");
+      }
     }
-    throw new Error("youView selectors missing");
+    if (!i18nCatalog && rt && rt.getURL) {
+      try {
+        const response = await fetch(rt.getURL("i18n.json"));
+        i18nCatalog = await response.json();
+        window.__YOUVIEW_I18N__ = i18nCatalog;
+      } catch (err) {
+        console.warn("youView i18n missing", err);
+        i18nCatalog = {};
+      }
+    }
+    return selectors;
   }
 
   window.__youviewCompat = {
@@ -1548,6 +1714,9 @@
         readyState: video ? video.readyState : 0,
         strategy: NAV_METHOD,
         hideShortsShelves: !!helperPrefs.hideShortsShelves,
+        pageLang: pageLangTag(),
+        accountAvatar: lastAvatarUrl || "",
+        accountSignedIn: !!lastAvatarSignedIn,
       };
     },
   };

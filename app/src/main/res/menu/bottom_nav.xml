@@ -14,7 +14,7 @@
         android:title="@string/tab_subscriptions" />
     <item
         android:id="@+id/tab_library"
-        android:icon="@android:drawable/ic_menu_agenda"
+        android:icon="@drawable/ic_tab_you"
         android:title="@string/tab_library" />
     <item
         android:id="@+id/tab_queue"
