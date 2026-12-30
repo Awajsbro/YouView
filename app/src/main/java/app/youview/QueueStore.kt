@@ -58,20 +58,31 @@ class QueueStore(private val file: File) {
      */
     fun ensureNowPlaying(item: QueueItem): QueueItem {
         require(item.videoId.isNotBlank())
+        val incomingTitle = sanitizeStoredTitle(item.title)
         val existing = items.indexOfFirst { it.videoId == item.videoId }
         if (existing >= 0) {
             val moved = items.removeAt(existing)
+            val keptTitle = sanitizeStoredTitle(moved.title)
             val updated = moved.copy(
-                title = item.title.ifBlank { moved.title },
+                title = incomingTitle.ifBlank { keptTitle }.ifBlank { item.videoId },
                 url = item.url.ifBlank { moved.url },
             )
             items.add(0, updated)
         } else {
-            items.add(0, item)
+            items.add(
+                0,
+                item.copy(title = incomingTitle.ifBlank { item.videoId }),
+            )
         }
         currentIndex = 0
         save()
         return items[0]
+    }
+
+    private fun sanitizeStoredTitle(title: String): String {
+        val t = title.trim()
+        if (t.isBlank() || t.equals("YouTube", ignoreCase = true)) return ""
+        return t
     }
 
     fun removeAt(index: Int): QueueItem? {
@@ -104,6 +115,18 @@ class QueueStore(private val file: File) {
         }
         currentIndex = 0
         save()
+    }
+
+    /** Update the title for a queued video once the real page title is known. */
+    fun updateTitle(videoId: String, title: String): Boolean {
+        if (videoId.isBlank() || title.isBlank()) return false
+        if (title.equals("YouTube", ignoreCase = true)) return false
+        val index = items.indexOfFirst { it.videoId == videoId }
+        if (index < 0) return false
+        if (items[index].title == title) return false
+        items[index] = items[index].copy(title = title)
+        save()
+        return true
     }
 
     fun playNext(): QueueItem? {

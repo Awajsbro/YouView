@@ -93,6 +93,137 @@ screenshot() {
   log "shot ${name}.png"
 }
 
+# After mini collapse, MediaSession / audio track should still be playing.
+assert_playback_active_after_mini() {
+  local dump state line
+  dump="$(adb_cmd shell dumpsys media_session 2>/dev/null | tr -d '\r' || true)"
+  # state=3 is PlaybackState.STATE_PLAYING on modern Android.
+  if echo "$dump" | grep -Eq 'app\.youview|youview'; then
+    if echo "$dump" | grep -Eq 'state=3\b|PlaybackState \{state=PLAYING|state=PLAYING'; then
+      pass "playback still active after mini collapse (media_session)"
+      return 0
+    fi
+  fi
+  # Fallback: AudioFlinger / AudioTrack started recently, and no fresh pause in our tag.
+  line="$(adb_cmd logcat -d -v time -t 80 YouViewNav:I *:S 2>/dev/null | tr -d '\r' || true)"
+  if echo "$line" | grep -q 'ignore pause while mini'; then
+    pass "playback kept alive after mini (ignored spurious pause)"
+    return 0
+  fi
+  state="$(adb_cmd shell dumpsys audio 2>/dev/null | tr -d '\r' | grep -E 'AudioTrack|piid' | tail -n 20 || true)"
+  if echo "$state" | grep -Eq 'state:STARTED|state:started|AudioTrack.*STARTED'; then
+    pass "playback still active after mini collapse (audio track)"
+    return 0
+  fi
+  fail "playback appears paused after mini collapse"
+  log "media_session snippet:"
+  echo "$dump" | head -n 40 | tee -a "$SUMMARY" || true
+  return 1
+}
+
+# Reject landscape screenshots that are ~all black (DOM-FS black surface bug).
+assert_landscape_frame_not_black() {
+  local png="$1"
+  if [[ ! -f "$png" || ! -s "$png" ]]; then
+    fail "landscape screenshot missing for black-frame check"
+    return 1
+  fi
+  set +e
+  python3 - "$png" <<'PY' | tee -a "$SUMMARY"
+import struct, zlib, sys, binascii
+path = sys.argv[1]
+data = open(path, "rb").read()
+if data[:8] != b"\x89PNG\r\n\x1a\n":
+    print("FAIL: landscape screenshot is not a PNG")
+    sys.exit(30)
+# Parse IHDR + IDAT into raw RGB/RGBA rows (no external deps).
+pos = 8
+width = height = None
+bit_depth = color_type = None
+idat = bytearray()
+while pos + 8 <= len(data):
+    length = struct.unpack(">I", data[pos:pos+4])[0]
+    ctype = data[pos+4:pos+8]
+    chunk = data[pos+8:pos+8+length]
+    pos += 12 + length
+    if ctype == b"IHDR":
+        width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk[:10])
+    elif ctype == b"IDAT":
+        idat.extend(chunk)
+    elif ctype == b"IEND":
+        break
+if not width or not idat:
+    print("FAIL: could not parse landscape PNG")
+    sys.exit(31)
+raw = zlib.decompress(bytes(idat))
+# Only 8-bit RGB/RGBA supported here (screencap -p).
+if bit_depth != 8 or color_type not in (2, 6):
+    print(f"FAIL: unsupported PNG type bit={bit_depth} color={color_type}")
+    sys.exit(32)
+bpp = 3 if color_type == 2 else 4
+stride = width * bpp
+# Paeth/filter decode
+rows = []
+i = 0
+prev = bytearray(stride)
+for y in range(height):
+    filt = raw[i]
+    i += 1
+    row = bytearray(raw[i:i+stride])
+    i += stride
+    if filt == 1:  # Sub
+        for x in range(bpp, stride):
+            row[x] = (row[x] + row[x-bpp]) & 255
+    elif filt == 2:  # Up
+        for x in range(stride):
+            row[x] = (row[x] + prev[x]) & 255
+    elif filt == 3:  # Average
+        for x in range(stride):
+            left = row[x-bpp] if x >= bpp else 0
+            row[x] = (row[x] + ((left + prev[x]) // 2)) & 255
+    elif filt == 4:  # Paeth
+        for x in range(stride):
+            a = row[x-bpp] if x >= bpp else 0
+            b = prev[x]
+            c = prev[x-bpp] if x >= bpp else 0
+            p = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            row[x] = (row[x] + pr) & 255
+    elif filt != 0:
+        print(f"FAIL: unsupported PNG filter {filt}")
+        sys.exit(33)
+    rows.append(row)
+    prev = row
+# Sample a grid in the center 60% (avoid letterbox / system UI).
+samples = 0
+dark = 0
+ys = range(int(height * 0.2), int(height * 0.8), max(1, height // 40))
+xs = range(int(width * 0.2), int(width * 0.8), max(1, width // 40))
+for y in ys:
+    row = rows[y]
+    for x in xs:
+        o = x * bpp
+        r, g, b = row[o], row[o+1], row[o+2]
+        samples += 1
+        if r < 18 and g < 18 and b < 18:
+            dark += 1
+ratio = dark / max(samples, 1)
+if ratio >= 0.92:
+    print(f"FAIL: landscape frame nearly black dark_ratio={ratio:.3f} samples={samples}")
+    sys.exit(34)
+print(f"PASS: landscape frame not black dark_ratio={ratio:.3f} samples={samples}")
+sys.exit(0)
+PY
+  local rc=${PIPESTATUS[0]}
+  set -e
+  if [[ "$rc" != "0" ]]; then
+    FAILS=$((FAILS + 1))
+    return 1
+  fi
+  return 0
+}
+
 uidump() {
   local name="$1"
   local dest="${OUT}/${name}.xml"
@@ -529,6 +660,58 @@ else
   fail "browse/bottom chrome not visible with mini player"
 fi
 
+# Playback must continue after collapse (not pause on dock).
+sleep 2
+assert_playback_active_after_mini || true
+
+# Mini layout: playerView should be a left 16:9 strip, not full-bleed under the title.
+set +e
+python3 - "$OUT/04-mini.xml" <<'PY' | tee -a "$SUMMARY"
+import re, sys
+xml = open(sys.argv[1], errors="ignore").read()
+def bounds(rid):
+    for m in re.finditer(r'<node\b[^>]*>', xml):
+        n = m.group(0)
+        if re.search(rf'resource-id="app\.youview(?:\.debug)?:id/{rid}"', n):
+            b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', n)
+            if b:
+                return tuple(map(int, b.groups()))
+    return None
+host = bounds('playerHost')
+view = bounds('playerView')
+chrome = bounds('miniChrome')
+if not host or not view:
+    print("FAIL: mini playerHost/playerView bounds missing")
+    sys.exit(20)
+hl, ht, hr, hb = host
+vl, vt, vr, vb = view
+hw, hh = hr - hl, hb - ht
+vw, vh = vr - vl, vb - vt
+# Video strip should be roughly 16:9 and clearly narrower than the host.
+if vh < 40 or vw < 60:
+    print(f"FAIL: mini playerView too small {[vl,vt,vr,vb]}")
+    sys.exit(21)
+if vw > hw * 0.55:
+    print(f"FAIL: mini playerView not left strip (full-bleed?) view={vw}x{vh} host={hw}x{hh}")
+    sys.exit(22)
+ratio = vw / max(vh, 1)
+if ratio < 1.4 or ratio > 2.1:
+    print(f"FAIL: mini playerView not ~16:9 ratio={ratio:.2f} bounds={[vl,vt,vr,vb]}")
+    sys.exit(23)
+if chrome:
+    cl, ct, cr, cb = chrome
+    if cl < vr - 8:
+        print(f"FAIL: miniChrome overlaps video chrome_left={cl} video_right={vr}")
+        sys.exit(24)
+print(f"PASS: mini layout 16:9 left strip view={vw}x{vh} host={hw}x{hh}")
+sys.exit(0)
+PY
+MINI_LAYOUT_RC=${PIPESTATUS[0]}
+set -e
+if [[ "$MINI_LAYOUT_RC" != "0" ]]; then
+  FAILS=$((FAILS + 1))
+fi
+
 # Re-expand by tapping mini chrome / player host.
 log "Tap mini player to re-expand"
 if bounds="$(first_bounds "${OUT}/04-mini.xml" "$(rid miniChrome)|$(rid playerHost)" 2>/dev/null)"; then
@@ -652,6 +835,9 @@ if [[ "$LAND_RC" != "0" ]]; then
   dump_summary "${OUT}/07-landscape.xml"
   print_recent_logcat
 fi
+
+# Landscape frame must not be a near-black picture while audio plays.
+assert_landscape_frame_not_black "${OUT}/07-landscape.png" || true
 
 # System bars should be hidden in immersive — dump often omits them; check via dumpsys.
 if adb_cmd shell dumpsys window 2>/dev/null | tr -d '\r' | grep -Eq 'mSystemBarVisibility=0x800|SYSTEM_UI_FLAG_FULLSCREEN|immersive|mForceStatusBar=false'; then

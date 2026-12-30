@@ -42,21 +42,27 @@
             android:orientation="horizontal"
             android:padding="8dp">
 
-            <Button
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnOpenQueue"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
                 android:layout_weight="1"
                 android:text="@string/player_open_queue"
-                android:textAllCaps="false" />
+                android:textAllCaps="false"
+                android:textColor="@android:color/white"
+                app:backgroundTint="@color/yt_red" />
 
-            <Button
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnCommentSearch"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
                 android:layout_weight="1"
                 android:text="@string/player_search_comments"
-                android:textAllCaps="false" />
+                android:textAllCaps="false"
+                android:textColor="@android:color/white"
+                app:backgroundTint="@color/yt_red" />
         </LinearLayout>
 
         <!-- Above playerActions so pull-down works even when GeckoView eats touches. -->
@@ -70,14 +76,17 @@
             android:elevation="8dp"
             android:visibility="gone" />
 
+        <!-- Sits to the right of the docked 16:9 playerView in mini mode. -->
         <LinearLayout
             android:id="@+id/miniChrome"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:layout_gravity="end"
+            android:background="@color/yt_surface"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="88dp"
-            android:paddingEnd="8dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="4dp"
             android:visibility="gone">
 
             <TextView
@@ -89,6 +98,14 @@
                 android:maxLines="2"
                 android:textColor="@color/yt_text"
                 android:textSize="13sp" />
+
+            <ImageButton
+                android:id="@+id/btnMiniPlay"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/notification_playing"
+                android:src="@android:drawable/ic_media_pause" />
 
             <ImageButton
                 android:id="@+id/btnMiniClose"
@@ -128,12 +145,14 @@
                 android:textSize="18sp"
                 android:textStyle="bold" />
 
-            <Button
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnClearQueue"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="@string/queue_clear"
-                android:textAllCaps="false" />
+                android:textAllCaps="false"
+                android:textColor="@android:color/white"
+                app:backgroundTint="@color/yt_red" />
         </LinearLayout>
 
         <TextView

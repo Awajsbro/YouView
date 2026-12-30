@@ -8,8 +8,10 @@
 
     <TextView
         android:id="@+id/queueIndex"
-        android:layout_width="48dp"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:minWidth="56dp"
+        android:paddingEnd="10dp"
         android:textColor="@color/yt_muted"
         android:textSize="12sp" />
 
@@ -20,6 +22,7 @@
         android:layout_weight="1"
         android:ellipsize="end"
         android:maxLines="2"
+        android:paddingStart="2dp"
         android:textColor="@color/yt_text"
         android:textSize="15sp" />
 

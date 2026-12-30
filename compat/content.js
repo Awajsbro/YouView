@@ -85,8 +85,11 @@
 
   function currentTitle() {
     const title = $(selectors && selectors.title);
-    const text = (title && title.textContent ? title.textContent : document.title || "").trim();
-    return text.replace(/ - YouTube$/, "");
+    let text = (title && title.textContent ? title.textContent : document.title || "").trim();
+    text = text.replace(/ - YouTube$/, "");
+    // Never report the document placeholder — native queue would store "YouTube".
+    if (!text || /^youtube$/i.test(text)) return "";
+    return text;
   }
 
   function videoEl() {
@@ -509,18 +512,27 @@
     document.documentElement.classList.toggle("youview-mini", uiMode === "mini");
     document.documentElement.classList.toggle("youview-pip", uiMode === "pip");
     document.documentElement.classList.toggle("youview-fullscreen", uiMode === "fullscreen");
-    if (uiMode === "fullscreen") {
-      requestPlayerFullscreen();
-    } else {
+    // CSS-only immersive / mini. DOM requestFullscreen blacks the GeckoView
+    // surface in landscape (audio+captions continue). Leave any accidental
+    // DOM fullscreen when leaving immersive, but never enter it from here.
+    if (uiMode !== "fullscreen") {
       exitPlayerFullscreen();
     }
     ensurePullHandle();
     ensureWatchQueueButton(); // removes legacy injected button if present
+    if (uiMode === "mini" || uiMode === "fullscreen") {
+      // Nudge play after layout changes that pause HTML5 video.
+      const video = videoEl();
+      if (video && video.paused && !video.ended) {
+        try { video.play(); } catch (_) {}
+      }
+    }
   }
 
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
+    // Legacy enter/exit messages map to CSS mode only (no DOM fullscreen).
     if (message.type === "enterFullscreen") setUiMode("fullscreen");
     if (message.type === "exitFullscreen") setUiMode("expanded");
     if (message.type === "focusCommentSearch") {
