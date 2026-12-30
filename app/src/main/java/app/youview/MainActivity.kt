@@ -97,6 +97,8 @@ class MainActivity : AppCompatActivity() {
     private var fitBaseH = 0
     private var playing = false
     private var currentVideoId: String? = null
+    /** Video id we intentionally opened; used to detect YouTube autoplay preemption. */
+    private var expectedVideoId: String? = null
     private var currentTitle: String = ""
     private var browseCanGoBack = false
     private var playerCanGoBack = false
@@ -106,7 +108,10 @@ class MainActivity : AppCompatActivity() {
     private var dragArmed = false
     /** Last non-watch URL shown in the browse session (for SPA divert restore). */
     private var lastBrowseUrl: String = UrlPolicy.tabUrl(HomeTab.HOME)
+    private var lastBrowseScrollY: Int = 0
     private var divertingWatchFromBrowse = false
+    /** Dedupes end→advance while openPlayer is loading the successor. */
+    private var autoAdvancingUntilElapsed = 0L
     private var rootInsetsApplied = false
     private var expandedPlayerW = 0
     private var expandedPlayerH = 0
@@ -273,7 +278,11 @@ class MainActivity : AppCompatActivity() {
                 // SPA LocationChange only. Always divert watch URLs out of browse.
                 if (browsing && UrlPolicy.isWatchUrl(uri)) {
                     Log.i(TAG, "onLoadRequest watch divert direct=${request.isDirectNavigation} uri=$uri")
-                    runOnUiThread { openPlayer(uri) }
+                    runOnUiThread {
+                        // Feed stays put — preserve scroll/items; only the player loads watch.
+                        openPlayer(uri)
+                        requestBrowseScrollRestore("loadRequestDivert")
+                    }
                     return GeckoResult.deny()
                 }
                 return GeckoResult.allow()
@@ -311,13 +320,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (session == playerSession && UrlPolicy.isWatchUrl(url)) {
                     val id = UrlPolicy.videoId(url)
-                    currentVideoId = id
                     if (!id.isNullOrBlank()) {
-                        // Prefer a known real title; never persist the "YouTube" placeholder.
-                        queueStore.ensureNowPlaying(
-                            QueueItem(id, currentTitle.ifBlank { id }, url ?: UrlPolicy.watchUrl(id)),
+                        handlePlayerVideoId(
+                            id,
+                            url ?: UrlPolicy.watchUrl(id),
+                            source = "locationChange",
                         )
-                        refreshQueue()
                     }
                 }
             }
@@ -518,7 +526,7 @@ class MainActivity : AppCompatActivity() {
         if (UrlPolicy.isWatchUrl(url)) {
             // SPA navigations skip onLoadRequest; catch them here and keep browse
             // on the previous feed/search/history page for mini-player restore.
-            Log.i(TAG, "onLocationChange watch divert uri=$url lastBrowse=$lastBrowseUrl")
+            Log.i(TAG, "onLocationChange watch divert uri=$url lastBrowse=$lastBrowseUrl scrollY=$lastBrowseScrollY")
             divertingWatchFromBrowse = true
             openPlayer(url)
             if (browseCanGoBack) {
@@ -526,10 +534,12 @@ class MainActivity : AppCompatActivity() {
             } else {
                 browseSession.loadUri(lastBrowseUrl)
             }
+            requestBrowseScrollRestore("spaDivert")
             return
         }
         if (UrlPolicy.isAllowed(url) && !url.startsWith("about:")) {
             lastBrowseUrl = url
+            requestBrowseScrollRestore("browseLocation")
         }
     }
 
@@ -538,7 +548,19 @@ class MainActivity : AppCompatActivity() {
         val type = json.optString("type")
         // Feed/search pages run in browseSession and may emit queue / collapse hooks.
         val fromBrowse = session != playerSession
-        if (fromBrowse && type !in setOf("videoChanged", "addToQueue", "collapse", "openWatch")) return
+        if (
+            fromBrowse &&
+            type !in setOf(
+                "videoChanged",
+                "addToQueue",
+                "collapse",
+                "openWatch",
+                "browseScroll",
+                "browseScrollRestore",
+            )
+        ) {
+            return
+        }
         when (type) {
             "collapse" -> {
                 Log.i(TAG, "helper collapse playerOpen=$playerOpen mini=$miniPlayer fs=$fullscreen")
@@ -550,6 +572,18 @@ class MainActivity : AppCompatActivity() {
                     Log.i(TAG, "helper openWatch $url")
                     openPlayer(url)
                 }
+            }
+            "browseScroll" -> {
+                val y = json.optInt("y", lastBrowseScrollY)
+                if (y >= 0) lastBrowseScrollY = y
+                Log.i(TAG, "browseScroll y=$y url=${json.optString("url")}")
+            }
+            "browseScrollRestore" -> {
+                Log.i(
+                    TAG,
+                    "scrollRestore ack y=${json.optInt("y")} reason=${json.optString("reason")} " +
+                        "url=${json.optString("url")}",
+                )
             }
             "addToQueue" -> {
                 val id = json.optString("videoId")
@@ -569,7 +603,18 @@ class MainActivity : AppCompatActivity() {
                 ).show()
                 refreshQueue()
             }
-            "ended" -> playNextFromQueue()
+            "ended" -> {
+                if (fromBrowse) return
+                val id = json.optString("videoId").ifBlank { currentVideoId.orEmpty() }
+                val reason = json.optString("reason", "ended")
+                Log.i(
+                    TAG,
+                    "endDetect reason=$reason id=$id current=$currentVideoId " +
+                        "mini=$miniPlayer fs=$fullscreen pip=${isInPictureInPictureMode} " +
+                        "queue=${queueStore.snapshot().size}",
+                )
+                playNextFromQueue(reason)
+            }
             "pauseDiag" -> {
                 if (fromBrowse) return
                 rememberVideoDiag(json)
@@ -580,20 +625,75 @@ class MainActivity : AppCompatActivity() {
                 val id = json.optString("videoId")
                 val title = sanitizeTitle(json.optString("title"))
                 if (id.isNotBlank()) {
-                    currentVideoId = id
-                    queueStore.ensureNowPlaying(
-                        QueueItem(id, title.ifBlank { currentTitle.ifBlank { id } }, UrlPolicy.watchUrl(id)),
-                    )
-                    refreshQueue()
+                    handlePlayerVideoId(id, UrlPolicy.watchUrl(id), source = type, title = title)
                 }
                 applyKnownTitle(title)
                 playing = json.optBoolean("playing", playing)
                 updateMiniPlayButton()
                 rememberVideoDiag(json)
+                if (json.optBoolean("ended", false) && type == "videoState") {
+                    Log.i(TAG, "endDetect reason=videoStateEnded id=$id")
+                    playNextFromQueue("videoStateEnded")
+                }
                 Log.i(TAG, "playerState playing=$playing mini=$miniPlayer id=$currentVideoId $lastVideoDiag")
                 if (miniPlayer) scheduleMiniTransform()
                 else if (nativeVideoFit && fullscreen) scheduleVideoFitTransform()
             }
+        }
+    }
+
+    private fun handlePlayerVideoId(
+        id: String,
+        url: String,
+        source: String,
+        title: String = currentTitle,
+    ) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < autoAdvancingUntilElapsed && expectedVideoId != null && id != expectedVideoId) {
+            Log.i(TAG, "autoAdvance ignore foreign id=$id expected=$expectedVideoId source=$source")
+            playerSession.loadUri(UrlPolicy.watchUrl(expectedVideoId!!))
+            return
+        }
+        val nextQueued = queueStore.snapshot().getOrNull(1)?.videoId
+        if (
+            QueueAdvancePolicy.shouldForceQueueAdvance(
+                incomingVideoId = id,
+                currentVideoId = currentVideoId,
+                expectedVideoId = expectedVideoId,
+                nextQueuedVideoId = nextQueued,
+            )
+        ) {
+            Log.i(
+                TAG,
+                "endDetect reason=ytPreempt source=$source incoming=$id " +
+                    "current=$currentVideoId expected=$expectedVideoId next=$nextQueued",
+            )
+            playNextFromQueue("ytPreempt:$source")
+            return
+        }
+        currentVideoId = id
+        queueStore.ensureNowPlaying(
+            QueueItem(id, title.ifBlank { currentTitle.ifBlank { id } }, url),
+        )
+        refreshQueue()
+    }
+
+    private fun requestBrowseScrollRestore(reason: String) {
+        val y = lastBrowseScrollY
+        Log.i(TAG, "scrollRestore request reason=$reason y=$y url=$lastBrowseUrl")
+        val payload = JSONObject()
+            .put("type", "restoreBrowseScroll")
+            .put("y", y)
+            .put("reason", reason)
+            .put("url", lastBrowseUrl)
+        // Port may be owned by either session; browse helper also self-restores
+        // from sessionStorage on pageshow/resize.
+        sendHelper(browseSession, payload)
+        sendHelper(playerSession, payload)
+        listOf(50L, 200L, 500L, 900L).forEach { delay ->
+            browseView.postDelayed({
+                sendHelper(browseSession, payload)
+            }, delay)
         }
     }
 
@@ -716,11 +816,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    fun openPlayer(url: String) {
+    fun openPlayer(url: String, preserveChrome: Boolean = false) {
         if (!UrlPolicy.isAllowed(url)) return
+        val keepMini = preserveChrome && miniPlayer
+        val keepFs = preserveChrome && fullscreen && !miniPlayer
+        val keepNativeFit = preserveChrome && nativeVideoFit
         playerOpen = true
-        miniPlayer = false
-        suppressFullscreenUntilElapsed = 0L
+        if (!preserveChrome) {
+            miniPlayer = false
+            suppressFullscreenUntilElapsed = 0L
+        }
         val id = UrlPolicy.videoId(url)
         // Drop previous title so a new watch never inherits another video's name
         // or a stale "YouTube" placeholder.
@@ -734,6 +839,7 @@ class MainActivity : AppCompatActivity() {
             fitBaseW = 0
             fitBaseH = 0
         }
+        expectedVideoId = id
         currentVideoId = id
         // Load a clean watch URL (drop radio/mix playlist params) so the player
         // session is not buried under YouTube Mix sheets that break pull-down.
@@ -745,13 +851,40 @@ class MainActivity : AppCompatActivity() {
             )
             refreshQueue()
         }
-        Log.i(TAG, "openPlayer id=$id url=$playUrl (from=$url)")
+        Log.i(
+            TAG,
+            "openPlayer id=$id expected=$expectedVideoId url=$playUrl " +
+                "(from=$url preserve=$preserveChrome mini=$keepMini fs=$keepFs)",
+        )
         playerSession.loadUri(playUrl)
         playerSession.setActive(true)
-        applyPlayerLayout()
+        if (keepMini) {
+            miniPlayer = true
+            applyPlayerLayout()
+            sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "mini"))
+            scheduleMiniTransform()
+        } else if (keepFs) {
+            fullscreen = true
+            nativeVideoFit = keepNativeFit
+            applyPlayerLayout()
+            if (keepNativeFit) scheduleVideoFitTransform()
+        } else {
+            applyPlayerLayout()
+            bindHelper(playerSession)
+            // Enter immersive fullscreen immediately when already landscape.
+            applyOrientation(resources.configuration)
+        }
         bindHelper(playerSession)
-        // Enter immersive fullscreen immediately when already landscape.
-        applyOrientation(resources.configuration)
+        // Auto-advance and cold starts need an explicit play after load.
+        playerHost.postDelayed({
+            if (playerOpen && id != null && id == currentVideoId) {
+                playing = true
+                updateMiniPlayButton()
+                geckoMedia?.play()
+                sendHelper(playerSession, JSONObject().put("type", "play"))
+                startPlaybackService()
+            }
+        }, 500L)
     }
 
     private fun collapsePlayer() {
@@ -780,6 +913,7 @@ class MainActivity : AppCompatActivity() {
         // TextureView often stays black after long GONE during FS/PiP; rebind.
         refreshBrowseSurface()
         restoreBrowseChrome()
+        requestBrowseScrollRestore("collapse")
         // Mini is a native clip/scale. Do not restyle the watch page.
         sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "mini"))
         // Recompute after layout + after transient gecko FS settles.
@@ -790,11 +924,13 @@ class MainActivity : AppCompatActivity() {
             if (!miniPlayer) return@post
             refreshBrowseSurface()
             restoreBrowseChrome()
+            requestBrowseScrollRestore("collapsePost")
         }
         playerHost.postDelayed({
             if (!miniPlayer) return@postDelayed
             refreshBrowseSurface()
             restoreBrowseChrome()
+            requestBrowseScrollRestore("collapseDelayed")
         }, 250L)
     }
 
@@ -1138,10 +1274,33 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    fun playNextFromQueue() {
-        val next = queueStore.playNext() ?: return
-        openPlayer(next.url)
-        refreshQueue()
+    fun playNextFromQueue(reason: String = "manual") {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < autoAdvancingUntilElapsed) {
+            Log.i(TAG, "autoAdvance skipped (in-flight) reason=$reason")
+            return
+        }
+        val next = queueStore.playNext()
+        if (next == null) {
+            Log.i(TAG, "autoAdvance none reason=$reason queue=${queueStore.snapshot().size}")
+            return
+        }
+        autoAdvancingUntilElapsed = now + 2_500L
+        expectedVideoId = next.videoId
+        currentTitle = next.title
+        Log.i(
+            TAG,
+            "autoAdvance reason=$reason next=${next.videoId} " +
+                "mini=$miniPlayer fs=$fullscreen pip=${isInPictureInPictureMode} " +
+                "remaining=${queueStore.snapshot().size}",
+        )
+        // Keep mini / immersive / PiP chrome; queue advance must not bounce UI.
+        openPlayer(next.url, preserveChrome = true)
+        playing = true
+        updateMiniPlayButton()
+        geckoMedia?.play()
+        sendHelper(playerSession, JSONObject().put("type", "play"))
+        startPlaybackService()
     }
 
     fun playFromNotification() {

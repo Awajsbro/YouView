@@ -44,14 +44,14 @@ ytm-app {
 }
 
 /* Styled like YouTube bottom-sheet menu rows (icon + label).
-   Force dark ink: YT mobile sheets are usually light; white-on-white made
-   « Ajouter à la file » invisible in CI screenshots. */
+   Colors are set from the neighboring menu item's computed ink so light and
+   dark sheets both stay readable. */
 #youview-menu-queue {
   display: block !important;
   width: 100%;
   border: 0;
   background: transparent !important;
-  color: #0f0f0f !important;
+  color: inherit;
   font: inherit;
   text-align: left;
   box-sizing: border-box;
@@ -68,24 +68,24 @@ ytm-app {
   padding: 12px 16px;
   min-height: 48px;
   box-sizing: border-box;
-  color: #0f0f0f !important;
+  color: inherit;
 }
 #youview-menu-queue .youview-menu-queue-icon {
   display: inline-flex;
   width: 24px;
   height: 24px;
-  color: #0f0f0f !important;
-  fill: #0f0f0f !important;
+  color: inherit;
+  fill: currentColor;
   flex: 0 0 auto;
 }
 #youview-menu-queue .youview-menu-queue-label {
-  color: #0f0f0f !important;
+  color: inherit;
   font-size: 14px;
   line-height: 20px;
   font-weight: 500;
 }
 #youview-menu-queue:active .youview-menu-queue-row {
-  background: rgba(0, 0, 0, 0.06);
+  background: rgba(128, 128, 128, 0.18);
 }
 
 #youview-pull-handle {
