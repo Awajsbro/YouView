@@ -51,6 +51,10 @@ jobs:
           test -f app/build/outputs/apk/arm64/release/app-arm64-release.apk
 
       - name: Build x86_64 debug APK
+        env:
+          # Keep the emulator build above the published OTA versionCode so the
+          # update dialog does not cover the UI under test.
+          YOUVIEW_VERSION_CODE: "99"
         run: |
           ./gradlew :app:assembleX86_64Debug
           test -f app/build/outputs/apk/x86_64/debug/app-x86_64-debug.apk \

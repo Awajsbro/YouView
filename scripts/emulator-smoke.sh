@@ -126,28 +126,29 @@ assert_content_below_status_bar() {
   local file="$1" label="$2"
   local sbh top
   sbh="$(status_bar_height)"
-  # Prefer real chrome (chip bar / browseView). Do NOT match the WebView
-  # accessibility node text="YouTube" which often reports bounds from y=0.
-  if top="$(first_bounds "$file" 'resource-id="filter-chip-bar"|resource-id="[^"]*browseView"' 2>/dev/null)"; then
+  # Prefer real chrome. Do NOT match the WebView accessibility node
+  # text="YouTube" which often reports bounds from y=0.
+  if top="$(first_bounds "$file" 'resource-id="filter-chip-bar"|resource-id="[^"]*browseView"|resource-id="[^"]*playerHost"|resource-id="[^"]*playerView"' 2>/dev/null)"; then
     set -- $top
     if (( $2 < sbh - 8 )); then
       fail "$label chrome top=$2 overlaps status bar (~$sbh)"
-      return 1
+      return 0
     fi
     pass "$label chrome top=$2 is below status bar (~$sbh)"
     return 0
   fi
-  if top="$(first_bounds "$file" "$(rid browseView)|$(rid playerHost)|$(rid playerView)" 2>/dev/null)"; then
+  # Channel/search pages: first meaningful YouTube chrome (header/title).
+  if top="$(first_bounds "$file" 'text="[^"]{3,}"' 2>/dev/null)"; then
     set -- $top
     if (( $2 < sbh - 8 )); then
-      fail "$label view top=$2 under status bar (~$sbh)"
-      return 1
+      fail "$label content top=$2 overlaps status bar (~$sbh)"
+      return 0
     fi
-    pass "$label view top=$2 below status bar (~$sbh)"
+    pass "$label content top=$2 is below status bar (~$sbh)"
     return 0
   fi
   fail "$label could not locate top chrome to assert insets"
-  return 1
+  return 0
 }
 
 detect_package() {
@@ -179,6 +180,67 @@ capture_logcat_end() {
   adb_cmd logcat -d -v time -s YouViewNav:I YouViewApp:I GeckoSession:D WebExtension:D > "${OUT}/logcat-youview.txt" 2>/dev/null || true
 }
 
+tap_if_text() {
+  local file="$1" pattern="$2"
+  local b
+  if b="$(first_bounds "$file" "$pattern" 2>/dev/null)"; then
+    set -- $b
+    tap_bounds_center "$1" "$2" "$3" "$4"
+    return 0
+  fi
+  return 1
+}
+
+# Permission / update / cookie dialogs block uiautomator from seeing the app UI.
+dismiss_blocking_dialogs() {
+  local i file
+  for i in 1 2 3 4 5 6 7 8; do
+    file="${OUT}/_dialog.xml"
+    uidump "_dialog"
+    if grep -q 'permission_allow_button' "$file"; then
+      tap_if_text "$file" 'permission_allow_button|text="Allow"|text="Autoriser"' || true
+      sleep 1
+      continue
+    fi
+    if dump_has_text "$file" "Mise à jour disponible"; then
+      tap_if_text "$file" 'text="Plus tard"' || true
+      sleep 1
+      continue
+    fi
+    if dump_has_text "$file" "Allow youView to send you notifications"; then
+      tap_if_text "$file" 'text="Allow"|text="Autoriser"' || true
+      sleep 1
+      continue
+    fi
+    # YouTube / Google consent sheets (EN + FR).
+    if tap_if_text "$file" 'text="Tout accepter"|text="Accept all"|text="J.accepte"|text="I agree"|text="Accept"|text="Accepter"'; then
+      sleep 2
+      continue
+    fi
+    break
+  done
+}
+
+wait_for_list_ui() {
+  local dest="$1"
+  local i
+  for i in $(seq 1 12); do
+    dismiss_blocking_dialogs
+    uidump "$dest"
+    if dump_has_text "${OUT}/${dest}.xml" "unusual traffic" \
+      || dump_has_text "${OUT}/${dest}.xml" "not a robot" \
+      || dump_has_text "${OUT}/${dest}.xml" "Sign in to confirm"; then
+      return 2
+    fi
+    if dump_has_id "${OUT}/${dest}.xml" bottomBar \
+      && { grep -Eq 'content-desc="[^"]*vues[^"]*"|content-desc="[^"]*views[^"]*"|text="Autres actions"|text="[^"]*vues"' "${OUT}/${dest}.xml"; }; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
 # ---------- boot / install ----------
 wait_for_boot
 log "Installing $APK"
@@ -186,41 +248,58 @@ adb_cmd install -r -t "$APK"
 detect_package
 screen_size
 capture_logcat_start
+trap capture_logcat_end EXIT
+
+# Assertions should not abort the script mid-run; FAILS is checked at the end.
+set +e
 
 # French locale + phone-ish density already set by emulator-runner profile; reinforce.
 adb_cmd shell settings put system system_locales fr-FR >/dev/null 2>&1 || true
 adb_cmd shell setprop persist.sys.locale fr-FR >/dev/null 2>&1 || true
+adb_cmd shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
 
 adb_cmd shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 adb_cmd shell wm dismiss-keyguard >/dev/null 2>&1 || true
 adb_cmd shell am force-stop "$PKG" >/dev/null 2>&1 || true
 adb_cmd shell am start -W -n "$ACTIVITY" >/dev/null 2>&1 || true
-sleep 20
+sleep 12
+dismiss_blocking_dialogs
+sleep 8
 screenshot "01-launch"
 uidump "01-launch"
 
 # Open a list page via intent (search or channel). Watch itself must be opened by TAP.
 log "Open search results list"
 adb_cmd shell am start -a android.intent.action.VIEW -d "$SEARCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
-sleep 16
+sleep 10
+wait_for_list_ui "02-search"
+LIST_RC=$?
 screenshot "02-search"
 uidump "02-search"
 
-if ! dump_has_id "${OUT}/02-search.xml" bottomBar; then
-  # Maybe YouTube blocked us — try channel videos page.
-  log "search dump missing bottomBar; trying channel videos"
+if [[ "$LIST_RC" != "0" ]]; then
+  log "search list not ready (rc=$LIST_RC); trying channel videos"
   adb_cmd shell am start -a android.intent.action.VIEW -d "$CHANNEL_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
-  sleep 16
+  sleep 10
+  wait_for_list_ui "02-search"
+  LIST_RC=$?
   screenshot "02-search"
   uidump "02-search"
 fi
 
-if dump_has_text "${OUT}/02-search.xml" "unusual traffic" || dump_has_text "${OUT}/02-search.xml" "not a robot" || dump_has_text "${OUT}/02-search.xml" "Sorry"; then
+if [[ "$LIST_RC" == "2" ]] \
+  || dump_has_text "${OUT}/02-search.xml" "unusual traffic" \
+  || dump_has_text "${OUT}/02-search.xml" "not a robot" \
+  || dump_has_text "${OUT}/02-search.xml" "Sorry" \
+  || dump_has_text "${OUT}/02-search.xml" "Sign in to confirm"; then
   fail "YouTube bot/captcha wall detected in list page (datacenter IP likely blocked)"
   screenshot "02-blocked"
-  capture_logcat_end
   log "FAILS=$FAILS"
   exit 2
+fi
+
+if [[ "$LIST_RC" != "0" ]]; then
+  fail "list page never showed video cards / bottomBar"
 fi
 
 assert_content_below_status_bar "${OUT}/02-search.xml" "list"
@@ -286,7 +365,6 @@ done
 
 if [[ "$TAP_OK" != "1" ]]; then
   fail "no video card with content-desc containing vues — cannot tap without bypassing root cause"
-  capture_logcat_end
   log "FAILS=$FAILS"
   exit 1
 fi
