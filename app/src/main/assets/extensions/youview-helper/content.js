@@ -1247,7 +1247,29 @@
     videoIdFromLocation,
     handleMessage,
     probe() {
-      return { strategy: NAV_METHOD, videoId: videoIdFromLocation() };
+      const video = videoEl();
+      return {
+        hasVideo: !!video,
+        hasPlayer: !!$(selectors && selectors.player),
+        hasTitle: !!$(selectors && selectors.title),
+        hasHomeLinks: $all(selectors && selectors.homeVideoLinks).length,
+        hasCommentsRoot: !!$(selectors && selectors.commentsRoot),
+        hasPivotBar: !!firstMatch(selectors && selectors.pivotBar),
+        pivotHidden: (() => {
+          const node = firstMatch(selectors && selectors.pivotBar);
+          if (!node) return true;
+          return getComputedStyle(node).display === "none";
+        })(),
+        hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
+        hasPullHandle: !!document.getElementById("youview-pull-handle"),
+        commentCount: commentNodes().length,
+        commentSearch: !!document.getElementById("youview-comment-search"),
+        videoId: videoIdFromLocation(),
+        paused: video ? video.paused : null,
+        ended: video ? video.ended : null,
+        readyState: video ? video.readyState : 0,
+        strategy: NAV_METHOD,
+      };
     },
   };
 
