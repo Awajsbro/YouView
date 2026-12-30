@@ -453,7 +453,14 @@ class MainActivity : AppCompatActivity() {
             override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
                 if (session == playerSession) {
                     geckoMedia = mediaSession
-                    maybeForcePlay("mediaActivated")
+                    // Prefer helper play after canplay; media session play is a backup.
+                    if (!playing) {
+                        try {
+                            mediaSession.play()
+                        } catch (_: Exception) {
+                        }
+                        maybeForcePlay("mediaActivated")
+                    }
                 }
             }
 
@@ -763,18 +770,35 @@ class MainActivity : AppCompatActivity() {
                 val title = sanitizeTitle(json.optString("title"))
                 if (id.isNotBlank()) {
                     handlePlayerVideoId(id, UrlPolicy.watchUrl(id), source = type, title = title)
+                    // Never apply a foreign/stale title onto the new now-playing row.
+                    if (id == currentVideoId || id == expectedVideoId) {
+                        applyKnownTitle(title)
+                    }
                 }
-                applyKnownTitle(title)
                 // Trust the page's paused bit over a stale native playing flag.
-                if (json.has("playing")) {
+                if (json.has("playing") && (id.isBlank() || id == currentVideoId || id == expectedVideoId)) {
                     playing = json.optBoolean("playing")
                 }
                 updateMiniPlayButton()
                 rememberVideoDiag(json)
                 if (json.optBoolean("ended", false) && type == "videoState") {
-                    if (id.isNotBlank()) endReachedForVideoId = id
-                    Log.i(TAG, "endDetect reason=videoStateEnded id=$id")
-                    playNextFromQueue("videoStateEnded")
+                    if (id.isNotBlank() && (id == currentVideoId || id == expectedVideoId)) {
+                        endReachedForVideoId = id
+                        Log.i(TAG, "endDetect reason=videoStateEnded id=$id")
+                        playNextFromQueue("videoStateEnded")
+                    }
+                } else if (
+                    !userPausedPlayback &&
+                    android.os.SystemClock.elapsedRealtime() < forcePlayUntilElapsed &&
+                    !playing &&
+                    id.isNotBlank() &&
+                    id == expectedVideoId
+                ) {
+                    val diag = json.optJSONObject("diag")
+                    val vw = diag?.optInt("videoWidth", 0) ?: 0
+                    if (vw > 0) {
+                        maybeForcePlay("ready:$type")
+                    }
                 }
                 Log.i(TAG, "playerState playing=$playing mini=$miniPlayer id=$currentVideoId $lastVideoDiag")
                 if (miniPlayer) scheduleMiniTransform()
@@ -976,15 +1000,15 @@ class MainActivity : AppCompatActivity() {
         val id = UrlPolicy.videoId(url)
         // Capture previous id BEFORE we overwrite currentVideoId.
         val previousId = currentVideoId
-        val sameDocument =
-            preserveChrome &&
-                !previousId.isNullOrBlank() &&
-                id != null &&
-                id != previousId
+        // Keep a known title across queue advance; only clear on a cold open.
+        val titleForQueue = when {
+            preserveChrome && currentTitle.isNotBlank() -> currentTitle
+            else -> ""
+        }
         // Drop previous title so a new watch never inherits another video's name
         // or a stale "YouTube" placeholder.
         if (id != null && id != previousId) {
-            currentTitle = ""
+            if (!preserveChrome) currentTitle = ""
             hasStableMiniCrop = false
             videoCssLeft = 0f
             videoCssTop = 0f
@@ -1004,7 +1028,7 @@ class MainActivity : AppCompatActivity() {
         if (!id.isNullOrBlank()) {
             // Use video id until a real title arrives — never store "YouTube".
             queueStore.ensureNowPlaying(
-                QueueItem(id, currentTitle.ifBlank { id }, playUrl),
+                QueueItem(id, titleForQueue.ifBlank { id }, playUrl),
             )
             refreshQueue()
         }
@@ -1012,21 +1036,12 @@ class MainActivity : AppCompatActivity() {
             TAG,
             "openPlayer id=$id expected=$expectedVideoId url=$playUrl " +
                 "(from=$url preserve=$preserveChrome mini=$keepMini fs=$keepFs " +
-                "sameDoc=$sameDocument pip=$keepPip)",
+                "loadUri=true pip=$keepPip)",
         )
         playerSession.setActive(true)
-        if (sameDocument) {
-            // Same Gecko document: SPA navigate so autoplay is more likely than loadUri.
-            sendHelper(
-                playerSession,
-                JSONObject()
-                    .put("type", "navigateWatch")
-                    .put("url", playUrl)
-                    .put("videoId", id),
-            )
-        } else {
-            playerSession.loadUri(playUrl)
-        }
+        // Same path as a manual open: top-level loadUri. In-page location.assign
+        // plus early play() aborted the media fetch (see 14:59:11 playAttempt).
+        playerSession.loadUri(playUrl)
         if (keepMini) {
             miniPlayer = true
             applyPlayerLayout()
@@ -1063,18 +1078,43 @@ class MainActivity : AppCompatActivity() {
         }
         bindHelper(playerSession)
         armForcePlay(if (preserveChrome) "advance" else "open")
+        // Keep the native pull-down hit target above a reloading GeckoView.
+        if (!miniPlayer && !fullscreen) {
+            playerDragHandle.visibility = View.VISIBLE
+            playerDragHandle.bringToFront()
+        }
     }
 
     private fun armForcePlay(reason: String) {
         val now = android.os.SystemClock.elapsedRealtime()
-        forcePlayUntilElapsed = now + 8_000L
+        // Long enough for a cold watch load; JS only plays once media is ready.
+        forcePlayUntilElapsed = now + 20_000L
         userPausedPlayback = false
         val gen = ++playAttemptGeneration
-        Log.i(TAG, "forcePlay arm reason=$reason until=+8s gen=$gen")
-        listOf(200L, 600L, 1200L, 2200L, 4000L, 6500L).forEach { delay ->
+        Log.i(TAG, "forcePlay arm reason=$reason until=+20s gen=$gen expected=$expectedVideoId")
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "armPlay")
+                .put("expectedVideoId", expectedVideoId ?: "")
+                .put("windowMs", 20_000),
+        )
+        // Do not spam play() while videoWidth=0 — that aborts the fetch.
+        // Re-arm the helper after the document exists; play only on readiness.
+        listOf(800L, 2000L, 4500L, 9000L, 15000L).forEach { delay ->
             playerHost.postDelayed({
                 if (gen != playAttemptGeneration) return@postDelayed
-                maybeForcePlay("retry@$delay")
+                if (userPausedPlayback) return@postDelayed
+                if (android.os.SystemClock.elapsedRealtime() >= forcePlayUntilElapsed) return@postDelayed
+                if (playing) return@postDelayed
+                sendHelper(
+                    playerSession,
+                    JSONObject()
+                        .put("type", "armPlay")
+                        .put("expectedVideoId", expectedVideoId ?: "")
+                        .put("windowMs", (forcePlayUntilElapsed - android.os.SystemClock.elapsedRealtime()).toInt().coerceAtLeast(1000)),
+                )
+                maybeForcePlay("arm@$delay")
             }, delay)
         }
     }
@@ -1083,17 +1123,13 @@ class MainActivity : AppCompatActivity() {
         if (!playerOpen) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (userPausedPlayback || now >= forcePlayUntilElapsed) return
+        if (playing) return
         Log.i(
             TAG,
             "forcePlay try reason=$reason mini=$miniPlayer fs=$fullscreen " +
                 "pip=${isInPictureInPictureMode} expected=$expectedVideoId playingHint=$playing",
         )
-        // Do not set playing=true here — wait for playAttempt / onPlay / videoState
-        // so a stale previous-video "playing" cannot mask a paused successor.
-        try {
-            geckoMedia?.play()
-        } catch (_: Exception) {
-        }
+        // Helper gates on expected id + videoWidth/readyState before calling play().
         sendHelper(
             playerSession,
             JSONObject()
@@ -1312,6 +1348,8 @@ class MainActivity : AppCompatActivity() {
             params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
             params.bottomToTop = R.id.bottomBar
             params.bottomToBottom = ConstraintLayout.LayoutParams.UNSET
+            playerHost.bringToFront()
+            playerDragHandle.bringToFront()
             bottomBar.bringToFront()
             playerHost.post {
                 if (playerView.width > 0 && playerView.height >= playerView.width) {

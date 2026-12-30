@@ -24,6 +24,10 @@
   let uiMode = "expanded";
   let savedBrowseScrollY = 0;
   let savedBrowseScrollUrl = "";
+  let armPlayExpected = "";
+  let armPlayUntil = 0;
+  let lastArmLogKey = "";
+  let lastArmLogAt = 0;
   const NEAR_END_SECONDS = 0.75;
   // Seeking the scrubber to the end often lands 1–2s early before YT shows Up next.
   const SEEK_END_SECONDS = 2.5;
@@ -272,7 +276,17 @@
       }
     }
 
-    pullArmed = inPlayerArea(event.target) && !!videoIdFromLocation() && uiMode !== "mini" && uiMode !== "pip";
+    // Allow pull-down during watch loads (v= may be briefly missing after advance).
+    const onWatchPage =
+      !!videoIdFromLocation() ||
+      location.pathname.indexOf("/watch") >= 0 ||
+      uiMode === "expanded" ||
+      uiMode === "fullscreen";
+    pullArmed =
+      inPlayerArea(event.target) &&
+      onWatchPage &&
+      uiMode !== "mini" &&
+      uiMode !== "pip";
     pullMoved = false;
     pullStartY = touch.clientY;
     pullStartX = touch.clientX;
@@ -454,7 +468,7 @@
     if (!video) return;
     if (!video.__youviewHooked) {
       video.__youviewHooked = true;
-      ["play", "pause", "ended", "timeupdate", "seeked", "emptied", "loadedmetadata"].forEach((name) => {
+      ["play", "pause", "ended", "timeupdate", "seeked", "emptied", "loadedmetadata", "canplay", "loadeddata"].forEach((name) => {
         video.addEventListener(name, () => {
           const id = videoIdFromLocation();
           if (name === "ended") emitEnded("ended", video);
@@ -465,6 +479,9 @@
           if (name === "timeupdate") {
             maybeEmitNearEnd(video);
             maybeAdvanceFromUpNext();
+          }
+          if (name === "canplay" || name === "loadeddata" || name === "loadedmetadata") {
+            tryArmedPlay(name);
           }
           if (name === "pause") {
             // Paused at/near the end is another path YouTube uses instead of ended.
@@ -483,6 +500,7 @@
     }
     maybeEmitNearEnd(video);
     maybeAdvanceFromUpNext();
+    tryArmedPlay("hook");
   }
 
   function ensurePullHandle() {
@@ -922,7 +940,104 @@
     }
   }
 
+  function armPlay(expectedId, windowMs) {
+    armPlayExpected = expectedId || videoIdFromLocation() || "";
+    armPlayUntil = Date.now() + (windowMs || 20000);
+    try {
+      sessionStorage.setItem("youviewArmPlayId", armPlayExpected);
+      sessionStorage.setItem("youviewArmPlayUntil", String(armPlayUntil));
+    } catch (_) {}
+    tryArmedPlay("arm");
+  }
+
+  function restoreArmPlay() {
+    try {
+      const id = sessionStorage.getItem("youviewArmPlayId") || "";
+      const until = parseInt(sessionStorage.getItem("youviewArmPlayUntil") || "0", 10) || 0;
+      if (id && until > Date.now()) {
+        armPlayExpected = id;
+        armPlayUntil = until;
+      }
+    } catch (_) {}
+  }
+
+  function clearArmPlay() {
+    armPlayExpected = "";
+    armPlayUntil = 0;
+    try {
+      sessionStorage.removeItem("youviewArmPlayId");
+      sessionStorage.removeItem("youviewArmPlayUntil");
+    } catch (_) {}
+  }
+
+  function logArmPlay(payload) {
+    const key = (payload.error || "ok") + ":" + (payload.videoId || "") + ":" + (payload.method || "");
+    const now = Date.now();
+    if (key === lastArmLogKey && now - lastArmLogAt < 900) return;
+    lastArmLogKey = key;
+    lastArmLogAt = now;
+    send(payload);
+  }
+
+  function tryArmedPlay(reason) {
+    if (!armPlayExpected || Date.now() > armPlayUntil) return false;
+    const id = videoIdFromLocation();
+    if (!id || id !== armPlayExpected) {
+      logArmPlay({
+        type: "playAttempt",
+        method: reason || "armed",
+        videoId: id || "",
+        currentTime: 0,
+        paused: true,
+        error: id ? "wrong-id" : "no-id",
+        expectedVideoId: armPlayExpected,
+      });
+      return false;
+    }
+    const video = videoEl();
+    if (!video) {
+      logArmPlay({
+        type: "playAttempt",
+        method: reason || "armed",
+        videoId: id,
+        currentTime: 0,
+        paused: true,
+        error: "no-video",
+        expectedVideoId: armPlayExpected,
+      });
+      return false;
+    }
+    if (video.videoWidth <= 0 || video.readyState < 2) {
+      logArmPlay({
+        type: "playAttempt",
+        method: reason || "armed",
+        videoId: id,
+        currentTime: video.currentTime || 0,
+        paused: !!video.paused,
+        error: "not-ready w=" + video.videoWidth + " rs=" + video.readyState,
+        expectedVideoId: armPlayExpected,
+      });
+      return false;
+    }
+    if (!video.paused && !video.ended) {
+      clearArmPlay();
+      logArmPlay({
+        type: "playAttempt",
+        method: reason || "armed",
+        videoId: id,
+        currentTime: video.currentTime || 0,
+        paused: false,
+        error: "",
+        expectedVideoId: id,
+      });
+      return true;
+    }
+    attemptPlay(reason || "armed-play");
+    return true;
+  }
+
   function attemptPlay(method) {
+    const expected = armPlayExpected || "";
     const video = videoEl();
     const id = videoIdFromLocation();
     const report = (error) => {
@@ -933,30 +1048,49 @@
         currentTime: video ? video.currentTime : 0,
         paused: video ? !!video.paused : true,
         error: error || "",
+        expectedVideoId: expected,
+        videoWidth: video ? video.videoWidth : 0,
+        readyState: video ? video.readyState : 0,
       });
     };
+    // Never play() against the wrong document or an unready element — that
+    // aborts YouTube's media fetch (see playAttempt aborted @ videoWidth=0).
+    if (expected && id && id !== expected) {
+      report("wrong-id");
+      return;
+    }
     if (!video) {
       report("no-video");
       return;
     }
+    if (video.videoWidth <= 0 || video.readyState < 2) {
+      report("not-ready w=" + video.videoWidth + " rs=" + video.readyState);
+      return;
+    }
     try { video.muted = false; } catch (_) {}
+    let usedApi = false;
+    try {
+      const api = ytPlayerApi();
+      if (api && typeof api.playVideo === "function") {
+        api.playVideo();
+        usedApi = true;
+      }
+    } catch (_) {}
     let rejected = "";
     try {
       const result = video.play();
       if (result && typeof result.then === "function") {
-        result.then(() => report("")).catch((err) => {
+        result.then(() => {
+          report(usedApi ? "" : "");
+          if (!video.paused) clearArmPlay();
+        }).catch((err) => {
           rejected = String(err && err.message ? err.message : err);
           report(rejected);
-          // Fallback: tap YT's big play button if HTML5 play() was blocked.
           try {
             const btn = document.querySelector(
-              ".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button[data-title-no-tooltip='Play']",
+              ".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button",
             );
             if (btn && video.paused) btn.click();
-          } catch (_) {}
-          try {
-            const api = ytPlayerApi();
-            if (api && typeof api.playVideo === "function") api.playVideo();
           } catch (_) {}
         });
         return;
@@ -965,16 +1099,7 @@
       rejected = String(err && err.message ? err.message : err);
     }
     report(rejected);
-    if (video.paused) {
-      try {
-        const btn = document.querySelector(".ytp-large-play-button, .ytm-large-play-button, button.ytp-play-button");
-        if (btn) btn.click();
-      } catch (_) {}
-      try {
-        const api = ytPlayerApi();
-        if (api && typeof api.playVideo === "function") api.playVideo();
-      } catch (_) {}
-    }
+    if (!video.paused) clearArmPlay();
   }
 
   function handleMessage(message) {
@@ -990,9 +1115,16 @@
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
     }
+    if (message.type === "armPlay") {
+      const onWatch =
+        !!videoIdFromLocation() ||
+        location.pathname.indexOf("/watch") >= 0 ||
+        /[?&]v=/.test(location.search);
+      if (!onWatch) return;
+      armPlay(message.expectedVideoId || "", message.windowMs || 20000);
+    }
     if (message.type === "navigateWatch") {
-      // background.js broadcasts to every tab — browse must ignore this or it
-      // location.assigns a watch URL and native re-opens with preserve=false.
+      // Kept for debugging; advance now uses native loadUri. Browse must ignore.
       const onWatch =
         !!videoIdFromLocation() ||
         location.pathname.indexOf("/watch") >= 0 ||
@@ -1003,16 +1135,16 @@
       if (!nextUrl && !nextId) return;
       endedSentFor = "";
       lastVideoId = nextId || "";
-      const target = nextUrl || ("https://m.youtube.com/watch?v=" + nextId);
+      armPlay(nextId, 20000);
       const loaded = tryLoadVideoById(nextId);
       if (!loaded) {
+        const target = nextUrl || ("https://m.youtube.com/watch?v=" + nextId);
         try {
           location.assign(target);
         } catch (_) {
           try { location.href = target; } catch (__) {}
         }
       }
-      [300, 800, 1600, 3000].forEach((ms) => setTimeout(() => attemptPlay("navigateWatch@" + ms), ms));
       setTimeout(() => reportState({ type: "videoChanged" }), 500);
     }
     if (message.type === "debugSeekNearEnd") {
@@ -1050,7 +1182,10 @@
       }
     }
     if (message.type === "play") {
-      attemptPlay(message.reason || "nativePlay");
+      if (message.expectedVideoId) {
+        armPlay(message.expectedVideoId, Math.max(1000, armPlayUntil - Date.now()));
+      }
+      tryArmedPlay(message.reason || "nativePlay");
     }
     if (message.type === "pause") {
       const video = videoEl();
@@ -1072,6 +1207,7 @@
     hideFeedAds();
     hookVideo();
     maybeAdvanceFromUpNext();
+    tryArmedPlay("tick");
     ensureCommentSearch();
     ensureWatchQueueButton();
     ensurePullHandle();
@@ -1204,9 +1340,11 @@
       savedBrowseScrollY = parseInt(sessionStorage.getItem("youviewScrollY") || "0", 10) || 0;
       savedBrowseScrollUrl = sessionStorage.getItem("youviewScrollUrl") || "";
     } catch (_) {}
+    restoreArmPlay();
     setInterval(tick, 400);
     tick();
     reportState();
+    tryArmedPlay("init");
   }).catch((err) => {
     console.warn("youView helper failed", err);
   });
