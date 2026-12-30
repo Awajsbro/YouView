@@ -20,6 +20,23 @@ ytm-app {
   margin-bottom: 0 !important;
 }
 
+/*
+ * Watch page only (html.youview-watch): hide the mobile top bar with "Open App"
+ * so the player sits at the top. Scoped to watch so browse/search keep search UI.
+ */
+html.youview-watch ytm-mobile-topbar-renderer,
+html.youview-watch ytm-topbar-menu-button-renderer,
+html.youview-watch .mobile-topbar-header,
+html.youview-watch #header-bar {
+  display: none !important;
+  height: 0 !important;
+  max-height: 0 !important;
+  min-height: 0 !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  overflow: hidden !important;
+}
+
 #youview-comment-search {
   display: flex;
   gap: 8px;
@@ -109,131 +126,26 @@ ytm-app {
   background: rgba(255, 255, 255, 0.7);
 }
 
-html.youview-mini ytm-mobile-topbar-renderer,
-html.youview-mini ytm-pivot-bar-renderer,
-html.youview-mini ytm-watch-metadata,
-html.youview-mini ytm-slim-video-metadata-renderer,
-html.youview-mini .related-items-container,
-html.youview-mini ytm-item-section-renderer,
-html.youview-mini #youview-comment-search,
+/* Chrome-only mode classes. Do NOT force position:fixed / inset:0 on the player —
+   that blacks the GeckoView TextureView. Mini is native clip/scale; FS is YouTube. */
 html.youview-mini #youview-pull-handle,
-html.youview-pip ytm-mobile-topbar-renderer,
-html.youview-pip ytm-pivot-bar-renderer,
-html.youview-pip ytm-watch-metadata,
-html.youview-pip .related-items-container,
+html.youview-pip #youview-pull-handle,
+html.youview-fullscreen #youview-pull-handle,
+html.youview-fullscreen #youview-comment-search,
 html.youview-pip #youview-comment-search,
-html.youview-pip #youview-pull-handle {
+html.youview-mini #youview-comment-search {
   display: none !important;
 }
 
 html.youview-fullscreen ytm-mobile-topbar-renderer,
 html.youview-fullscreen ytm-pivot-bar-renderer,
-html.youview-fullscreen ytm-watch-metadata,
-html.youview-fullscreen ytm-slim-video-metadata-renderer,
-html.youview-fullscreen .related-items-container,
-html.youview-fullscreen ytm-item-section-renderer,
-html.youview-fullscreen ytm-single-column-watch-next-results-renderer,
-html.youview-fullscreen #youview-comment-search,
-html.youview-fullscreen #youview-pull-handle {
+html.youview-fullscreen .mobile-topbar-header,
+html.youview-fullscreen #header-bar,
+html.youview-pip ytm-mobile-topbar-renderer,
+html.youview-pip ytm-pivot-bar-renderer {
   display: none !important;
-}
-
-/* Mini: pin the player/video into the docked 16:9 GeckoView (native sizes the view). */
-html.youview-mini,
-html.youview-mini body,
-html.youview-mini ytm-app,
-html.youview-mini #app,
-html.youview-mini ytm-watch {
-  background: #000 !important;
-  overflow: hidden !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  width: 100% !important;
-  height: 100% !important;
-}
-html.youview-mini .html5-video-player,
-html.youview-mini #movie_player,
-html.youview-mini ytm-player,
-html.youview-mini ytm-watch-player,
-html.youview-mini #player,
-html.youview-mini .player-container,
-html.youview-mini .player-wrapper {
-  position: fixed !important;
-  inset: 0 !important;
-  width: 100% !important;
-  height: 100% !important;
-  max-width: none !important;
-  max-height: none !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  z-index: 2147483646 !important;
-  background: #000 !important;
-  overflow: hidden !important;
-}
-html.youview-mini .ytp-chrome-bottom,
-html.youview-mini .ytp-chrome-top,
-html.youview-mini .player-controls-background,
-html.youview-mini .ytm-bottom-sheet-overlay,
-html.youview-mini ytm-custom-control {
-  display: none !important;
-}
-html.youview-mini video,
-html.youview-pip video {
-  object-fit: cover !important;
-  width: 100% !important;
-  height: 100% !important;
-  max-height: none !important;
-}
-
-html.youview-fullscreen video {
-  object-fit: contain !important;
-}
-
-/* Force the player to fill the GeckoView when native immersive fullscreen is on.
-   CSS-only — do not rely on document.fullscreenElement (blacks the surface). */
-html.youview-fullscreen,
-html.youview-fullscreen body,
-html.youview-fullscreen ytm-app,
-html.youview-fullscreen #app {
-  background: #000 !important;
-  overflow: hidden !important;
-  width: 100% !important;
-  height: 100% !important;
-}
-html.youview-fullscreen .html5-video-player,
-html.youview-fullscreen #movie_player,
-html.youview-fullscreen ytm-watch-player,
-html.youview-fullscreen ytm-player,
-html.youview-fullscreen #player,
-html.youview-fullscreen .player-container,
-html.youview-fullscreen .player-wrapper {
-  position: fixed !important;
-  inset: 0 !important;
-  width: 100% !important;
-  height: 100% !important;
-  max-width: none !important;
-  max-height: none !important;
-  margin: 0 !important;
-  z-index: 2147483646 !important;
-  background: #000 !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-}
-html.youview-fullscreen video {
-  width: 100% !important;
-  height: 100% !important;
-  max-height: none !important;
-  object-fit: contain !important;
-  object-position: center center !important;
-}
-/* Keep captions centered with the video frame. */
-html.youview-fullscreen .captions-text,
-html.youview-fullscreen .ytp-caption-window-container,
-html.youview-fullscreen .caption-window {
-  left: 50% !important;
-  right: auto !important;
-  transform: translateX(-50%) !important;
-  width: auto !important;
-  max-width: 90% !important;
+  height: 0 !important;
+  max-height: 0 !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
 }

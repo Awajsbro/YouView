@@ -33,40 +33,7 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
-        <LinearLayout
-            android:id="@+id/playerActions"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top"
-            android:background="#CC0F0F0F"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:padding="8dp">
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnOpenQueue"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="6dp"
-                android:layout_weight="1"
-                android:text="@string/player_open_queue"
-                android:textAllCaps="false"
-                android:textColor="@android:color/white"
-                app:backgroundTint="@color/yt_red" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnCommentSearch"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:text="@string/player_search_comments"
-                android:textAllCaps="false"
-                android:textColor="@android:color/white"
-                app:backgroundTint="@color/yt_red" />
-        </LinearLayout>
-
-        <!-- Above playerActions so pull-down works even when GeckoView eats touches. -->
+        <!-- Thin native pull-down hit target above the GeckoView. Hidden in fullscreen. -->
         <View
             android:id="@+id/playerDragHandle"
             android:layout_width="match_parent"

@@ -6,17 +6,61 @@ import org.junit.Test
 
 class OrientationPolicyTest {
     @Test
-    fun landscapeOpensFullscreenOnlyWhenPlayerIsOpen() {
+    fun landscapeOpensFullscreenOnlyWhenPlayerIsExpanded() {
         assertTrue(OrientationPolicy.shouldEnterFullscreen(true, true))
         assertFalse(OrientationPolicy.shouldEnterFullscreen(true, false))
-        assertTrue(OrientationPolicy.shouldExitFullscreen(false, true))
-        assertFalse(OrientationPolicy.shouldExitFullscreen(true, true))
+        assertFalse(OrientationPolicy.shouldEnterFullscreen(false, true))
     }
 
     @Test
-    fun portraitAndReversePortraitLeaveFullscreen() {
-        // Reverse portrait is reported as ORIENTATION_PORTRAIT by Android.
-        assertTrue(OrientationPolicy.shouldExitFullscreen(isLandscape = false, fullscreen = true))
-        assertFalse(OrientationPolicy.shouldEnterFullscreen(isLandscape = false, playerOpen = true))
+    fun portraitLeavesFullscreenAfterLandscapeWasSeen() {
+        assertTrue(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = false,
+                fullscreen = true,
+                reachedLandscape = true,
+                holdPortraitFullscreen = false,
+            ),
+        )
+        assertTrue(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = false,
+                fullscreen = true,
+                reachedLandscape = true,
+                holdPortraitFullscreen = true,
+            ),
+        )
+    }
+
+    @Test
+    fun portraitHoldKeepsManualFullscreenUntilLandscape() {
+        assertFalse(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = false,
+                fullscreen = true,
+                reachedLandscape = false,
+                holdPortraitFullscreen = true,
+            ),
+        )
+        assertTrue(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = false,
+                fullscreen = true,
+                reachedLandscape = false,
+                holdPortraitFullscreen = false,
+            ),
+        )
+    }
+
+    @Test
+    fun landscapeNeverExitsViaOrientationPolicy() {
+        assertFalse(
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = true,
+                fullscreen = true,
+                reachedLandscape = true,
+                holdPortraitFullscreen = false,
+            ),
+        )
     }
 }

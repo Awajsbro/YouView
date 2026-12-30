@@ -549,23 +549,36 @@
     } catch (_) {}
   }
 
-  function setUiMode(mode) {
-    // Native broadcasts helper messages to every tab. Never restyle the browse
-    // page, and do not restyle the watch page for mini/fullscreen either:
-    // CSS fill blacks the GeckoView surface. Mini is a native clip/scale.
+  function setUiMode(mode, opts) {
+    // Native may broadcast to every tab. Never restyle the browse page.
+    // Mini is a native clip/scale — do not add fill CSS classes that black the surface.
+    // Fullscreen chrome class only hides topbar/handle; YouTube paints the video.
+    const options = opts || {};
+    document.documentElement.classList.remove(
+      "youview-mini",
+      "youview-pip",
+      "youview-fullscreen",
+      "youview-watch",
+    );
     if (!videoIdFromLocation()) {
       uiMode = "expanded";
-      document.documentElement.classList.remove("youview-mini", "youview-pip", "youview-fullscreen");
       ensurePullHandle();
       ensureWatchQueueButton();
       return;
     }
     uiMode = mode || "expanded";
-    document.documentElement.classList.remove("youview-mini", "youview-pip", "youview-fullscreen");
+    document.documentElement.classList.add("youview-watch");
     if (uiMode === "fullscreen") {
-      clickFullscreenButton();
-    } else if (document.fullscreenElement) {
-      exitPlayerFullscreen();
+      document.documentElement.classList.add("youview-fullscreen");
+      const already = options.alreadyFullscreen || !!document.fullscreenElement;
+      if (options.requestYoutube !== false && !already) {
+        clickFullscreenButton();
+      }
+    } else if (uiMode === "pip") {
+      document.documentElement.classList.add("youview-pip");
+      if (document.fullscreenElement) exitPlayerFullscreen();
+    } else {
+      if (document.fullscreenElement) exitPlayerFullscreen();
     }
     ensurePullHandle();
     ensureWatchQueueButton();
@@ -575,7 +588,12 @@
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
-    if (message.type === "enterFullscreen") setUiMode("fullscreen");
+    if (message.type === "enterFullscreen") {
+      setUiMode("fullscreen", {
+        requestYoutube: message.requestYoutube !== false,
+        alreadyFullscreen: !!message.alreadyFullscreen,
+      });
+    }
     if (message.type === "exitFullscreen") setUiMode("expanded");
     if (message.type === "focusCommentSearch") {
       openComments();
@@ -609,6 +627,12 @@
     clickSkipAds();
     hideFeedAds();
     hookVideo();
+    // Keep watch-topbar CSS applied even before native setUiMode arrives.
+    if (videoIdFromLocation()) {
+      document.documentElement.classList.add("youview-watch");
+    } else {
+      document.documentElement.classList.remove("youview-watch", "youview-fullscreen", "youview-pip");
+    }
     ensureCommentSearch();
     ensureWatchQueueButton();
     ensurePullHandle();

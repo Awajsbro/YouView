@@ -44,8 +44,7 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
     private lateinit var browseView: GeckoView
     private lateinit var playerView: GeckoView
-    private lateinit var playerHost: View
-    private lateinit var playerActions: View
+    private lateinit var playerHost: FrameLayout
     private lateinit var playerDragHandle: View
     private lateinit var miniChrome: View
     private lateinit var miniTitle: TextView
@@ -71,6 +70,15 @@ class MainActivity : AppCompatActivity() {
     private var fullscreen = false
     /** True only while GeckoSession reports DOM/content fullscreen. */
     private var geckoFullscreen = false
+    /** True after this fullscreen session has been in landscape at least once. */
+    private var fullscreenReachedLandscape = false
+    /**
+     * True when fullscreen was entered from portrait via YouTube's button, so we
+     * hold until landscape is reached (avoids bouncing out during forced rotate).
+     */
+    private var holdPortraitFullscreen = false
+    /** Ignore gecko fullscreen transitions briefly after a deliberate collapse. */
+    private var suppressFullscreenUntilElapsed = 0L
     private var playing = false
     private var currentVideoId: String? = null
     private var currentTitle: String = ""
@@ -153,7 +161,6 @@ class MainActivity : AppCompatActivity() {
         browseView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
         playerView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
         playerHost = findViewById(R.id.playerHost)
-        playerActions = findViewById(R.id.playerActions)
         playerDragHandle = findViewById(R.id.playerDragHandle)
         miniChrome = findViewById(R.id.miniChrome)
         miniTitle = findViewById(R.id.miniTitle)
@@ -308,12 +315,26 @@ class MainActivity : AppCompatActivity() {
             override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
                 if (session != playerSession) return
                 geckoFullscreen = fullScreen
-                Log.i(TAG, "gecko onFullScreen=$fullScreen landscape=${isLandscape()} diag=$lastVideoDiag")
+                Log.i(
+                    TAG,
+                    "gecko onFullScreen=$fullScreen landscape=${isLandscape()} mini=$miniPlayer " +
+                        "fs=$fullscreen suppress=${android.os.SystemClock.elapsedRealtime() < suppressFullscreenUntilElapsed} " +
+                        "diag=$lastVideoDiag",
+                )
                 if (fullScreen) {
-                    // YouTube's own fullscreen paints the video; hide our chrome and
-                    // rotate horizontal videos. Do not restyle the page with CSS.
-                    enterFullscreen(requestYoutube = false)
-                } else if (fullscreen && !isLandscape() && !isInPictureInPictureMode) {
+                    // A swipe-to-mini must never promote into fullscreen. YouTube
+                    // sometimes emits onFullScreen right after the dock resize.
+                    if (miniPlayer ||
+                        android.os.SystemClock.elapsedRealtime() < suppressFullscreenUntilElapsed
+                    ) {
+                        Log.i(TAG, "ignore gecko fullscreen while mini/suppressed; exiting DOM FS")
+                        clearGeckoFullscreen()
+                        return
+                    }
+                    enterFullscreen(requestYoutube = false, fromGecko = true)
+                } else if (fullscreen && !isInPictureInPictureMode) {
+                    // Always leave app fullscreen when YouTube exits, even if still
+                    // landscape — otherwise orientation stays locked.
                     exitFullscreen()
                 }
             }
@@ -362,21 +383,10 @@ class MainActivity : AppCompatActivity() {
                 R.id.tab_shorts -> browseSession.loadUri(UrlPolicy.tabUrl(HomeTab.SHORTS))
                 R.id.tab_subscriptions -> browseSession.loadUri(UrlPolicy.tabUrl(HomeTab.SUBSCRIPTIONS))
                 R.id.tab_library -> browseSession.loadUri(UrlPolicy.tabUrl(HomeTab.LIBRARY))
-                R.id.tab_queue -> {
-                    queuePanel.visibility = View.VISIBLE
-                    refreshQueue()
-                    updateChecker.check(true)
-                }
+                R.id.tab_queue -> showQueuePanel()
             }
             if (playerOpen && !miniPlayer && item.itemId != R.id.tab_queue) collapsePlayer()
             true
-        }
-        findViewById<View>(R.id.btnOpenQueue).setOnClickListener {
-            queuePanel.visibility = View.VISIBLE
-            refreshQueue()
-        }
-        findViewById<View>(R.id.btnCommentSearch).setOnClickListener {
-            sendHelper(playerSession, JSONObject().put("type", "focusCommentSearch"))
         }
         findViewById<ImageButton>(R.id.btnMiniClose).setOnClickListener { closePlayer() }
         btnMiniPlay.setOnClickListener {
@@ -547,9 +557,17 @@ class MainActivity : AppCompatActivity() {
                 rememberVideoDiag(json)
                 Log.i(TAG, "playerState playing=$playing mini=$miniPlayer id=$currentVideoId $lastVideoDiag")
                 if (miniPlayer) applyMiniTransform()
-                if (!miniPlayer && !fullscreen) placePlayerActionsBelowVideo()
             }
         }
+    }
+
+    private fun showQueuePanel() {
+        queuePanel.visibility = View.VISIBLE
+        // playerHost.bringToFront() during fullscreen leaves the panel behind.
+        queuePanel.bringToFront()
+        bottomBar.bringToFront()
+        refreshQueue()
+        updateChecker.check(true)
     }
 
     private fun rememberVideoDiag(json: JSONObject) {
@@ -607,6 +625,7 @@ class MainActivity : AppCompatActivity() {
         if (!UrlPolicy.isAllowed(url)) return
         playerOpen = true
         miniPlayer = false
+        suppressFullscreenUntilElapsed = 0L
         val id = UrlPolicy.videoId(url)
         // Drop previous title so a new watch never inherits another video's name
         // or a stale "YouTube" placeholder.
@@ -641,11 +660,17 @@ class MainActivity : AppCompatActivity() {
         }
         Log.i(TAG, "collapsePlayer playing=$playing view=${expandedPlayerW}x$expandedPlayerH diag=$lastVideoDiag")
         miniPlayer = true
+        // Ignore the gecko onFullScreen=true that YouTube often emits right after
+        // the dock resize — a downward swipe must only collapse.
+        suppressFullscreenUntilElapsed = android.os.SystemClock.elapsedRealtime() + 1500L
         if (fullscreen) {
             fullscreen = false
+            fullscreenReachedLandscape = false
+            holdPortraitFullscreen = false
             showSystemBars()
-            clearGeckoFullscreen()
         }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        clearGeckoFullscreen()
         browseSession.setActive(true)
         playerSession.setActive(true)
         applyPlayerLayout()
@@ -657,6 +682,7 @@ class MainActivity : AppCompatActivity() {
     private fun expandPlayer() {
         if (!playerOpen) return
         miniPlayer = false
+        suppressFullscreenUntilElapsed = 0L
         queuePanel.visibility = View.GONE
         applyPlayerLayout()
         sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
@@ -669,6 +695,10 @@ class MainActivity : AppCompatActivity() {
         playing = false
         fullscreen = false
         geckoFullscreen = false
+        fullscreenReachedLandscape = false
+        holdPortraitFullscreen = false
+        suppressFullscreenUntilElapsed = 0L
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         showSystemBars()
         playerSession.loadUri("about:blank")
         applyPlayerLayout()
@@ -684,8 +714,8 @@ class MainActivity : AppCompatActivity() {
             browseView.visibility = View.VISIBLE
             bottomBar.visibility = View.VISIBLE
             miniChrome.visibility = View.GONE
-            playerActions.visibility = View.GONE
             resetPlayerViewLayout()
+            bottomBar.bringToFront()
             return
         }
         playerHost.visibility = View.VISIBLE
@@ -694,7 +724,6 @@ class MainActivity : AppCompatActivity() {
             browseView.visibility = View.GONE
             bottomBar.visibility = View.GONE
             queuePanel.visibility = View.GONE
-            playerActions.visibility = View.GONE
             miniChrome.visibility = View.GONE
             playerDragHandle.visibility = View.GONE
             resetPlayerViewLayout()
@@ -707,7 +736,6 @@ class MainActivity : AppCompatActivity() {
         } else if (miniPlayer) {
             browseView.visibility = View.VISIBLE
             bottomBar.visibility = View.VISIBLE
-            playerActions.visibility = View.GONE
             miniChrome.visibility = View.VISIBLE
             playerDragHandle.visibility = View.GONE
             val miniH = (72 * density).toInt()
@@ -728,11 +756,12 @@ class MainActivity : AppCompatActivity() {
             playerView.layoutParams = pvLp
             miniTitle.text = currentTitle
             updateMiniPlayButton()
+            playerHost.bringToFront()
+            bottomBar.bringToFront()
             playerHost.post { applyMiniTransform() }
         } else {
             browseView.visibility = View.GONE
             bottomBar.visibility = View.VISIBLE
-            playerActions.visibility = View.VISIBLE
             miniChrome.visibility = View.GONE
             playerDragHandle.visibility = View.VISIBLE
             resetPlayerViewLayout()
@@ -741,12 +770,12 @@ class MainActivity : AppCompatActivity() {
             params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
             params.bottomToTop = R.id.bottomBar
             params.bottomToBottom = ConstraintLayout.LayoutParams.UNSET
+            bottomBar.bringToFront()
             playerHost.post {
                 if (playerView.width > 0) {
                     expandedPlayerW = playerView.width
                     expandedPlayerH = playerView.height
                 }
-                placePlayerActionsBelowVideo()
             }
         }
         playerHost.layoutParams = params
@@ -816,23 +845,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun placePlayerActionsBelowVideo() {
-        val hostW = playerHost.width
-        if (hostW <= 0) {
-            playerHost.post { placePlayerActionsBelowVideo() }
-            return
-        }
-        val videoH = if (videoCssH > 1f && videoInnerH > 1f && playerView.height > 0) {
-            (videoCssTop + videoCssH) * (playerView.height / videoInnerH)
-        } else {
-            hostW * 9f / 16f
-        }
-        val lp = playerActions.layoutParams as FrameLayout.LayoutParams
-        lp.gravity = Gravity.TOP
-        lp.topMargin = videoH.toInt().coerceAtLeast(0)
-        playerActions.layoutParams = lp
-    }
-
     fun playNextFromQueue() {
         val next = queueStore.playNext() ?: return
         openPlayer(next.url)
@@ -886,6 +898,9 @@ class MainActivity : AppCompatActivity() {
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "pip"))
         } else if (playerOpen) {
             fullscreen = false
+            fullscreenReachedLandscape = false
+            holdPortraitFullscreen = false
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             showSystemBars()
             applyPlayerLayout()
             applyOrientation(newConfig)
@@ -901,9 +916,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyOrientation(config: Configuration) {
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (OrientationPolicy.shouldEnterFullscreen(landscape, playerOpen && !miniPlayer)) {
-            enterFullscreen()
-        } else if (OrientationPolicy.shouldExitFullscreen(landscape, fullscreen) && !isInPictureInPictureMode) {
+        if (fullscreen && landscape) {
+            fullscreenReachedLandscape = true
+            holdPortraitFullscreen = false
+            // Unlock so the user can rotate back to portrait and exit FS.
+            if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            }
+        }
+        if (
+            !fullscreen &&
+            OrientationPolicy.shouldEnterFullscreen(landscape, playerOpen && !miniPlayer)
+        ) {
+            enterFullscreen(requestYoutube = true, fromGecko = false)
+        } else if (
+            OrientationPolicy.shouldExitFullscreen(
+                isLandscape = landscape,
+                fullscreen = fullscreen,
+                reachedLandscape = fullscreenReachedLandscape,
+                holdPortraitFullscreen = holdPortraitFullscreen,
+            ) && !isInPictureInPictureMode
+        ) {
             exitFullscreen()
         }
     }
@@ -926,27 +959,60 @@ class MainActivity : AppCompatActivity() {
         WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
     }
 
-    private fun enterFullscreen(requestYoutube: Boolean = true) {
+    private fun enterFullscreen(requestYoutube: Boolean = true, fromGecko: Boolean = false) {
         if (!playerOpen) return
-        Log.i(TAG, "enterFullscreen requestYoutube=$requestYoutube horizontal=${horizontalVideo()} diag=$lastVideoDiag")
+        if (miniPlayer ||
+            android.os.SystemClock.elapsedRealtime() < suppressFullscreenUntilElapsed
+        ) {
+            Log.i(TAG, "enterFullscreen ignored (mini/suppressed)")
+            clearGeckoFullscreen()
+            return
+        }
+        val already = fullscreen
+        Log.i(
+            TAG,
+            "enterFullscreen requestYoutube=$requestYoutube fromGecko=$fromGecko " +
+                "already=$already landscape=${isLandscape()} horizontal=${horizontalVideo()} diag=$lastVideoDiag",
+        )
         fullscreen = true
         miniPlayer = false
+        if (isLandscape()) {
+            fullscreenReachedLandscape = true
+            holdPortraitFullscreen = false
+        } else if (!already) {
+            // Manual FS from portrait: hold until landscape is seen so we don't bounce out.
+            holdPortraitFullscreen = true
+            fullscreenReachedLandscape = false
+        }
         hideSystemBars()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
-        if (horizontalVideo()) {
+        if (horizontalVideo() && !isLandscape()) {
+            // Nudge into landscape, then unlock once reached (see applyOrientation).
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else if (isLandscape()) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         }
-        if (requestYoutube && !geckoFullscreen) {
-            sendHelper(playerSession, JSONObject().put("type", "enterFullscreen"))
-        }
+        // Always tell the helper so the pull-handle / chrome class updates, even when
+        // Gecko already entered DOM fullscreen (avoid re-clicking the YT button).
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "enterFullscreen")
+                .put("requestYoutube", requestYoutube && !geckoFullscreen && !fromGecko)
+                .put("alreadyFullscreen", fromGecko || geckoFullscreen),
+        )
     }
 
     private fun exitFullscreen() {
         val wasFullscreen = fullscreen
-        Log.i(TAG, "exitFullscreen was=$wasFullscreen geckoFs=$geckoFullscreen")
+        Log.i(TAG, "exitFullscreen was=$wasFullscreen geckoFs=$geckoFullscreen landscape=${isLandscape()}")
         fullscreen = false
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        fullscreenReachedLandscape = false
+        holdPortraitFullscreen = false
+        // Force portrait chrome when leaving FS so YT's exit button cannot leave us
+        // stuck in landscape with immersive bars hidden.
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
         showSystemBars()
         clearGeckoFullscreen()
         applyPlayerLayout()
@@ -954,6 +1020,12 @@ class MainActivity : AppCompatActivity() {
         if (wasFullscreen || playerOpen) {
             sendHelper(playerSession, JSONObject().put("type", "exitFullscreen"))
         }
+        // Re-enable sensor after the portrait settle so later rotates work again.
+        playerHost.postDelayed({
+            if (!fullscreen) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            }
+        }, 400L)
     }
 
     private fun clearGeckoFullscreen() {
