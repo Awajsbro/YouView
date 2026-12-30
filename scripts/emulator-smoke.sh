@@ -23,7 +23,56 @@ adb_cmd() { adb "$@"; }
 
 log() { echo "$*" | tee -a "$SUMMARY"; }
 pass() { log "PASS: $*"; }
-fail() { log "FAIL: $*"; FAILS=$((FAILS + 1)); }
+
+dump_summary() {
+  local file="$1"
+  [[ -f "$file" ]] || { log "dump_summary: missing $file"; return; }
+  python3 - "$file" <<'PY' | tee -a "$SUMMARY"
+import re, sys
+path = sys.argv[1]
+text = open(path, errors="ignore").read()
+print(f"--- UI dump summary: {path} ({len(text)} bytes) ---")
+pkgs = sorted(set(re.findall(r'package="([^"]+)"', text)))
+print("packages:", ", ".join(pkgs) or "(none)")
+rids = sorted(set(re.findall(r'resource-id="([^"]+)"', text)))
+interesting = [r for r in rids if any(k in r for k in (
+    "bottomBar", "browseView", "playerHost", "playerView", "miniChrome",
+    "queuePanel", "tab_queue", "permission", "alertTitle", "button1", "button2",
+))]
+print("key resource-ids:", ", ".join(interesting[:40]) or "(none)")
+texts = []
+for m in re.finditer(r'\b(?:text|content-desc)="([^"]{1,80})"', text):
+    t = m.group(1).strip()
+    if t and t not in texts:
+        texts.append(t)
+print("texts/descs:", " | ".join(texts[:25]) or "(none)")
+if "Mise à jour disponible" in text or "permission_allow_button" in text:
+    print("NOTE: blocking dialog appears to be covering the app UI")
+if "unusual traffic" in text or "not a robot" in text or "Sign in to confirm" in text:
+    print("NOTE: YouTube bot/captcha wall signals present")
+print("--- end dump summary ---")
+PY
+}
+
+print_recent_logcat() {
+  log "--- recent logcat (YouView / AndroidRuntime / crash) ---"
+  adb_cmd logcat -d -v time -t 200 \
+    YouViewNav:I YouViewApp:I AndroidRuntime:E ActivityManager:I *:S 2>/dev/null \
+    | tee -a "$SUMMARY" || true
+  log "--- end logcat ---"
+}
+
+fail() {
+  log "FAIL: $*"
+  FAILS=$((FAILS + 1))
+  # Prefer the newest non-temp dump for diagnostics in the job log.
+  local latest
+  latest="$(ls -1t "$OUT"/*.xml 2>/dev/null | grep -v '/_dialog\.xml$' | head -n1 || true)"
+  if [[ -n "$latest" ]]; then
+    dump_summary "$latest"
+  fi
+  print_recent_logcat
+}
 
 wait_for_boot() {
   adb_cmd wait-for-device
@@ -233,7 +282,7 @@ wait_for_list_ui() {
       return 2
     fi
     if dump_has_id "${OUT}/${dest}.xml" bottomBar \
-      && { grep -Eq 'content-desc="[^"]*vues[^"]*"|content-desc="[^"]*views[^"]*"|text="Autres actions"|text="[^"]*vues"' "${OUT}/${dest}.xml"; }; then
+      && { grep -Eq 'content-desc="[^"]*(vues|views)[^"]*"|text="Autres actions"|text="Action menu"|text="More actions"' "${OUT}/${dest}.xml"; }; then
       return 0
     fi
     sleep 3
@@ -304,12 +353,30 @@ fi
 
 assert_content_below_status_bar "${OUT}/02-search.xml" "list"
 
+# YouTube a11y labels may be FR or EN even when the system locale is fr-FR.
+MENU_PAT='text="Autres actions"|text="Action menu"|text="Menu d.actions"|text="More actions"|text="Menu"'
+CARD_PAT='content-desc="[^"]*(vues|views)[^"]*"'
+
+ensure_list_page() {
+  uidump "_list-check"
+  if dump_has_id "${OUT}/_list-check.xml" bottomBar \
+    && grep -Eq 'content-desc="[^"]*(vues|views)[^"]*"|text="Action menu"|text="Autres actions"' "${OUT}/_list-check.xml"; then
+    return 0
+  fi
+  log "list page lost; reopening search results"
+  adb_cmd shell am start -a android.intent.action.VIEW -d "$SEARCH_URL" -n "$ACTIVITY" >/dev/null 2>&1 || true
+  sleep 8
+  wait_for_list_ui "_list-reopen" || true
+  screenshot "02-list-reopen"
+}
+
 # Before opening a video: add another list video to the queue via ⋮.
-log "Open Autres actions on a list card and tap Ajouter à la file"
+log "Open ⋮ / Action menu on a list card and tap Ajouter à la file"
 LIST_MENU=0
 for attempt in 1 2 3 4; do
+  ensure_list_page
   uidump "02b-menu-try${attempt}"
-  if bounds="$(first_bounds "${OUT}/02b-menu-try${attempt}.xml" 'text="Autres actions"|text="Menu d.actions"|text="More actions"' 2>/dev/null)"; then
+  if bounds="$(first_bounds "${OUT}/02b-menu-try${attempt}.xml" "$MENU_PAT" 2>/dev/null)"; then
     set -- $bounds
     tap_bounds_center "$1" "$2" "$3" "$4"
     LIST_MENU=1
@@ -329,27 +396,30 @@ if dump_has_text "${OUT}/02c-list-menu.xml" "Ajouter à la file"; then
     sleep 2
     screenshot "02d-list-queued"
   fi
-  # Ensure sheet is closed before tapping a card.
-  adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-  sleep 1
+  # Close sheet only if it looks open.
+  uidump "02d-after-add"
+  if dump_has_text "${OUT}/02d-after-add.xml" "Ajouter à la file" || dump_has_text "${OUT}/02d-after-add.xml" "Share"; then
+    adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+    sleep 1
+  fi
 else
   if [[ "$LIST_MENU" == "1" ]]; then
     fail "list menu opened but Ajouter à la file missing"
+    adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+    sleep 1
   else
-    fail "could not open Autres actions on list"
+    fail "could not open Action menu / Autres actions on list"
+    # Do NOT send BACK here — it navigates away from search results.
   fi
-  # Dismiss any sheet.
-  adb_cmd shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-  sleep 1
 fi
 
 # Tap a real watch card — never open watch via intent.
-log "Tap a video card from the list (content-desc with vues)"
+log "Tap a video card from the list (content-desc with views/vues)"
+ensure_list_page
 TAP_OK=0
 for attempt in 1 2 3 4 5; do
   uidump "02-search-try${attempt}"
-  # Prefer clickable nodes whose content-desc includes view counts ("vues").
-  if bounds="$(first_bounds "${OUT}/02-search-try${attempt}.xml" 'content-desc="[^"]*vues[^"]*"' 2>/dev/null)"; then
+  if bounds="$(first_bounds "${OUT}/02-search-try${attempt}.xml" "$CARD_PAT" 2>/dev/null)"; then
     set -- $bounds
     # Tap slightly above the title row to hit the thumbnail.
     local_y=$(( $2 - 120 ))
@@ -364,27 +434,30 @@ for attempt in 1 2 3 4 5; do
 done
 
 if [[ "$TAP_OK" != "1" ]]; then
-  fail "no video card with content-desc containing vues — cannot tap without bypassing root cause"
-  log "FAILS=$FAILS"
-  exit 1
+  fail "no video card with content-desc containing views/vues"
+  # Continue remaining scenarios so one CI run surfaces every failure.
+else
+  sleep 18
 fi
-sleep 18
 screenshot "03-watch"
 uidump "03-watch"
 
+PLAYER_OPEN=0
 if dump_has_id "${OUT}/03-watch.xml" playerHost; then
   pass "tapping video opened playerHost (player session)"
+  PLAYER_OPEN=1
 else
   fail "playerHost missing after tapping a list video — browse divert failed"
 fi
 
-if dump_has_text "${OUT}/03-watch.xml" "youview-watch-queue"; then
-  fail "legacy current-video add-to-queue button still present"
-else
-  pass "no current-video add-to-queue button on watch"
+if [[ "$PLAYER_OPEN" == "1" ]]; then
+  if dump_has_text "${OUT}/03-watch.xml" "youview-watch-queue"; then
+    fail "legacy current-video add-to-queue button still present"
+  else
+    pass "no current-video add-to-queue button on watch"
+  fi
+  assert_content_below_status_bar "${OUT}/03-watch.xml" "watch"
 fi
-
-assert_content_below_status_bar "${OUT}/03-watch.xml" "watch"
 
 # Pull-down inside the video / playerHost bounds.
 log "Swipe down inside video to mini-player"
@@ -519,8 +592,12 @@ print(f"PASS: landscape playerHost immersive bounds={[l,t,r,b]}")
 sys.exit(0)
 PY
 LAND_RC=${PIPESTATUS[0]}
-set -e
-if [[ "$LAND_RC" != "0" ]]; then FAILS=$((FAILS + 1)); fi
+# Stay in +e so later scenarios still run.
+if [[ "$LAND_RC" != "0" ]]; then
+  FAILS=$((FAILS + 1))
+  dump_summary "${OUT}/07-landscape.xml"
+  print_recent_logcat
+fi
 
 # System bars should be hidden in immersive — dump often omits them; check via dumpsys.
 if adb_cmd shell dumpsys window 2>/dev/null | tr -d '\r' | grep -Eq 'mSystemBarVisibility=0x800|SYSTEM_UI_FLAG_FULLSCREEN|immersive|mForceStatusBar=false'; then
@@ -551,7 +628,7 @@ uidump "09-related"
 MENU_OPENED=0
 for attempt in 1 2 3 4; do
   uidump "09-menu-try${attempt}"
-  if bounds="$(first_bounds "${OUT}/09-menu-try${attempt}.xml" 'text="Autres actions"|text="Menu d.actions"|text="More actions"|content-desc="[^"]*Menu[^"]*"' 2>/dev/null)"; then
+  if bounds="$(first_bounds "${OUT}/09-menu-try${attempt}.xml" "$MENU_PAT|content-desc=\"[^\"]*Menu[^\"]*\"" 2>/dev/null)"; then
     set -- $bounds
     tap_bounds_center "$1" "$2" "$3" "$4"
     MENU_OPENED=1
