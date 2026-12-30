@@ -76,6 +76,12 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    // aapt drops assets whose names start with '_' by default. WebExtension
+    // locale packs live in _locales/, so override the ignore pattern (same as
+    // Mozilla's geckoview_example) or uBlock/bgplay/YCS install as invalid.
+    androidResources {
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
+    }
     packaging {
         jniLibs {
             useLegacyPackaging = true

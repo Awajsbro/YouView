@@ -34,4 +34,11 @@
     <string name="update_later">Plus tard</string>
     <string name="update_error">Mise à jour impossible : %1$s</string>
     <string name="update_allow_unknown">Autorisez l’installation d’applications inconnues pour youView, puis relancez la mise à jour.</string>
+    <string name="crash_report_title">youView s’est arrêté</string>
+    <string name="crash_report_message">Un rapport de plantage de la session précédente est disponible. Vous pouvez le partager ou le copier pour faciliter le diagnostic.</string>
+    <string name="crash_report_share">Partager</string>
+    <string name="crash_report_copy">Copier</string>
+    <string name="crash_report_dismiss">Ignorer</string>
+    <string name="crash_report_share_subject">Rapport de plantage youView</string>
+    <string name="crash_report_copied">Rapport copié dans le presse-papiers</string>
 </resources>
