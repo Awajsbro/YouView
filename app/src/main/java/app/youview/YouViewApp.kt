@@ -6,6 +6,7 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
+import java.io.File
 
 class YouViewApp : Application() {
     lateinit var runtime: GeckoRuntime
@@ -43,6 +44,7 @@ class YouViewApp : Application() {
             return
         }
 
+        val geckoConfig = writeGeckoAutoplayConfig()
         runtime = GeckoRuntime.create(
             this,
             GeckoRuntimeSettings.Builder()
@@ -50,9 +52,32 @@ class YouViewApp : Application() {
                 .extensionsProcessEnabled(true)
                 .extensionsWebAPIEnabled(true)
                 .consoleOutput(true)
+                // Explicit path is read even for non-debuggable release APKs.
+                .configFilePath(geckoConfig.absolutePath)
                 .build(),
         )
         installExtensions()
+    }
+
+    /**
+     * Allow audible autoplay after queue advance / cold watch loads. Written to
+     * app-private storage and pointed at via [GeckoRuntimeSettings.Builder.configFilePath].
+     */
+    private fun writeGeckoAutoplayConfig(): File {
+        val file = File(filesDir, "geckoview-config.yaml")
+        val yaml = """
+            |prefs:
+            |  media.autoplay.default: 0
+            |  media.autoplay.blocking_policy: 0
+            |  media.block-autoplay-until-in-foreground: false
+            |""".trimMargin()
+        try {
+            file.writeText(yaml)
+            Log.i(TAG, "Wrote Gecko autoplay config ${file.absolutePath}")
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not write Gecko autoplay config", error)
+        }
+        return file
     }
 
     private fun installExtensions() {

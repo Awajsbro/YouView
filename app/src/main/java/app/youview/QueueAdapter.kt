@@ -4,6 +4,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 
@@ -38,11 +39,13 @@ class QueueAdapter(
         }
         holder.title.text = item.title.ifBlank { item.videoId }
         holder.title.alpha = if (playing) 1f else 0.85f
+        ThumbnailLoader.load(holder.thumb, item.videoId)
         holder.itemView.setOnClickListener { onPlay(holder.bindingAdapterPosition) }
         holder.remove.setOnClickListener { onRemove(holder.bindingAdapterPosition) }
     }
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
+        val thumb: ImageView = view.findViewById(R.id.queueThumb)
         val index: TextView = view.findViewById(R.id.queueIndex)
         val title: TextView = view.findViewById(R.id.queueTitle)
         val remove: ImageButton = view.findViewById(R.id.queueRemove)

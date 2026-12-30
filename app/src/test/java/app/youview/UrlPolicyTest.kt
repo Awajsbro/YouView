@@ -25,4 +25,13 @@ class UrlPolicyTest {
         assertEquals("dQw4w9WgXcQ", UrlPolicy.videoId("https://youtu.be/dQw4w9WgXcQ"))
         assertTrue(UrlPolicy.isWatchUrl("https://m.youtube.com/shorts/dQw4w9WgXcQ"))
     }
+
+    @Test
+    fun thumbnailUrlUsesYtimg() {
+        assertEquals(
+            "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+            UrlPolicy.thumbnailUrl("abc123"),
+        )
+        assertTrue(UrlPolicy.isAllowed(UrlPolicy.thumbnailUrl("abc123")))
+    }
 }

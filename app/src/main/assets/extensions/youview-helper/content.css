@@ -43,49 +43,50 @@ ytm-app {
   white-space: nowrap;
 }
 
-/* Styled like YouTube bottom-sheet menu rows (icon + label).
-   Force dark ink: YT mobile sheets are usually light; white-on-white made
-   « Ajouter à la file » invisible in CI screenshots. */
+/* Cloned YouTube menu rows keep their native layout; only ensure visibility.
+   Synthetic fallback rows use .youview-menu-queue-item. */
 #youview-menu-queue {
   display: block !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  cursor: pointer;
+}
+#youview-menu-queue.youview-menu-queue-item {
   width: 100%;
   border: 0;
   background: transparent !important;
-  color: #0f0f0f !important;
+  color: inherit;
   font: inherit;
   text-align: left;
   box-sizing: border-box;
   padding: 0;
   margin: 0;
-  cursor: pointer;
-  opacity: 1 !important;
-  visibility: visible !important;
 }
-#youview-menu-queue .youview-menu-queue-row {
+#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-row {
   display: flex;
   align-items: center;
   gap: 18px;
   padding: 12px 16px;
   min-height: 48px;
   box-sizing: border-box;
-  color: #0f0f0f !important;
+  color: inherit;
 }
-#youview-menu-queue .youview-menu-queue-icon {
+#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-icon {
   display: inline-flex;
   width: 24px;
   height: 24px;
-  color: #0f0f0f !important;
-  fill: #0f0f0f !important;
+  color: inherit;
+  fill: currentColor;
   flex: 0 0 auto;
 }
-#youview-menu-queue .youview-menu-queue-label {
-  color: #0f0f0f !important;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
+#youview-menu-queue.youview-menu-queue-item .youview-menu-queue-label {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: inherit;
 }
-#youview-menu-queue:active .youview-menu-queue-row {
-  background: rgba(0, 0, 0, 0.06);
+#youview-menu-queue.youview-menu-queue-item:active .youview-menu-queue-row {
+  background: rgba(128, 128, 128, 0.18);
 }
 
 #youview-pull-handle {
