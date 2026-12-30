@@ -19,14 +19,14 @@ class QueueStoreTest {
         assertEquals(listOf("a", "b", "c"), store.snapshot().map { it.videoId })
         assertEquals("a", store.nowPlaying()?.videoId)
 
-        // Opening another video promotes it without dropping the queued ones.
+        // Opening another video keeps only videos the user explicitly queued.
         store.ensureNowPlaying(QueueItem("d", "D", UrlPolicy.watchUrl("d")))
-        assertEquals(listOf("d", "a", "b", "c"), store.snapshot().map { it.videoId })
+        assertEquals(listOf("d", "b", "c"), store.snapshot().map { it.videoId })
         assertEquals(0, store.currentIndex)
 
         assertFalse(store.addAfterCurrent(QueueItem("d", "D", UrlPolicy.watchUrl("d"))))
-        assertEquals("a", store.playNext()?.videoId)
-        assertEquals(listOf("a", "b", "c"), store.snapshot().map { it.videoId })
+        assertEquals("b", store.playNext()?.videoId)
+        assertEquals(listOf("b", "c"), store.snapshot().map { it.videoId })
     }
 
     @Test

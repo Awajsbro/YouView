@@ -40,11 +40,12 @@ class QueueStore(private val file: File) {
     fun addAfterCurrent(item: QueueItem): Boolean {
         if (item.videoId.isBlank()) return false
         if (items.any { it.videoId == item.videoId }) return false
+        val queued = item.copy(queued = true)
         if (items.isEmpty()) {
-            items.add(item)
+            items.add(queued)
             currentIndex = 0
         } else {
-            items.add(item)
+            items.add(queued)
             currentIndex = 0
         }
         save()
@@ -59,21 +60,22 @@ class QueueStore(private val file: File) {
     fun ensureNowPlaying(item: QueueItem): QueueItem {
         require(item.videoId.isNotBlank())
         val incomingTitle = sanitizeStoredTitle(item.title)
-        val existing = items.indexOfFirst { it.videoId == item.videoId }
-        if (existing >= 0) {
-            val moved = items.removeAt(existing)
-            val keptTitle = sanitizeStoredTitle(moved.title)
-            val updated = moved.copy(
-                title = incomingTitle.ifBlank { keptTitle }.ifBlank { item.videoId },
-                url = item.url.ifBlank { moved.url },
-            )
-            items.add(0, updated)
-        } else {
-            items.add(
-                0,
-                item.copy(title = incomingTitle.ifBlank { item.videoId }),
-            )
-        }
+        val previous = items.toList()
+        val existing = previous.firstOrNull { it.videoId == item.videoId }
+        // Keep only videos the user explicitly queued. An auto-opened now-playing
+        // item must not survive when the user opens a different video.
+        val kept = previous.filter { it.queued && it.videoId != item.videoId }
+        val title = incomingTitle
+            .ifBlank { sanitizeStoredTitle(existing?.title.orEmpty()) }
+            .ifBlank { item.videoId }
+        val now = (existing ?: item).copy(
+            title = title,
+            url = item.url.ifBlank { existing?.url ?: item.url },
+            queued = existing?.queued == true || item.queued,
+        )
+        items.clear()
+        items.add(now)
+        items.addAll(kept)
         currentIndex = 0
         save()
         return items[0]
@@ -170,6 +172,7 @@ class QueueStore(private val file: File) {
                         videoId = obj.getString("videoId"),
                         title = obj.optString("title"),
                         url = obj.optString("url").ifBlank { UrlPolicy.watchUrl(obj.getString("videoId")) },
+                        queued = obj.optBoolean("queued", false),
                     ),
                 )
             }
@@ -184,6 +187,12 @@ class QueueStore(private val file: File) {
                 items.add(0, current)
             }
             currentIndex = 0
+            // Legacy files had no queued flag: treat every non-current row as explicit.
+            if (root.optInt("schema", 0) < 3) {
+                for (i in 1 until items.size) {
+                    items[i] = items[i].copy(queued = true)
+                }
+            }
             save()
         } catch (_: Exception) {
             items.clear()
@@ -199,13 +208,14 @@ class QueueStore(private val file: File) {
                 JSONObject()
                     .put("videoId", item.videoId)
                     .put("title", item.title)
-                    .put("url", item.url),
+                    .put("url", item.url)
+                    .put("queued", item.queued),
             )
         }
         val root = JSONObject()
             .put("currentIndex", currentIndex)
             .put("items", array)
-            .put("schema", 2)
+            .put("schema", 3)
         file.writeText(root.toString())
     }
 }

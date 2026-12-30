@@ -96,8 +96,41 @@
     return $(selectors && selectors.video) || document.querySelector("video");
   }
 
+  function videoDiag(video) {
+    if (!video) {
+      return {
+        hasVideo: false,
+        hidden: document.hidden,
+        fullscreen: !!document.fullscreenElement,
+      };
+    }
+    const rect = video.getBoundingClientRect();
+    const style = window.getComputedStyle(video);
+    return {
+      hasVideo: true,
+      paused: !!video.paused,
+      ended: !!video.ended,
+      rect: {
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      visibility: style.visibility,
+      display: style.display,
+      opacity: style.opacity,
+      videoWidth: video.videoWidth || 0,
+      videoHeight: video.videoHeight || 0,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      hidden: document.hidden,
+      fullscreen: !!document.fullscreenElement,
+    };
+  }
+
   function reportState(extra) {
     const video = videoEl();
+    const diag = videoDiag(video);
     send({
       type: extra && extra.type ? extra.type : "videoState",
       videoId: videoIdFromLocation(),
@@ -107,6 +140,7 @@
       ended: !!(video && video.ended),
       currentTime: video ? video.currentTime : 0,
       duration: video ? video.duration : 0,
+      diag,
     });
   }
 
@@ -357,6 +391,14 @@
           endedSentFor = id;
           send({ type: "ended", videoId: id, title: currentTitle(), url: location.href });
         }
+        if (name === "pause") {
+          send({
+            type: "pauseDiag",
+            videoId: id,
+            uiMode,
+            diag: videoDiag(video),
+          });
+        }
         if (name !== "timeupdate") reportState();
       });
     });
@@ -508,31 +550,31 @@
   }
 
   function setUiMode(mode) {
+    // Native broadcasts helper messages to every tab. Never restyle the browse
+    // page, and do not restyle the watch page for mini/fullscreen either:
+    // CSS fill blacks the GeckoView surface. Mini is a native clip/scale.
+    if (!videoIdFromLocation()) {
+      uiMode = "expanded";
+      document.documentElement.classList.remove("youview-mini", "youview-pip", "youview-fullscreen");
+      ensurePullHandle();
+      ensureWatchQueueButton();
+      return;
+    }
     uiMode = mode || "expanded";
-    document.documentElement.classList.toggle("youview-mini", uiMode === "mini");
-    document.documentElement.classList.toggle("youview-pip", uiMode === "pip");
-    document.documentElement.classList.toggle("youview-fullscreen", uiMode === "fullscreen");
-    // CSS-only immersive / mini. DOM requestFullscreen blacks the GeckoView
-    // surface in landscape (audio+captions continue). Leave any accidental
-    // DOM fullscreen when leaving immersive, but never enter it from here.
-    if (uiMode !== "fullscreen") {
+    document.documentElement.classList.remove("youview-mini", "youview-pip", "youview-fullscreen");
+    if (uiMode === "fullscreen") {
+      clickFullscreenButton();
+    } else if (document.fullscreenElement) {
       exitPlayerFullscreen();
     }
     ensurePullHandle();
-    ensureWatchQueueButton(); // removes legacy injected button if present
-    if (uiMode === "mini" || uiMode === "fullscreen") {
-      // Nudge play after layout changes that pause HTML5 video.
-      const video = videoEl();
-      if (video && video.paused && !video.ended) {
-        try { video.play(); } catch (_) {}
-      }
-    }
+    ensureWatchQueueButton();
+    reportState({ type: "videoState" });
   }
 
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
-    // Legacy enter/exit messages map to CSS mode only (no DOM fullscreen).
     if (message.type === "enterFullscreen") setUiMode("fullscreen");
     if (message.type === "exitFullscreen") setUiMode("expanded");
     if (message.type === "focusCommentSearch") {

@@ -3,6 +3,7 @@ package app.youview
 import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
@@ -83,8 +84,17 @@ class MainActivity : AppCompatActivity() {
     private var lastBrowseUrl: String = UrlPolicy.tabUrl(HomeTab.HOME)
     private var divertingWatchFromBrowse = false
     private var rootInsetsApplied = false
-    /** When true, MediaSession pause while mini is treated as intentional. */
-    private var userPausedMini = false
+    private var expandedPlayerW = 0
+    private var expandedPlayerH = 0
+    private var videoCssLeft = 0f
+    private var videoCssTop = 0f
+    private var videoCssW = 0f
+    private var videoCssH = 0f
+    private var videoInnerW = 0f
+    private var videoInnerH = 0f
+    private var videoPixelW = 0
+    private var videoPixelH = 0
+    private var lastVideoDiag = ""
 
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -138,6 +148,10 @@ class MainActivity : AppCompatActivity() {
     private fun bindViews() {
         browseView = findViewById(R.id.browseView)
         playerView = findViewById(R.id.playerView)
+        // TextureView can be scaled/clipped; SurfaceView ignores view transforms and
+        // often goes black when the GeckoView is resized.
+        browseView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+        playerView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
         playerHost = findViewById(R.id.playerHost)
         playerActions = findViewById(R.id.playerActions)
         playerDragHandle = findViewById(R.id.playerDragHandle)
@@ -292,13 +306,16 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
-                // Track Gecko DOM fullscreen so exitFullScreen() is only called when
-                // Gecko is actually in fullscreen (avoids "Not in fullscreen mode").
                 if (session != playerSession) return
                 geckoFullscreen = fullScreen
-                // Landscape immersive is driven by OrientationPolicy + CSS, not DOM FS.
-                // Ignore YouTube's own fullscreen requests for chrome; they black the surface.
-                Log.i(TAG, "gecko onFullScreen=$fullScreen landscape=${isLandscape()}")
+                Log.i(TAG, "gecko onFullScreen=$fullScreen landscape=${isLandscape()} diag=$lastVideoDiag")
+                if (fullScreen) {
+                    // YouTube's own fullscreen paints the video; hide our chrome and
+                    // rotate horizontal videos. Do not restyle the page with CSS.
+                    enterFullscreen(requestYoutube = false)
+                } else if (fullscreen && !isLandscape() && !isInPictureInPictureMode) {
+                    exitFullscreen()
+                }
             }
         }
         session.mediaSessionDelegate = object : MediaSession.Delegate {
@@ -316,14 +333,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
                 if (session != playerSession) return
-                // Mini dock resize / YouTube reflow often fires a spurious pause.
-                // Keep audio going unless the user tapped pause.
-                if (miniPlayer && !userPausedMini) {
-                    Log.i(TAG, "ignore pause while mini; re-issuing play")
-                    mediaSession.play()
-                    sendHelper(playerSession, JSONObject().put("type", "play"))
-                    return
-                }
+                Log.i(TAG, "mediaSession pause mini=$miniPlayer diag=$lastVideoDiag")
                 playing = false
                 updateMiniPlayButton()
                 startPlaybackService()
@@ -370,14 +380,7 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<ImageButton>(R.id.btnMiniClose).setOnClickListener { closePlayer() }
         btnMiniPlay.setOnClickListener {
-            if (playing) {
-                userPausedMini = true
-                pauseFromNotification()
-            } else {
-                userPausedMini = false
-                playFromNotification()
-            }
-            updateMiniPlayButton()
+            if (playing) pauseFromNotification() else playFromNotification()
         }
         miniChrome.setOnClickListener { expandPlayer() }
         findViewById<View>(R.id.btnClearQueue).setOnClickListener {
@@ -522,6 +525,11 @@ class MainActivity : AppCompatActivity() {
                 refreshQueue()
             }
             "ended" -> playNextFromQueue()
+            "pauseDiag" -> {
+                if (fromBrowse) return
+                rememberVideoDiag(json)
+                Log.i(TAG, "pauseDiag mini=$miniPlayer fs=$fullscreen geckoFs=$geckoFullscreen $lastVideoDiag")
+            }
             "videoChanged", "videoState" -> {
                 if (fromBrowse) return
                 val id = json.optString("videoId")
@@ -536,8 +544,33 @@ class MainActivity : AppCompatActivity() {
                 applyKnownTitle(title)
                 playing = json.optBoolean("playing", playing)
                 updateMiniPlayButton()
+                rememberVideoDiag(json)
+                Log.i(TAG, "playerState playing=$playing mini=$miniPlayer id=$currentVideoId $lastVideoDiag")
+                if (miniPlayer) applyMiniTransform()
+                if (!miniPlayer && !fullscreen) placePlayerActionsBelowVideo()
             }
         }
+    }
+
+    private fun rememberVideoDiag(json: JSONObject) {
+        val diag = json.optJSONObject("diag") ?: return
+        val rect = diag.optJSONObject("rect")
+        if (rect != null) {
+            videoCssLeft = rect.optDouble("left", 0.0).toFloat()
+            videoCssTop = rect.optDouble("top", 0.0).toFloat()
+            videoCssW = rect.optDouble("width", 0.0).toFloat()
+            videoCssH = rect.optDouble("height", 0.0).toFloat()
+        }
+        videoInnerW = diag.optDouble("innerWidth", videoInnerW.toDouble()).toFloat()
+        videoInnerH = diag.optDouble("innerHeight", videoInnerH.toDouble()).toFloat()
+        videoPixelW = diag.optInt("videoWidth", videoPixelW)
+        videoPixelH = diag.optInt("videoHeight", videoPixelH)
+        lastVideoDiag = diag.toString()
+    }
+
+    private fun horizontalVideo(): Boolean {
+        if (videoPixelW > 0 && videoPixelH > 0) return videoPixelW >= videoPixelH
+        return true
     }
 
     private fun applyKnownTitle(title: String) {
@@ -555,21 +588,6 @@ class MainActivity : AppCompatActivity() {
         btnMiniPlay.setImageResource(
             if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
         )
-    }
-
-    private fun resumePlayback() {
-        userPausedMini = false
-        playing = true
-        updateMiniPlayButton()
-        try { geckoMedia?.play() } catch (_: Exception) {}
-        sendHelper(playerSession, JSONObject().put("type", "play"))
-        startPlaybackService()
-        // HTML5 video often pauses on the mini resize; nudge again after layout.
-        playerHost.postDelayed({
-            if (!playerOpen || !miniPlayer || userPausedMini) return@postDelayed
-            try { geckoMedia?.play() } catch (_: Exception) {}
-            sendHelper(playerSession, JSONObject().put("type", "play"))
-        }, 350)
     }
 
     private fun requestCollapsePlayer() {
@@ -617,17 +635,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun collapsePlayer() {
         if (!playerOpen) return
-        Log.i(TAG, "collapsePlayer playing=$playing")
+        if (playerView.width > 0 && playerView.height > 0 && !miniPlayer) {
+            expandedPlayerW = playerView.width
+            expandedPlayerH = playerView.height
+        }
+        Log.i(TAG, "collapsePlayer playing=$playing view=${expandedPlayerW}x$expandedPlayerH diag=$lastVideoDiag")
         miniPlayer = true
         if (fullscreen) {
             fullscreen = false
             showSystemBars()
             clearGeckoFullscreen()
         }
+        browseSession.setActive(true)
+        playerSession.setActive(true)
         applyPlayerLayout()
+        // Mini is a native clip/scale. Do not restyle the watch page.
         sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "mini"))
-        // Dock resize pauses HTML5 / MediaSession; keep audio going.
-        resumePlayback()
+        playerHost.post { applyMiniTransform() }
     }
 
     private fun expandPlayer() {
@@ -687,31 +711,24 @@ class MainActivity : AppCompatActivity() {
             miniChrome.visibility = View.VISIBLE
             playerDragHandle.visibility = View.GONE
             val miniH = (72 * density).toInt()
-            // 16:9 video strip on the left; chrome fills the rest (YouTube-like).
-            val videoW = (miniH * 16 / 9)
             params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
             params.height = miniH
             params.topToTop = ConstraintLayout.LayoutParams.UNSET
             params.bottomToTop = R.id.bottomBar
             params.bottomToBottom = ConstraintLayout.LayoutParams.UNSET
+            // Keep the watch GeckoView at its expanded size so YouTube does not
+            // reflow or pause; the host clips and the view is scaled onto the dock.
+            val keepW = if (expandedPlayerW > 0) expandedPlayerW else ViewGroup.LayoutParams.MATCH_PARENT
+            val keepH = if (expandedPlayerH > 0) expandedPlayerH else ViewGroup.LayoutParams.MATCH_PARENT
             val pvLp = (playerView.layoutParams as? FrameLayout.LayoutParams)
-                ?: FrameLayout.LayoutParams(videoW, miniH)
-            pvLp.width = videoW
-            pvLp.height = miniH
-            pvLp.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                ?: FrameLayout.LayoutParams(keepW, keepH)
+            pvLp.width = keepW
+            pvLp.height = keepH
+            pvLp.gravity = Gravity.TOP or Gravity.START
             playerView.layoutParams = pvLp
-            val chromeLp = (miniChrome.layoutParams as? FrameLayout.LayoutParams)
-                ?: FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-            chromeLp.width = ViewGroup.LayoutParams.MATCH_PARENT
-            chromeLp.height = ViewGroup.LayoutParams.MATCH_PARENT
-            chromeLp.marginStart = videoW
-            chromeLp.gravity = Gravity.TOP or Gravity.START
-            miniChrome.layoutParams = chromeLp
             miniTitle.text = currentTitle
             updateMiniPlayButton()
+            playerHost.post { applyMiniTransform() }
         } else {
             browseView.visibility = View.GONE
             bottomBar.visibility = View.VISIBLE
@@ -724,11 +741,24 @@ class MainActivity : AppCompatActivity() {
             params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
             params.bottomToTop = R.id.bottomBar
             params.bottomToBottom = ConstraintLayout.LayoutParams.UNSET
+            playerHost.post {
+                if (playerView.width > 0) {
+                    expandedPlayerW = playerView.width
+                    expandedPlayerH = playerView.height
+                }
+                placePlayerActionsBelowVideo()
+            }
         }
         playerHost.layoutParams = params
     }
 
     private fun resetPlayerViewLayout() {
+        playerView.scaleX = 1f
+        playerView.scaleY = 1f
+        playerView.translationX = 0f
+        playerView.translationY = 0f
+        playerView.pivotX = 0f
+        playerView.pivotY = 0f
         val pvLp = (playerView.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -749,6 +779,60 @@ class MainActivity : AppCompatActivity() {
         miniChrome.layoutParams = chromeLp
     }
 
+    private fun applyMiniTransform() {
+        if (!miniPlayer || !playerOpen) return
+        val hostH = playerHost.height.takeIf { it > 0 } ?: return
+        val viewW = (if (expandedPlayerW > 0) expandedPlayerW else playerView.width).toFloat()
+        val viewH = (if (expandedPlayerH > 0) expandedPlayerH else playerView.height).toFloat()
+        if (viewW <= 1f || viewH <= 1f) return
+        val innerW = if (videoInnerW > 1f) videoInnerW else viewW
+        val innerH = if (videoInnerH > 1f) videoInnerH else viewH
+        val cssW = if (videoCssW > 1f) videoCssW else innerW
+        val cssH = if (videoCssH > 1f) videoCssH else cssW * 9f / 16f
+        val leftPx = videoCssLeft * (viewW / innerW)
+        val topPx = videoCssTop * (viewH / innerH)
+        val videoPxH = (cssH * (viewH / innerH)).coerceAtLeast(1f)
+        val scale = hostH / videoPxH
+        playerView.pivotX = 0f
+        playerView.pivotY = 0f
+        playerView.scaleX = scale
+        playerView.scaleY = scale
+        playerView.translationX = -leftPx * scale
+        playerView.translationY = -topPx * scale
+        val stripW = (cssW * (viewW / innerW) * scale).toInt().coerceAtLeast((hostH * 16) / 9)
+        val chromeLp = (miniChrome.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        chromeLp.width = ViewGroup.LayoutParams.MATCH_PARENT
+        chromeLp.height = ViewGroup.LayoutParams.MATCH_PARENT
+        chromeLp.marginStart = stripW
+        chromeLp.gravity = Gravity.TOP or Gravity.START
+        miniChrome.layoutParams = chromeLp
+        Log.i(
+            TAG,
+            "miniTransform scale=$scale strip=$stripW hostH=$hostH video=${cssW}x$cssH@$videoCssLeft,$videoCssTop $lastVideoDiag",
+        )
+    }
+
+    private fun placePlayerActionsBelowVideo() {
+        val hostW = playerHost.width
+        if (hostW <= 0) {
+            playerHost.post { placePlayerActionsBelowVideo() }
+            return
+        }
+        val videoH = if (videoCssH > 1f && videoInnerH > 1f && playerView.height > 0) {
+            (videoCssTop + videoCssH) * (playerView.height / videoInnerH)
+        } else {
+            hostW * 9f / 16f
+        }
+        val lp = playerActions.layoutParams as FrameLayout.LayoutParams
+        lp.gravity = Gravity.TOP
+        lp.topMargin = videoH.toInt().coerceAtLeast(0)
+        playerActions.layoutParams = lp
+    }
+
     fun playNextFromQueue() {
         val next = queueStore.playNext() ?: return
         openPlayer(next.url)
@@ -756,7 +840,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun playFromNotification() {
-        userPausedMini = false
         playing = true
         updateMiniPlayButton()
         geckoMedia?.play()
@@ -765,7 +848,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun pauseFromNotification() {
-        userPausedMini = true
         playing = false
         updateMiniPlayButton()
         geckoMedia?.pause()
@@ -844,30 +926,33 @@ class MainActivity : AppCompatActivity() {
         WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
     }
 
-    private fun enterFullscreen() {
+    private fun enterFullscreen(requestYoutube: Boolean = true) {
         if (!playerOpen) return
-        Log.i(TAG, "enterFullscreen")
+        Log.i(TAG, "enterFullscreen requestYoutube=$requestYoutube horizontal=${horizontalVideo()} diag=$lastVideoDiag")
         fullscreen = true
         miniPlayer = false
         hideSystemBars()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
-        // CSS-only immersive fill. Do NOT call document.requestFullscreen() —
-        // DOM fullscreen blacks the GeckoView surface in landscape while audio
-        // and captions keep going (see "TypeError: Not in fullscreen mode").
-        sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "fullscreen"))
+        if (horizontalVideo()) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (requestYoutube && !geckoFullscreen) {
+            sendHelper(playerSession, JSONObject().put("type", "enterFullscreen"))
+        }
     }
 
     private fun exitFullscreen() {
         val wasFullscreen = fullscreen
         Log.i(TAG, "exitFullscreen was=$wasFullscreen geckoFs=$geckoFullscreen")
         fullscreen = false
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         showSystemBars()
         clearGeckoFullscreen()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
         if (wasFullscreen || playerOpen) {
-            sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
+            sendHelper(playerSession, JSONObject().put("type", "exitFullscreen"))
         }
     }
 
