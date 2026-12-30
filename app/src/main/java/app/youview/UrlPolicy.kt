@@ -72,9 +72,12 @@ object UrlPolicy {
 
     fun watchUrl(videoId: String): String = "https://m.youtube.com/watch?v=$videoId"
 
-    /** Public thumbnail CDN used by the queue list (no auth). */
+    /**
+     * Public thumbnail CDN used by the queue list (no auth).
+     * mqdefault (~320×180) is small enough for near-instant row loads.
+     */
     fun thumbnailUrl(videoId: String): String =
-        "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
 
     fun tabUrl(tab: HomeTab): String = when (tab) {
         HomeTab.HOME -> "https://m.youtube.com/"

@@ -746,6 +746,274 @@
     return true;
   }
 
+  /** Prefs pushed from native (hide Shorts shelves, etc.). */
+  let helperPrefs = {
+    hideShortsShelves: false,
+  };
+
+  const SETTINGS_ICON_PATH =
+    "M19.14,12.94a7.43,7.43,0,0,0,.05-.94,7.43,7.43,0,0,0-.05-.94l2.03-1.58a.5.5,0,0,0,.12-.64l-1.92-3.32a.5.5,0,0,0-.6-.22l-2.39.96a7.2,7.2,0,0,0-1.62-.94l-.36-2.54A.5.5,0,0,0,13.9,1h-3.8a.5.5,0,0,0-.49.42l-.36,2.54a7.2,7.2,0,0,0-1.62.94l-2.39-.96a.5.5,0,0,0-.6.22L2.72,8.48a.5.5,0,0,0,.12.64l2.03,1.58a7.43,7.43,0,0,0-.05.94,7.43,7.43,0,0,0,.05.94L2.84,14.52a.5.5,0,0,0-.12.64l1.92,3.32a.5.5,0,0,0,.6.22l2.39-.96a7.2,7.2,0,0,0,1.62.94l.36,2.54a.5.5,0,0,0,.49.42h3.8a.5.5,0,0,0,.49-.42l.36-2.54a7.2,7.2,0,0,0,1.62-.94l2.39.96a.5.5,0,0,0,.6-.22l1.92-3.32a.5.5,0,0,0-.12-.64ZM12,15.5A3.5,3.5,0,1,1,15.5,12,3.5,3.5,0,0,1,12,15.5Z";
+
+  function pageIsFrench() {
+    try {
+      const lang = (
+        document.documentElement.lang ||
+        document.documentElement.getAttribute("xml:lang") ||
+        (navigator.language || "")
+      ).toLowerCase();
+      return lang.indexOf("fr") === 0 || /[/\-]fr\b/.test(lang);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function youViewSettingsLabel() {
+    return pageIsFrench() ? "Réglages youView" : "youView settings";
+  }
+
+  function isLibraryPage() {
+    try {
+      const path = (location.pathname || "").toLowerCase();
+      return (
+        path.indexOf("/feed/library") >= 0 ||
+        path.indexOf("/feed/you") >= 0 ||
+        path === "/library"
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function collectVisibleMenuTexts() {
+    const nodes = $all(selectors && selectors.menuItem);
+    const fromMenu = nodes
+      .filter((node) => {
+        try {
+          const style = window.getComputedStyle(node);
+          return style.display !== "none" && style.visibility !== "hidden" && node.offsetParent !== null;
+        } catch (_) {
+          return false;
+        }
+      })
+      .map((n) => (n.textContent || "").trim().toLowerCase())
+      .filter(Boolean);
+    if (fromMenu.length) return fromMenu;
+    return Array.from(
+      document.querySelectorAll(
+        "ytm-setting-item, ytm-compact-link-renderer, ytm-settings-option, [class*='setting']",
+      ),
+    )
+      .slice(0, 40)
+      .map((n) => (n.textContent || "").trim().toLowerCase())
+      .filter(Boolean);
+  }
+
+  function looksLikeSettingsTexts(texts) {
+    if (!texts || !texts.length) return false;
+    // Video action sheets must not get a settings row.
+    const videoMenu = texts.some((t) =>
+      /ajouter à la file|add to queue|enregistrer|save to|partager|share|pas intéress|not interested|ne pas recommander|don't recommend|signaler|report/.test(t),
+    );
+    if (videoMenu) return false;
+    const hits = texts.filter((t) =>
+      /paramètres|settings|apparence|appearance|notifications|général|general|lecture|playback|données|data|confidentialité|privacy|compte|account|thème|theme|historique|history|achats|purchases/.test(t),
+    );
+    return hits.length >= 2;
+  }
+
+  function isSettingsUrl() {
+    try {
+      const path = (location.pathname || "").toLowerCase();
+      return (
+        path.indexOf("/account") >= 0 ||
+        path.indexOf("/select_site") >= 0 ||
+        path.indexOf("/preferences") >= 0 ||
+        path.indexOf("/settings") >= 0 ||
+        path.indexOf("/paired_apps") >= 0
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isSettingsPageOrSheet() {
+    if (isSettingsUrl()) return true;
+    return looksLikeSettingsTexts(collectVisibleMenuTexts());
+  }
+
+  function findSettingsHost() {
+    if (!isSettingsPageOrSheet()) return null;
+    if (isSettingsUrl()) {
+      return (
+        document.querySelector(
+          "ytm-settings-list, ytm-setting-collection-renderer, ytm-browse ytm-item-section-renderer, ytm-browse, [role='list']",
+        ) || document.querySelector("ytm-app") || document.body
+      );
+    }
+    return findOpenMenuHost();
+  }
+
+  function openNativeYouViewSettings(event) {
+    if (event) {
+      try {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+      } catch (_) {}
+    }
+    send({ type: "openYouViewSettings" });
+  }
+
+  function buildSettingsMenuItem(sample) {
+    const label = youViewSettingsLabel();
+    if (menuItemLooksLikeYouTube(sample)) {
+      const item = sample.cloneNode(true);
+      item.id = "youview-menu-settings";
+      item.setAttribute("role", "menuitem");
+      item.setAttribute("aria-label", label);
+      item.setAttribute("title", label);
+      try { item.removeAttribute("href"); } catch (_) {}
+      const labels = item.querySelectorAll(
+        "yt-formatted-string, .yt-core-attributed-string, span, p",
+      );
+      let labeled = false;
+      labels.forEach((node) => {
+        const text = (node.textContent || "").trim();
+        if (!text || labeled || text.length < 2) return;
+        node.textContent = label;
+        labeled = true;
+      });
+      if (!labeled) {
+        const fallback = document.createElement("span");
+        fallback.textContent = label;
+        item.appendChild(fallback);
+      }
+      const path = item.querySelector("svg path, c3-icon path, yt-icon path");
+      if (path) {
+        try { path.setAttribute("d", SETTINGS_ICON_PATH); } catch (_) {}
+      }
+      item.addEventListener("click", openNativeYouViewSettings, true);
+      return item;
+    }
+
+    const item = document.createElement(sample && sample.tagName ? sample.tagName.toLowerCase() : "button");
+    item.id = "youview-menu-settings";
+    item.setAttribute("role", "menuitem");
+    item.setAttribute("aria-label", label);
+    item.setAttribute("title", label);
+    item.className = (sample && sample.className) || "youview-menu-settings-item";
+    const style = sampleMenuStyle(sample);
+    item.style.cssText =
+      "display:block;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:0;margin:0;";
+    item.style.color = style.textColor;
+    item.innerHTML =
+      '<div class="youview-menu-settings-row">' +
+      '<span class="youview-menu-settings-icon" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" width="' + style.iconSize + '" height="' + style.iconSize + '">' +
+      '<path fill="currentColor" d="' + SETTINGS_ICON_PATH + '"/>' +
+      "</svg></span>" +
+      '<span class="youview-menu-settings-label">' + label + "</span>" +
+      "</div>";
+    const row = item.querySelector(".youview-menu-settings-row");
+    const icon = item.querySelector(".youview-menu-settings-icon");
+    const labelEl = item.querySelector(".youview-menu-settings-label");
+    if (row) {
+      row.style.cssText =
+        "display:flex;align-items:center;box-sizing:border-box;min-height:48px;" +
+        "gap:" + style.gap + ";padding:" + style.pad + ";color:" + style.textColor + ";";
+    }
+    if (icon) {
+      icon.style.cssText =
+        "display:inline-flex;flex:0 0 auto;width:" + style.iconSize + "px;height:" +
+        style.iconSize + "px;color:" + style.iconColor + ";";
+    }
+    if (labelEl) {
+      labelEl.style.cssText =
+        "color:" + style.textColor + ";font-size:" + style.fontSize +
+        ";font-weight:" + style.fontWeight + ";line-height:" + style.lineHeight + ";";
+    }
+    item.addEventListener("click", openNativeYouViewSettings, true);
+    return item;
+  }
+
+  function ensureSettingsMenuEntry() {
+    const existing = document.getElementById("youview-menu-settings");
+    if (!isSettingsPageOrSheet()) {
+      if (existing && existing.dataset.youviewKind === "sheet") existing.remove();
+      return false;
+    }
+    if (existing) return true;
+    const host = findSettingsHost();
+    if (!host) return false;
+    const sample =
+      host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem'], ytm-setting-item, ytm-compact-link-renderer") ||
+      document.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem']");
+    const item = buildSettingsMenuItem(sample);
+    item.dataset.youviewKind = "sheet";
+    const first =
+      host.querySelector((selectors && selectors.menuItem) || "ytm-menu-item, [role='menuitem'], ytm-setting-item, ytm-compact-link-renderer") ||
+      host.firstChild;
+    if (first && first.parentNode) {
+      first.parentNode.insertBefore(item, first);
+    } else {
+      host.insertBefore(item, host.firstChild);
+    }
+    return true;
+  }
+
+  function ensureLibrarySettingsFallback() {
+    const existing = document.getElementById("youview-library-settings");
+    // Keep a discreet entry on the Vous / library surface so settings stay
+    // reachable when the YouTube gear cannot be hooked.
+    if (!isLibraryPage() || videoIdFromLocation()) {
+      if (existing) existing.remove();
+      return false;
+    }
+    if (existing) {
+      const label = youViewSettingsLabel();
+      if (existing.textContent !== label) existing.textContent = label;
+      return true;
+    }
+    const btn = document.createElement("button");
+    btn.id = "youview-library-settings";
+    btn.type = "button";
+    btn.textContent = youViewSettingsLabel();
+    btn.setAttribute("aria-label", youViewSettingsLabel());
+    btn.addEventListener("click", openNativeYouViewSettings, true);
+    const topbar =
+      document.querySelector("ytm-mobile-topbar-renderer, ytm-header-bar, header, ytm-browse") ||
+      document.body;
+    try {
+      if (topbar === document.body) {
+        document.body.appendChild(btn);
+      } else {
+        topbar.appendChild(btn);
+      }
+    } catch (_) {
+      document.body.appendChild(btn);
+    }
+    return true;
+  }
+
+  function applyHelperPrefs(message) {
+    helperPrefs = {
+      hideShortsShelves: !!(message && message.hideShortsShelves),
+    };
+    try {
+      document.documentElement.classList.toggle(
+        "youview-hide-shorts-shelves",
+        helperPrefs.hideShortsShelves,
+      );
+    } catch (_) {}
+  }
+
+  function hideShortsShelvesTick() {
+    if (!helperPrefs.hideShortsShelves) return;
+    try {
+      document.documentElement.classList.add("youview-hide-shorts-shelves");
+    } catch (_) {}
+  }
+
   function clickFullscreenButton() {
     const btn = firstMatch(selectors && selectors.fullscreenButton);
     if (!btn) return false;
@@ -1200,6 +1468,9 @@
       if (input) input.value = message.query || "";
       return filterComments(message.query || "");
     }
+    if (message.type === "prefs") {
+      applyHelperPrefs(message);
+    }
   }
 
   function tick() {
@@ -1207,12 +1478,15 @@
     hidePivotBar();
     clickSkipAds();
     hideFeedAds();
+    hideShortsShelvesTick();
     hookVideo();
     maybeAdvanceFromUpNext();
     ensureCommentSearch();
     ensureWatchQueueButton();
     ensurePullHandle();
     ensureMenuQueueItem();
+    ensureSettingsMenuEntry();
+    ensureLibrarySettingsFallback();
     const id = videoIdFromLocation();
     if (id && id !== lastVideoId) {
       lastVideoId = id;
@@ -1241,6 +1515,8 @@
     ensureCommentSearch,
     filterComments,
     ensureMenuQueueItem,
+    ensureSettingsMenuEntry,
+    ensureLibrarySettingsFallback,
     hidePivotBar,
     requestPlayerFullscreen,
     videoEl,
@@ -1261,6 +1537,8 @@
           return getComputedStyle(node).display === "none";
         })(),
         hasMenuQueueItem: !!document.getElementById("youview-menu-queue"),
+        hasSettingsMenuItem: !!document.getElementById("youview-menu-settings"),
+        hasLibrarySettingsFallback: !!document.getElementById("youview-library-settings"),
         hasPullHandle: !!document.getElementById("youview-pull-handle"),
         commentCount: commentNodes().length,
         commentSearch: !!document.getElementById("youview-comment-search"),
@@ -1269,6 +1547,7 @@
         ended: video ? video.ended : null,
         readyState: video ? video.readyState : 0,
         strategy: NAV_METHOD,
+        hideShortsShelves: !!helperPrefs.hideShortsShelves,
       };
     },
   };

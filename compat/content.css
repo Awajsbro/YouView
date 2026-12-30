@@ -89,6 +89,93 @@ ytm-app {
   background: rgba(128, 128, 128, 0.18);
 }
 
+/* youView settings entry — mirrors queue menu styling for light/dark sheets. */
+#youview-menu-settings {
+  display: block !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  cursor: pointer;
+}
+#youview-menu-settings.youview-menu-settings-item {
+  width: 100%;
+  border: 0;
+  background: transparent !important;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  box-sizing: border-box;
+  padding: 0;
+  margin: 0;
+}
+#youview-menu-settings.youview-menu-settings-item .youview-menu-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 12px 16px;
+  min-height: 48px;
+  box-sizing: border-box;
+  color: inherit;
+}
+#youview-menu-settings.youview-menu-settings-item .youview-menu-settings-icon {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  color: inherit;
+  fill: currentColor;
+  flex: 0 0 auto;
+}
+#youview-menu-settings.youview-menu-settings-item .youview-menu-settings-label {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: inherit;
+}
+#youview-menu-settings.youview-menu-settings-item:active .youview-menu-settings-row {
+  background: rgba(128, 128, 128, 0.18);
+}
+
+/* Discreet fallback on the Vous / library tab when the gear cannot be hooked. */
+#youview-library-settings {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 2147482500;
+  border: 0;
+  border-radius: 16px;
+  padding: 6px 12px;
+  background: rgba(33, 33, 33, 0.88);
+  color: #f1f1f1;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+html:not([dark]) #youview-library-settings,
+html[lighter] #youview-library-settings {
+  background: rgba(255, 255, 255, 0.92);
+  color: #0f0f0f;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+#youview-library-settings:active {
+  opacity: 0.85;
+}
+
+/* Hide Shorts shelves / carousels in the home feed when enabled in prefs. */
+html.youview-hide-shorts-shelves ytm-reel-shelf-renderer,
+html.youview-hide-shorts-shelves ytm-shorts-lockup-view-model,
+html.youview-hide-shorts-shelves ytm-rich-section-renderer:has(a[href*="/shorts/"]),
+html.youview-hide-shorts-shelves ytm-horizontal-card-list-renderer:has(a[href*="/shorts/"]),
+html.youview-hide-shorts-shelves grid-shelf-view-model:has(a[href*="/shorts/"]),
+html.youview-hide-shorts-shelves ytm-rich-section-renderer:has([href*="/shorts"]) {
+  display: none !important;
+  height: 0 !important;
+  max-height: 0 !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
 #youview-pull-handle {
   position: absolute;
   top: 0;

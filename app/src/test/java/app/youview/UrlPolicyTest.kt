@@ -29,7 +29,7 @@ class UrlPolicyTest {
     @Test
     fun thumbnailUrlUsesYtimg() {
         assertEquals(
-            "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+            "https://i.ytimg.com/vi/abc123/mqdefault.jpg",
             UrlPolicy.thumbnailUrl("abc123"),
         )
         assertTrue(UrlPolicy.isAllowed(UrlPolicy.thumbnailUrl("abc123")))
