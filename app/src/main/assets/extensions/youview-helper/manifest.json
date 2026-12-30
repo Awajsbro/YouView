@@ -1,18 +1,29 @@
 {
   "manifest_version": 2,
   "name": "youView helper",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Pont natif youView : mini-lecteur, file, recherche de commentaires.",
   "browser_specific_settings": {
     "gecko": {
       "id": "helper@youview.local",
-      "strict_min_version": "109.0"
+      "strict_min_version": "128.0"
     }
   },
   "background": {
     "scripts": ["background.js"]
   },
   "content_scripts": [
+    {
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://youtube.com/*",
+        "*://*.youtube-nocookie.com/*"
+      ],
+      "js": ["page-bridge.js"],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "MAIN"
+    },
     {
       "matches": [
         "*://*.youtube.com/*",
@@ -40,5 +51,5 @@
     "geckoViewAddons",
     "tabs"
   ],
-  "web_accessible_resources": ["selectors.json"]
+  "web_accessible_resources": ["selectors.json", "page-bridge.js"]
 }

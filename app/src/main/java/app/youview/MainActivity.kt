@@ -10,7 +10,6 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.util.Rational
-import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -129,8 +128,6 @@ class MainActivity : AppCompatActivity() {
      * may override via DEBUG_STRATEGY; release always stays on chain.
      */
     private var navStrategy: String = STRATEGY_CHAIN
-    /** Last play-button rect from the helper (CSS px in GeckoView content space). */
-    private var lastPlayButtonRect: JSONObject? = null
     /**
      * Set when the helper reports ended/nearEnd/upNext for the video we are
      * playing. ytPreempt is only allowed while this matches [currentVideoId].
@@ -185,6 +182,7 @@ class MainActivity : AppCompatActivity() {
      * adb shell am broadcast -a app.youview.DEBUG_STRATEGY -p app.youview --es name chain
      * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p app.youview --es ids "id1,id2,id3"
      * adb shell am broadcast -a app.youview.DEBUG_PROBE -p app.youview
+     * adb shell am broadcast -a app.youview.DEBUG_EVAL -p app.youview --es b64 "$(echo -n 'return 1+1' | base64)"
      * ```
      */
     private fun registerDebugHooksIfEnabled() {
@@ -244,6 +242,27 @@ class MainActivity : AppCompatActivity() {
                         Log.i(TAG, "debugProbe requested strategy=$navStrategy")
                         sendHelper(playerSession, JSONObject().put("type", "debugProbe"))
                     }
+                    ACTION_DEBUG_EVAL -> {
+                        val b64 = intent.getStringExtra("b64")
+                            ?: intent.getStringExtra("code")
+                            ?: ""
+                        if (b64.isBlank()) {
+                            Log.i(TAG, "debugEval missing b64/code extra")
+                            return
+                        }
+                        val js = try {
+                            String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
+                        } catch (error: Exception) {
+                            Log.i(TAG, "debugEval bad base64: ${error.message}")
+                            return
+                        }
+                        Log.i(TAG, "debugEval bytes=${js.length} playerOpen=$playerOpen")
+                        if (!playerOpen) return
+                        sendHelper(
+                            playerSession,
+                            JSONObject().put("type", "debugEval").put("code", js),
+                        )
+                    }
                 }
             }
         }
@@ -253,6 +272,7 @@ class MainActivity : AppCompatActivity() {
             addAction(ACTION_DEBUG_STRATEGY)
             addAction(ACTION_DEBUG_QUEUE)
             addAction(ACTION_DEBUG_PROBE)
+            addAction(ACTION_DEBUG_EVAL)
         }
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, android.content.Context.RECEIVER_EXPORTED)
@@ -263,7 +283,8 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "test hooks enabled: $ACTION_DEBUG_SEEK_NEAR_END $ACTION_DEBUG_STRATEGY " +
-                "$ACTION_DEBUG_QUEUE $ACTION_DEBUG_PROBE defaultStrategy=$navStrategy",
+                "$ACTION_DEBUG_QUEUE $ACTION_DEBUG_PROBE $ACTION_DEBUG_EVAL " +
+                "defaultStrategy=$navStrategy",
         )
     }
 
@@ -532,9 +553,11 @@ class MainActivity : AppCompatActivity() {
             override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
                 if (session != playerSession) return
                 geckoMedia = mediaSession
+                // Do not disarm here: after pushState the URL can already show the
+                // new id while the OLD media is still playing. Wait for
+                // playbackConfirmed (expected getVideoData id + ~1s progress).
                 playing = true
                 userPausedPlayback = false
-                disarmForcePlay("mediaPlay")
                 updateMiniPlayButton()
                 startPlaybackService()
             }
@@ -828,17 +851,25 @@ class MainActivity : AppCompatActivity() {
                     TAG,
                     "playAttempt id=$id expected=$expectedVideoId paused=$paused " +
                         "t=$currentTime error=${rejected.ifBlank { "-" }} " +
-                        "method=${json.optString("method")} strategy=$navStrategy",
+                        "method=${json.optString("method")} strategy=$navStrategy " +
+                        "playerState=${json.opt("playerState")}",
                 )
-                if (id.isNotBlank() && expectedVideoId != null && id != expectedVideoId) return
-                if (!paused && rejected.isBlank() && (expectedVideoId == null || id == expectedVideoId)) {
-                    playing = true
-                    disarmForcePlay("playAttempt")
-                    updateMiniPlayButton()
-                } else if (!userPausedPlayback && forcePlayArmed) {
-                    playing = false
-                    updateMiniPlayButton()
-                }
+            }
+            "playbackConfirmed" -> {
+                if (fromBrowse) return
+                val id = json.optString("videoId")
+                val currentTime = json.optDouble("currentTime", 0.0)
+                Log.i(
+                    TAG,
+                    "playbackConfirmed id=$id expected=$expectedVideoId t=$currentTime " +
+                        "reason=${json.optString("reason")} playerState=${json.opt("playerState")}",
+                )
+                if (expectedVideoId != null && id != expectedVideoId) return
+                playing = true
+                userPausedPlayback = false
+                disarmForcePlay("playbackConfirmed")
+                updateMiniPlayButton()
+                startPlaybackService()
             }
             "strategyLog" -> {
                 Log.i(
@@ -852,33 +883,32 @@ class MainActivity : AppCompatActivity() {
                 val ok = json.optBoolean("ok", false)
                 val method = json.optString("method")
                 val skipNav = json.optBoolean("skipNav", false)
-                rememberPlayButtonRect(json.optJSONObject("playButtonRect"))
                 Log.i(
                     TAG,
                     "navOutcome ok=$ok method=$method skipNav=$skipNav " +
                         "error=${json.optString("error")} strategy=${json.optString("strategy")} " +
                         "current=${json.optString("currentId")} next=${json.optString("videoId")}",
                 )
-                if (!ok && !skipNav) {
-                    // Same-document strategies failed — fall back to a cold loadUri.
+                if (!ok) {
+                    // Async verify timed out / strategies failed — cold loadUri + playVideo.
                     val id = json.optString("videoId").ifBlank { expectedVideoId.orEmpty() }
                     if (id.isNotBlank()) {
                         Log.i(TAG, "navOutcome fallback loadUri id=$id")
                         playerSession.setActive(true)
                         playerSession.loadUri(UrlPolicy.watchUrl(id))
+                        armForcePlay("navFallback")
                     }
                 }
-                if (ok || skipNav) {
-                    scheduleTrustedTapFallbacks("navOutcome")
-                }
-            }
-            "playButtonRect" -> {
-                if (fromBrowse) return
-                rememberPlayButtonRect(json.optJSONObject("rect"))
-                Log.i(TAG, "playButtonRect ${lastPlayButtonRect ?: JSONObject()}")
             }
             "debugProbe" -> {
                 Log.i(TAG, "debugProbe ${json}")
+            }
+            "debugEvalResult" -> {
+                Log.i(
+                    TAG,
+                    "debugEval[${json.optInt("index")}/${json.optInt("total")}] " +
+                        "ok=${json.optBoolean("ok")} ${json.optString("chunk")}",
+                )
             }
             "pauseDiag" -> {
                 if (fromBrowse) return
@@ -899,7 +929,6 @@ class MainActivity : AppCompatActivity() {
                 // Trust the page's paused bit over a stale native playing flag.
                 if (json.has("playing") && (id.isBlank() || id == currentVideoId || id == expectedVideoId)) {
                     playing = json.optBoolean("playing")
-                    if (playing) disarmForcePlay("videoState")
                 }
                 updateMiniPlayButton()
                 rememberVideoDiag(json)
@@ -925,14 +954,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun rememberPlayButtonRect(rect: JSONObject?) {
-        if (rect == null) return
-        lastPlayButtonRect = rect
-    }
-
     private fun prefersSameDocumentNav(): Boolean =
         when (navStrategy) {
-            STRATEGY_LOADURI, STRATEGY_PLAYBTN, STRATEGY_TRUSTEDTAP -> false
+            STRATEGY_LOADURI, STRATEGY_PLAYBTN -> false
             else -> true
         }
 
@@ -1223,9 +1247,6 @@ class MainActivity : AppCompatActivity() {
         }
         bindHelper(playerSession)
         armForcePlay(if (preserveChrome) "advance" else "open")
-        if (!sameDoc) {
-            scheduleTrustedTapFallbacks(if (preserveChrome) "advanceLoadUri" else "openLoadUri")
-        }
         // Keep the native pull-down hit target above a reloading GeckoView.
         if (!miniPlayer && !fullscreen) {
             playerDragHandle.visibility = View.VISIBLE
@@ -1235,35 +1256,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun armForcePlay(reason: String) {
         val now = android.os.SystemClock.elapsedRealtime()
-        forcePlayUntilElapsed = now + 20_000L
+        forcePlayUntilElapsed = now + 12_000L
         forcePlayArmed = true
         userPausedPlayback = false
         val gen = ++playAttemptGeneration
         Log.i(
             TAG,
-            "forcePlay arm reason=$reason until=+20s gen=$gen expected=$expectedVideoId " +
+            "forcePlay arm reason=$reason until=+12s gen=$gen expected=$expectedVideoId " +
                 "strategy=$navStrategy",
         )
+        // Helper owns a gentle 1 Hz playVideo watchdog; native only arms it.
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "armPlay")
                 .put("expectedVideoId", expectedVideoId ?: "")
-                .put("windowMs", 20_000)
+                .put("windowMs", 12_000)
                 .put("strategy", navStrategy),
         )
-        // Kick play without a readiness gate; disarm as soon as playing confirms.
-        listOf(400L, 1000L, 2500L, 5000L, 9000L, 15000L).forEach { delay ->
-            playerHost.postDelayed({
-                if (gen != playAttemptGeneration) return@postDelayed
-                if (userPausedPlayback || !forcePlayArmed) return@postDelayed
-                if (playing) {
-                    disarmForcePlay("armPlaying@$delay")
-                    return@postDelayed
-                }
-                maybeForcePlay("arm@$delay")
-            }, delay)
-        }
+        // One delayed re-arm in case the first message raced a document reload.
+        playerHost.postDelayed({
+            if (gen != playAttemptGeneration) return@postDelayed
+            if (userPausedPlayback || !forcePlayArmed) return@postDelayed
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "armPlay")
+                    .put("expectedVideoId", expectedVideoId ?: "")
+                    .put("windowMs", (forcePlayUntilElapsed - android.os.SystemClock.elapsedRealtime()).toInt().coerceAtLeast(1000))
+                    .put("strategy", navStrategy),
+            )
+        }, 1500L)
     }
 
     private fun disarmForcePlay(reason: String) {
@@ -1281,10 +1304,6 @@ class MainActivity : AppCompatActivity() {
     private fun maybeForcePlay(reason: String) {
         if (!playerOpen) return
         if (userPausedPlayback || !forcePlayArmed) return
-        if (playing) {
-            disarmForcePlay("alreadyPlaying:$reason")
-            return
-        }
         Log.i(
             TAG,
             "forcePlay try reason=$reason mini=$miniPlayer fs=$fullscreen " +
@@ -1304,91 +1323,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         startPlaybackService()
-    }
-
-    /**
-     * Ask the helper for the large-play-button rect, then synthesize a trusted
-     * tap through [GeckoSession.getPanZoomController] in the GeckoView's own
-     * untransformed content space (works in mini / PiP / screen-off).
-     */
-    private fun scheduleTrustedTapFallbacks(reason: String) {
-        if (navStrategy == STRATEGY_SPA ||
-            navStrategy == STRATEGY_LOADBYID ||
-            navStrategy == STRATEGY_LINKCLICK ||
-            navStrategy == STRATEGY_PUSHSTATE
-        ) {
-            // Isolated nav strategies: do not add tap fallbacks unless chain/playbtn/trustedtap.
-            if (navStrategy != STRATEGY_TRUSTEDTAP && navStrategy != STRATEGY_PLAYBTN) return
-        }
-        val gen = playAttemptGeneration
-        val delays = when (navStrategy) {
-            STRATEGY_TRUSTEDTAP -> listOf(600L, 1500L, 3500L, 7000L)
-            STRATEGY_PLAYBTN -> listOf(500L, 1200L, 3000L)
-            else -> listOf(1200L, 3000L, 7000L, 12000L)
-        }
-        delays.forEach { delay ->
-            playerHost.postDelayed({
-                if (gen != playAttemptGeneration) return@postDelayed
-                if (userPausedPlayback || !forcePlayArmed || playing) return@postDelayed
-                sendHelper(
-                    playerSession,
-                    JSONObject()
-                        .put("type", "requestPlayButtonRect")
-                        .put("expectedVideoId", expectedVideoId ?: ""),
-                )
-                playerHost.postDelayed({
-                    if (gen != playAttemptGeneration) return@postDelayed
-                    if (userPausedPlayback || !forcePlayArmed || playing) return@postDelayed
-                    if (navStrategy == STRATEGY_PLAYBTN) {
-                        maybeForcePlay("playbtn@$delay")
-                    } else {
-                        dispatchTrustedPlayTap("$reason@$delay")
-                    }
-                }, 120L)
-            }, delay)
-        }
-    }
-
-    private fun dispatchTrustedPlayTap(reason: String) {
-        if (!playerOpen || !forcePlayArmed || playing || userPausedPlayback) return
-        val rect = lastPlayButtonRect
-        val view = playerView
-        val cssX: Float
-        val cssY: Float
-        if (rect != null && rect.has("centerX") && rect.has("centerY")) {
-            cssX = rect.optDouble("centerX").toFloat()
-            cssY = rect.optDouble("centerY").toFloat()
-        } else {
-            // Center of the untransformed GeckoView surface.
-            cssX = (view.width.takeIf { it > 0 } ?: expandedPlayerW).toFloat() / 2f
-            cssY = (view.height.takeIf { it > 0 } ?: expandedPlayerH).toFloat() / 2f
-        }
-        // Content CSS px map 1:1 onto the GeckoView's untransformed local space.
-        val x = cssX.coerceIn(1f, (view.width.takeIf { it > 0 } ?: 2) - 1f)
-        val y = cssY.coerceIn(1f, (view.height.takeIf { it > 0 } ?: 2) - 1f)
-        Log.i(
-            TAG,
-            "trustedTap reason=$reason x=$x y=$y view=${view.width}x${view.height} " +
-                "mini=$miniPlayer fs=$fullscreen pip=${isInPictureInPictureMode} " +
-                "rect=${rect ?: "-"}",
-        )
-        // Suppress pull-to-collapse for the synthetic tap window.
-        suppressFullscreenUntilElapsed =
-            android.os.SystemClock.elapsedRealtime() + 800L
-        val downTime = SystemClock.uptimeMillis()
-        val panZoom = playerSession.panZoomController
-        try {
-            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
-            panZoom.onTouchEvent(down)
-            down.recycle()
-            val up = MotionEvent.obtain(downTime, downTime + 40, MotionEvent.ACTION_UP, x, y, 0)
-            panZoom.onTouchEvent(up)
-            up.recycle()
-        } catch (error: Exception) {
-            Log.w(TAG, "trustedTap failed: ${error.message}")
-        }
-        // Also ask the page-context player to play in case the tap hit chrome.
-        maybeForcePlay("trustedTap:$reason")
     }
 
     private fun collapsePlayer() {
@@ -2123,14 +2057,15 @@ class MainActivity : AppCompatActivity() {
         const val ACTION_DEBUG_STRATEGY = "app.youview.DEBUG_STRATEGY"
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
         const val ACTION_DEBUG_PROBE = "app.youview.DEBUG_PROBE"
+        const val ACTION_DEBUG_EVAL = "app.youview.DEBUG_EVAL"
 
         const val STRATEGY_CHAIN = "chain"
         const val STRATEGY_SPA = "spa"
-        const val STRATEGY_LOADBYID = "loadbyid"
-        const val STRATEGY_LINKCLICK = "linkclick"
         const val STRATEGY_PUSHSTATE = "pushstate"
+        const val STRATEGY_HISTBACK = "histback"
+        const val STRATEGY_PLAINLINK = "plainlink"
+        const val STRATEGY_LOADBYID = "loadbyid"
         const val STRATEGY_PLAYBTN = "playbtn"
-        const val STRATEGY_TRUSTEDTAP = "trustedtap"
         const val STRATEGY_LOADURI = "loaduri"
 
         var instance: MainActivity? = null
