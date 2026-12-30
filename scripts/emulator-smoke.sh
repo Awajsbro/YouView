@@ -225,10 +225,10 @@ uidump() {
   [[ -f "$dest" ]] || echo '<hierarchy/>' > "$dest"
 }
 
-# Match resource-ids for both release (app.youview) and debug (app.youview.debug).
+# Match resource-ids for both release and debug (.debug suffix) applicationIds.
 rid() {
   local id="$1"
-  echo "(app\\.youview(\\.debug)?:id/${id})"
+  echo "(io\\.github\\.awajsbro\\.youview(\\.debug)?:id/${id})"
 }
 
 dump_has_id() {
@@ -325,14 +325,15 @@ assert_content_below_status_bar() {
 }
 
 detect_package() {
-  if adb_cmd shell pm path app.youview.debug >/dev/null 2>&1; then
-    PKG="app.youview.debug"
-  elif adb_cmd shell pm path app.youview >/dev/null 2>&1; then
-    PKG="app.youview"
+  if adb_cmd shell pm path io.github.awajsbro.youview.debug >/dev/null 2>&1; then
+    PKG="io.github.awajsbro.youview.debug"
+  elif adb_cmd shell pm path io.github.awajsbro.youview >/dev/null 2>&1; then
+    PKG="io.github.awajsbro.youview"
   else
     echo "package missing" >&2
     exit 1
   fi
+  # Activity class stays in the Kotlin namespace app.youview.
   ACTIVITY="${PKG}/app.youview.MainActivity"
   log "package=$PKG"
 }
