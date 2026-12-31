@@ -1364,7 +1364,10 @@ class MainActivity : AppCompatActivity() {
                         "surface=${json.opt("surfaceWidth")}x${json.opt("surfaceHeight")} " +
                         "pv=${playerView.width}x${playerView.height}",
                 )
-                // Cover stays until videoSizeCheck ok — do not reveal spinner/logo.
+                if (appInPip) {
+                    // Cover drops when videoSizeCheck reports ok; safety here too.
+                    playerHost.postDelayed({ hidePipCoverOverlay() }, 80L)
+                }
             }
             "playerLayoutDump" -> {
                 if (fromBrowse) return
@@ -3373,8 +3376,7 @@ class MainActivity : AppCompatActivity() {
             armLayoutOnSizeChange("pipEnter", requireChange = requireChange) { w, h ->
                 applyPipLayoutForSurface(w, h, "pipEnter")
             }
-            // Keep black cover until videoSizeCheck ok (hides spinner/logo/rotated
-            // early frames). Absolute safety only — prefer ok path.
+            // Safety: never leave the cover up if settle is cancelled.
             playerHost.postDelayed({
                 if (appInPip && ::pipCover.isInitialized && pipCover.visibility == View.VISIBLE) {
                     val w = playerView.width
@@ -3382,7 +3384,7 @@ class MainActivity : AppCompatActivity() {
                     if (w >= 2 && h >= 2) applyPipLayoutForSurface(w, h, "pipEnter-safety")
                     hidePipCoverOverlay()
                 }
-            }, 2_000L)
+            }, 1_200L)
             playing = true
             userPausedPlayback = false
             ignoreUserPauseUntilElapsed =
