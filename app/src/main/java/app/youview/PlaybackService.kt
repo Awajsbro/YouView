@@ -147,9 +147,20 @@ class PlaybackService : Service() {
             playing = intent.getBooleanExtra(EXTRA_PLAYING, true)
         }
         if (intent.hasExtra(EXTRA_POSITION_MS)) {
-            positionMs = intent.getLongExtra(EXTRA_POSITION_MS, 0L).coerceAtLeast(0L)
-            positionAnchorMs = positionMs
-            positionAnchorElapsed = SystemClock.elapsedRealtime()
+            val incoming = intent.getLongExtra(EXTRA_POSITION_MS, 0L).coerceAtLeast(0L)
+            val estimated = if (playing && positionAnchorElapsed > 0L) {
+                positionAnchorMs + (SystemClock.elapsedRealtime() - positionAnchorElapsed)
+            } else {
+                positionMs
+            }
+            // Ignore tiny backwards jumps from stale caches (e.g. debug hook);
+            // still accept seeks (≥5s delta) and any update while paused.
+            val delta = incoming - estimated
+            if (!playing || delta >= -1500L || kotlin.math.abs(delta) >= 5_000L) {
+                positionMs = incoming
+                positionAnchorMs = positionMs
+                positionAnchorElapsed = SystemClock.elapsedRealtime()
+            }
         }
         if (intent.hasExtra(EXTRA_DURATION_MS)) {
             durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0L).coerceAtLeast(0L)

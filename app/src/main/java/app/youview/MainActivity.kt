@@ -131,7 +131,22 @@ class MainActivity : AppCompatActivity() {
     private var currentArtist: String = ""
     private var playbackPositionSec: Double = 0.0
     private var playbackDurationSec: Double = 0.0
+    /** ElapsedRealtime when [playbackPositionSec] was last taken from media/helper. */
+    private var playbackPositionUpdatedAtElapsed = 0L
     private var lastMediaNotifyElapsed = 0L
+    private var mediaPositionTickerPosted = false
+    private val mediaPositionTicker = object : Runnable {
+        override fun run() {
+            mediaPositionTickerPosted = false
+            if (!playerOpen) return
+            if (playing && !userPausedPlayback) {
+                // Ask the helper for a fresh currentTime/channel, then republish.
+                sendHelper(playerSession, JSONObject().put("type", "reportState"))
+                startPlaybackService(throttle = false)
+            }
+            scheduleMediaPositionTicker()
+        }
+    }
     private var browseCanGoBack = false
     private var playerCanGoBack = false
     private var geckoMedia: MediaSession? = null
@@ -275,16 +290,21 @@ class MainActivity : AppCompatActivity() {
                         enterFullscreen(requestYoutube = true, fromGecko = false)
                     }
                     ACTION_DEBUG_MEDIA_SESSION -> {
+                        val livePos = estimatedPlaybackPositionSec()
                         Log.i(
                             TAG,
                             "debugMediaSession playerOpen=$playerOpen playing=$playing " +
                                 "id=$currentVideoId title=${currentTitle.take(40)} " +
                                 "artist=${currentArtist.take(40)} " +
-                                "pos=${playbackPositionSec}s dur=${playbackDurationSec}s " +
+                                "pos=${livePos}s cached=${playbackPositionSec}s " +
+                                "dur=${playbackDurationSec}s " +
                                 "queue=${queueStore.snapshot().size} " +
                                 "notifPerm=${notificationPermissionGranted()}",
                         )
-                        if (playerOpen) startPlaybackService(force = true)
+                        if (playerOpen) {
+                            sendHelper(playerSession, JSONObject().put("type", "reportState"))
+                            startPlaybackService(force = true)
+                        }
                     }
                 }
             }
@@ -653,7 +673,7 @@ class MainActivity : AppCompatActivity() {
                     playbackDurationSec = state.duration
                 }
                 if (state.position.isFinite() && state.position >= 0) {
-                    playbackPositionSec = state.position
+                    notePlaybackPosition(state.position)
                 }
                 // Throttle notification churn; PlaybackState still estimates between ticks.
                 startPlaybackService(throttle = true)
@@ -672,7 +692,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 playing = true
                 updateMiniPlayButton()
-                startPlaybackService()
+                startPlaybackService(force = true)
+                scheduleMediaPositionTicker()
             }
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
@@ -688,7 +709,7 @@ class MainActivity : AppCompatActivity() {
                 if (userPausedPlayback) {
                     playing = false
                     updateMiniPlayButton()
-                    startPlaybackService()
+                    startPlaybackService(force = true)
                     return
                 }
                 // Home→PiP often pauses the media session; keep playback going.
@@ -709,23 +730,23 @@ class MainActivity : AppCompatActivity() {
                             .put("expectedVideoId", expectedVideoId ?: "")
                             .put("reason", "mediaPauseResume"),
                     )
-                    startPlaybackService()
+                    startPlaybackService(force = true)
                     return
                 }
-                // Transient pause right after confirm / during orientation exit —
-                // do not sticky-lock as a user pause.
+                // Transient pause right after confirm / during orientation exit /
+                // queue advance — do not sticky-lock as a user pause.
                 if (inUserPauseGrace()) {
                     Log.i(TAG, "mediaSession pause ignored (grace) diag=$lastVideoDiag")
                     playing = false
                     updateMiniPlayButton()
-                    startPlaybackService()
+                    startPlaybackService(force = true)
                     return
                 }
                 userPausedPlayback = true
                 playing = false
                 disarmForcePlay("mediaSessionPause")
                 updateMiniPlayButton()
-                startPlaybackService()
+                startPlaybackService(force = true)
             }
 
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
@@ -1084,16 +1105,23 @@ class MainActivity : AppCompatActivity() {
             "userPause" -> {
                 if (fromBrowse) return
                 val reason = json.optString("reason")
-                if (reason == "video-pause" && inUserPauseGrace()) {
-                    Log.i(TAG, "userPause ignored (grace) reason=$reason id=${json.optString("videoId")}")
+                val pauseId = json.optString("videoId")
+                // Ending-clip / load / advance pauses must not sticky-lock the
+                // successor — especially the race right after openPlayer.
+                if (shouldIgnoreTransientUserPause(reason, pauseId)) {
+                    Log.i(
+                        TAG,
+                        "userPause ignored (advance/grace) reason=$reason id=$pauseId " +
+                            "expected=$expectedVideoId",
+                    )
                     return
                 }
-                Log.i(TAG, "userPause reason=$reason id=${json.optString("videoId")}")
+                Log.i(TAG, "userPause reason=$reason id=$pauseId")
                 userPausedPlayback = true
                 playing = false
                 disarmForcePlay("userPause")
                 updateMiniPlayButton()
-                startPlaybackService()
+                startPlaybackService(force = true)
                 rememberCurrentPosition(force = true)
             }
             "pauseUndone" -> {
@@ -1208,9 +1236,13 @@ class MainActivity : AppCompatActivity() {
                 playing = true
                 userPausedPlayback = false
                 playbackConfirmedAtElapsed = android.os.SystemClock.elapsedRealtime()
+                if (currentTime.isFinite() && currentTime >= 0) {
+                    notePlaybackPosition(currentTime)
+                }
                 disarmForcePlay("playbackConfirmed")
                 updateMiniPlayButton()
-                startPlaybackService()
+                startPlaybackService(force = true)
+                scheduleMediaPositionTicker()
             }
             "strategyLog" -> {
                 val step = json.optString("step")
@@ -1260,7 +1292,11 @@ class MainActivity : AppCompatActivity() {
             "pauseDiag" -> {
                 if (fromBrowse) return
                 rememberVideoDiag(json)
-                if (json.optBoolean("userPaused", false) && !inUserPauseGrace()) {
+                val pauseId = json.optString("videoId")
+                if (
+                    json.optBoolean("userPaused", false) &&
+                    !shouldIgnoreTransientUserPause("video-pause", pauseId)
+                ) {
                     userPausedPlayback = true
                     playing = false
                     disarmForcePlay("pauseDiag")
@@ -1315,14 +1351,21 @@ class MainActivity : AppCompatActivity() {
                 val duration = json.optDouble("duration", Double.NaN)
                 if (id.isNotBlank() && id == currentVideoId) {
                     if (currentTime.isFinite()) {
-                        playbackPositionSec = currentTime
+                        notePlaybackPosition(currentTime)
                         positionStore.remember(id, currentTime, duration)
                     }
                     if (duration.isFinite() && duration > 0) {
                         playbackDurationSec = duration
                     }
                     maybeApplyLocalResume(id, currentTime, duration)
-                    startPlaybackService(throttle = type == "videoState")
+                    // Position ticks must refresh the media session even when throttled
+                    // metadata would otherwise skip — use a shorter throttle for ticks.
+                    val isTick = json.optBoolean("tick", false)
+                    startPlaybackService(
+                        throttle = type == "videoState" && !isTick,
+                        force = isTick && playing,
+                    )
+                    if (playing) scheduleMediaPositionTicker()
                 }
                 if (json.optBoolean("ended", false) && type == "videoState") {
                     if (id.isNotBlank() && (id == currentVideoId || id == expectedVideoId)) {
@@ -1572,10 +1615,13 @@ class MainActivity : AppCompatActivity() {
         userPausedPlayback = false
         playing = false
         resumeSeekAppliedForId = null
+        // Cover ending-clip pause races that arrive right after this open.
+        ignoreUserPauseUntilElapsed = android.os.SystemClock.elapsedRealtime() + 8_000L
         if (id != previousId) {
             currentArtist = ""
             playbackPositionSec = 0.0
             playbackDurationSec = 0.0
+            playbackPositionUpdatedAtElapsed = 0L
         }
         updateMiniPlayButton()
         // Keep resume timestamps (t=/start=); drop Mix/radio playlist params.
@@ -1702,13 +1748,15 @@ class MainActivity : AppCompatActivity() {
         return left.coerceAtLeast(0)
     }
 
-    private fun sendArmPlay(windowMs: Int) {
+    private fun sendArmPlay(windowMs: Int, force: Boolean = true) {
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "armPlay")
                 .put("expectedVideoId", expectedVideoId ?: "")
-                .put("windowMs", windowMs.coerceAtLeast(1000)),
+                .put("windowMs", windowMs.coerceAtLeast(1000))
+                // Force clears a sticky ending-clip userPausedLocked in the helper.
+                .put("force", force),
         )
     }
 
@@ -2218,8 +2266,10 @@ class MainActivity : AppCompatActivity() {
         }
         // Long enough to cover navigateWatch + YT DOM FS teardown in landscape.
         autoAdvancingUntilElapsed = now + 12_000L
+        ignoreUserPauseUntilElapsed = now + 12_000L
         expectedVideoId = next.videoId
         currentTitle = next.title
+        userPausedPlayback = false
         // End-arm consumed by this advance; successor starts clean.
         endReachedForVideoId = null
         Log.i(
@@ -2249,11 +2299,14 @@ class MainActivity : AppCompatActivity() {
                 .put("force", true),
         )
         startPlaybackService(force = true)
+        scheduleMediaPositionTicker()
     }
 
     fun pauseFromNotification() {
         userPausedPlayback = true
         disarmForcePlay("notificationPause")
+        // Freeze the extrapolated clock at the pause instant.
+        notePlaybackPosition(estimatedPlaybackPositionSec())
         playing = false
         updateMiniPlayButton()
         geckoMedia?.pause()
@@ -2270,7 +2323,7 @@ class MainActivity : AppCompatActivity() {
     fun seekFromNotification(seconds: Double) {
         if (!playerOpen) return
         val target = seconds.coerceAtLeast(0.0)
-        playbackPositionSec = target
+        notePlaybackPosition(target)
         Log.i(TAG, "seekFromNotification to=${target}s id=$currentVideoId")
         val id = currentVideoId
         if (id != null && target < 3.0) {
@@ -2306,6 +2359,47 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, "seekOrPrevious ignored (already near start) posMs=$positionMs")
     }
 
+    private fun notePlaybackPosition(positionSec: Double) {
+        if (!positionSec.isFinite() || positionSec < 0) return
+        playbackPositionSec = positionSec
+        playbackPositionUpdatedAtElapsed = android.os.SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Live position for the media session. While playing, extrapolate from the
+     * last known sample so republishes (debug hook, metadata-only updates) do
+     * not rewind the scrubber.
+     */
+    private fun estimatedPlaybackPositionSec(): Double {
+        var pos = playbackPositionSec
+        if (
+            playing &&
+            !userPausedPlayback &&
+            playbackPositionUpdatedAtElapsed > 0L &&
+            pos.isFinite()
+        ) {
+            val deltaMs =
+                android.os.SystemClock.elapsedRealtime() - playbackPositionUpdatedAtElapsed
+            if (deltaMs > 0L) {
+                pos += deltaMs / 1000.0
+            }
+        }
+        if (playbackDurationSec.isFinite() && playbackDurationSec > 0) {
+            pos = pos.coerceIn(0.0, playbackDurationSec)
+        } else if (pos < 0) {
+            pos = 0.0
+        }
+        return pos
+    }
+
+    private fun scheduleMediaPositionTicker() {
+        if (!::playerHost.isInitialized) return
+        if (!playerOpen || !playing || userPausedPlayback) return
+        if (mediaPositionTickerPosted) return
+        mediaPositionTickerPosted = true
+        playerHost.postDelayed(mediaPositionTicker, 1000L)
+    }
+
     private fun startPlaybackService(throttle: Boolean = false, force: Boolean = false) {
         if (!playerOpen && !force) return
         val now = android.os.SystemClock.elapsedRealtime()
@@ -2313,6 +2407,7 @@ class MainActivity : AppCompatActivity() {
         lastMediaNotifyElapsed = now
         maybeRequestNotificationPermissionForPlayback()
         val hasNext = queueStore.snapshot().size > 1
+        val livePos = estimatedPlaybackPositionSec()
         val intent = Intent(this, PlaybackService::class.java)
             .setAction(PlaybackService.ACTION_UPDATE)
             .putExtra(
@@ -2321,10 +2416,10 @@ class MainActivity : AppCompatActivity() {
             )
             .putExtra(PlaybackService.EXTRA_ARTIST, currentArtist)
             .putExtra(PlaybackService.EXTRA_VIDEO_ID, currentVideoId.orEmpty())
-            .putExtra(PlaybackService.EXTRA_PLAYING, playing)
+            .putExtra(PlaybackService.EXTRA_PLAYING, playing && !userPausedPlayback)
             .putExtra(
                 PlaybackService.EXTRA_POSITION_MS,
-                (playbackPositionSec * 1000.0).toLong().coerceAtLeast(0L),
+                (livePos * 1000.0).toLong().coerceAtLeast(0L),
             )
             .putExtra(
                 PlaybackService.EXTRA_DURATION_MS,
@@ -2336,6 +2431,7 @@ class MainActivity : AppCompatActivity() {
         } catch (error: Exception) {
             Log.e(TAG, "startPlaybackService failed: ${error.message}", error)
         }
+        if (playing && !userPausedPlayback) scheduleMediaPositionTicker()
     }
 
     override fun onUserLeaveHint() {
@@ -2492,7 +2588,30 @@ class MainActivity : AppCompatActivity() {
     private fun inUserPauseGrace(): Boolean {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now < ignoreUserPauseUntilElapsed) return true
+        if (now < autoAdvancingUntilElapsed) return true
+        if (forcePlayArmed) return true
         if (playbackConfirmedAtElapsed > 0L && now - playbackConfirmedAtElapsed < 2500L) return true
+        return false
+    }
+
+    /**
+     * True for pauses that belong to load / near-end / queue-advance churn rather
+     * than an explicit user tap. The 2.5s post-confirm grace alone does not cover
+     * the ending-clip pause that lands 2ms after [openPlayer].
+     */
+    private fun shouldIgnoreTransientUserPause(reason: String, pauseId: String): Boolean {
+        if (reason != "video-pause" && reason != "native-pause") {
+            // Notification / explicit helper pauses still stick.
+            if (reason == "notification") return false
+        }
+        if (inUserPauseGrace()) return true
+        val expected = expectedVideoId
+        if (expected != null && pauseId.isNotBlank() && pauseId != expected) {
+            // Ending clip paused after we already targeted the successor.
+            return true
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < autoAdvancingUntilElapsed) return true
         return false
     }
 

@@ -40,6 +40,9 @@
   let lastForcePlayAt = 0;
   /** Ignore transient pauses right after cold-load confirmation. */
   let ignoreUserPauseUntil = 0;
+  /** Throttle media-session position/channel ticks from timeupdate. */
+  let lastPlaybackTickAt = 0;
+  let lastReportedChannel = "";
   /** Same-document queue advance uses plainlink only (native loadUri fallback). */
   const NAV_METHOD = "plainlink";
   let watchdogTimer = null;
@@ -138,13 +141,26 @@
   }
 
   function currentChannel() {
+    // Player API author is available before the owner link paints in the DOM.
+    try {
+      const { data } = playerState();
+      const author = String(
+        (data && (data.author || data.ownerChannelName || data.channelTitle)) || "",
+      )
+        .trim()
+        .replace(/\s+/g, " ");
+      if (author && !/^youtube$/i.test(author)) return author.slice(0, 120);
+    } catch (_) {}
     const sels = [
       "ytm-slim-owner-renderer a",
+      "ytm-slim-owner-renderer .yt-core-attributed-string",
       "ytm-channel-name-renderer a",
       ".slim-owner-channel-name",
       "ytm-video-owner-renderer a",
       "#channel-name a",
       "ytd-channel-name a",
+      "a[href*='/@']",
+      "a[href*='/channel/']",
     ];
     for (const sel of sels) {
       try {
@@ -152,7 +168,7 @@
         const text = ((node && (node.getAttribute("aria-label") || node.textContent)) || "")
           .trim()
           .replace(/\s+/g, " ");
-        if (text && !/^youtube$/i.test(text)) return text.slice(0, 120);
+        if (text && !/^youtube$/i.test(text) && text.length < 80) return text.slice(0, 120);
       } catch (_) {}
     }
     return "";
@@ -197,17 +213,43 @@
   function reportState(extra) {
     const video = videoEl();
     const diag = videoDiag(video);
+    const channel = currentChannel();
+    if (channel) lastReportedChannel = channel;
     send({
       type: extra && extra.type ? extra.type : "videoState",
       videoId: videoIdFromLocation(),
       title: currentTitle(),
-      channel: currentChannel(),
+      channel: channel || lastReportedChannel,
       url: location.href,
       playing: !!(video && !video.paused && !video.ended),
       ended: !!(video && video.ended),
       currentTime: video ? video.currentTime : 0,
       duration: video ? video.duration : 0,
       diag,
+    });
+  }
+
+  /** ~1 Hz while playing so native media session position/channel stay fresh. */
+  function maybeReportPlaybackTick(video) {
+    const now = Date.now();
+    if (now - lastPlaybackTickAt < 1000) return;
+    lastPlaybackTickAt = now;
+    const channel = currentChannel();
+    if (channel && channel !== lastReportedChannel) {
+      lastReportedChannel = channel;
+    }
+    send({
+      type: "videoState",
+      videoId: videoIdFromLocation(),
+      title: currentTitle(),
+      channel: channel || lastReportedChannel,
+      url: location.href,
+      playing: !!(video && !video.paused && !video.ended),
+      ended: !!(video && video.ended),
+      currentTime: video ? video.currentTime : 0,
+      duration: video ? video.duration : 0,
+      tick: true,
+      diag: videoDiag(video),
     });
   }
 
@@ -959,6 +1001,8 @@
           if (name === "timeupdate") {
             maybeEmitNearEnd(video);
             maybeAdvanceFromUpNext();
+            // Throttled position/channel ticks so the media session stays accurate.
+            maybeReportPlaybackTick(video);
           }
           if (name === "canplay" || name === "loadeddata" || name === "loadedmetadata") {
             if (armPlayExpected) {
@@ -972,16 +1016,34 @@
             maybeEmitNearEnd(video, SEEK_END_SECONDS);
             maybeAdvanceFromUpNext();
             // Treat in-player pause as user intent once media has actually started.
-            // Skip while force-play is still armed (cold load / queue advance) and
-            // briefly after playbackConfirmed — YouTube often pauses for ~100ms.
+            // Skip while force-play is still armed (cold load / queue advance),
+            // briefly after playbackConfirmed, near-end / ended (auto-advance),
+            // and while armPlay is targeting a different successor id.
             const hadProgress = isFinite(video.currentTime) && video.currentTime > 0.4;
             const inGrace = Date.now() < ignoreUserPauseUntil;
-            if (hadProgress && !document.hidden && !armPlayExpected && !inGrace) {
+            const duration = video.duration;
+            const nearEnd =
+              isFinite(duration) &&
+              duration > 5 &&
+              isFinite(video.currentTime) &&
+              video.currentTime >= duration - SEEK_END_SECONDS;
+            const endedOrEnding = !!video.ended || nearEnd;
+            const advanceArmed =
+              !!armPlayExpected && id && armPlayExpected !== id;
+            if (
+              hadProgress &&
+              !document.hidden &&
+              !armPlayExpected &&
+              !inGrace &&
+              !endedOrEnding &&
+              !advanceArmed
+            ) {
               lockUserPause("video-pause");
             } else if (
               lastForcePlayAt > 0 &&
               Date.now() - lastForcePlayAt < 1500 &&
-              hadProgress
+              hadProgress &&
+              !endedOrEnding
             ) {
               send({
                 type: "pauseUndone",
@@ -2305,6 +2367,9 @@
     armPlayExpected = expectedId || videoIdFromLocation() || "";
     armPlayUntil = Date.now() + (windowMs || 12000);
     armBaselineTime = -1;
+    // Cover ending-video pause + cold-load pauses through the arm window.
+    ignoreUserPauseUntil = Math.max(ignoreUserPauseUntil, Date.now() + 4000);
+    lastReportedChannel = "";
     try {
       sessionStorage.setItem("apId", armPlayExpected);
       sessionStorage.setItem("apUntil", String(armPlayUntil));
@@ -2478,8 +2543,12 @@
         location.pathname.indexOf("/watch") >= 0 ||
         /[?&]v=/.test(location.search);
       if (!onWatch) return;
+      // Advances must always re-arm even if an ending-video pause locked us.
       if (userPausedLocked && !message.force) return;
       armPlay(message.expectedVideoId || "", message.windowMs || 12000);
+    }
+    if (message.type === "reportState") {
+      reportState({ type: "videoState" });
     }
     if (message.type === "navigateWatch") {
       const onWatch =
@@ -2496,6 +2565,9 @@
         0;
       endedSentFor = "";
       lastVideoId = nextId || "";
+      // Clear sticky pause from the ending clip before navigating.
+      userPausedLocked = false;
+      ignoreUserPauseUntil = Date.now() + 8000;
       armPlay(nextId, message.windowMs || 12000);
       navigateWatch(nextId, startSeconds);
     }
