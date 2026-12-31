@@ -10,15 +10,30 @@ class VideoSizeCheckPolicyTest {
     fun rejectsZeroHeightVideo() {
         assertFalse(
             VideoSizeCheckPolicy.isAcceptable(
-                videoWidth = 920.0,
-                videoHeight = 0.0,
-                playerWidth = 920.0,
-                playerHeight = 414.0,
+                videoLeft = 0.0, videoTop = 0.0, videoWidth = 920.0, videoHeight = 0.0,
+                playerLeft = 0.0, playerTop = 0.0, playerWidth = 920.0, playerHeight = 414.0,
+                viewportWidth = 920.0, viewportHeight = 414.0,
             ),
         )
         assertEquals(
             "video-zero",
-            VideoSizeCheckPolicy.detail(920.0, 0.0, 920.0, 414.0),
+            VideoSizeCheckPolicy.detail(
+                0.0, 0.0, 920.0, 0.0,
+                0.0, 0.0, 920.0, 414.0,
+                920.0, 414.0,
+            ),
+        )
+    }
+
+    @Test
+    fun rejectsNegativeTopOutsidePlayer() {
+        assertEquals(
+            "outside-player",
+            VideoSizeCheckPolicy.detail(
+                videoLeft = 0.0, videoTop = -414.0, videoWidth = 920.0, videoHeight = 414.0,
+                playerLeft = 0.0, playerTop = 0.0, playerWidth = 920.0, playerHeight = 414.0,
+                viewportWidth = 920.0, viewportHeight = 414.0,
+            ),
         )
     }
 
@@ -26,31 +41,18 @@ class VideoSizeCheckPolicyTest {
     fun acceptsLetterboxedFit() {
         assertTrue(
             VideoSizeCheckPolicy.isAcceptable(
-                videoWidth = 736.0,
-                videoHeight = 414.0,
-                playerWidth = 920.0,
-                playerHeight = 414.0,
+                videoLeft = 92.0, videoTop = 0.0, videoWidth = 736.0, videoHeight = 414.0,
+                playerLeft = 0.0, playerTop = 0.0, playerWidth = 920.0, playerHeight = 414.0,
+                viewportWidth = 920.0, viewportHeight = 414.0,
             ),
         )
         assertEquals(
             "fit",
-            VideoSizeCheckPolicy.detail(736.0, 414.0, 920.0, 414.0),
-        )
-    }
-
-    @Test
-    fun rejectsOverflowCrop() {
-        assertFalse(
-            VideoSizeCheckPolicy.isAcceptable(
-                videoWidth = 920.0,
-                videoHeight = 430.0,
-                playerWidth = 920.0,
-                playerHeight = 414.0,
+            VideoSizeCheckPolicy.detail(
+                92.0, 0.0, 736.0, 414.0,
+                0.0, 0.0, 920.0, 414.0,
+                920.0, 414.0,
             ),
-        )
-        assertEquals(
-            "video-overflow",
-            VideoSizeCheckPolicy.detail(920.0, 430.0, 920.0, 414.0),
         )
     }
 }
