@@ -2003,14 +2003,16 @@
    * Self-check: video must be non-zero and geometrically inside both the player
    * and the viewport (top:-414 must fail). PiP compares against the live
    * GeckoView/window size after MATCH_PARENT — not a leftover landscape FS page.
+   * Optional surfaceW/H from native: fail if CSS viewport is still the old FS size.
    */
-  function runVideoSizeCheck(reason) {
+  function runVideoSizeCheck(reason, surfaceW, surfaceH) {
     const player = playerRootEl();
     const video = videoEl();
     const playerRect = videoRectInfo(player);
     const videoRect = videoRectInfo(video);
     const vw = window.innerWidth || 0;
     const vh = window.innerHeight || 0;
+    const surfW = Number(surfaceW) || 0;
     let ok = false;
     let detail = "missing-el";
     if (videoRect && playerRect) {
@@ -2020,6 +2022,9 @@
       const pRight = playerRect.left + playerRect.width;
       if (videoRect.height < 2 || videoRect.width < 2) {
         detail = "video-zero";
+      } else if (uiMode === "pip" && surfW >= 40 && vw > surfW * 1.35) {
+        // Page still laid out for landscape FS (e.g. 2400) while PiP is ~229.
+        detail = "pip-stale-viewport";
       } else if (
         videoRect.top < playerRect.top - 8 ||
         videoRect.left < playerRect.left - 8 ||
@@ -2083,6 +2088,8 @@
       videoRect: videoRect,
       innerWidth: vw,
       innerHeight: vh,
+      surfaceWidth: surfW || 0,
+      surfaceHeight: Number(surfaceH) || 0,
       uiMode: uiMode,
     });
     return ok;
@@ -2554,22 +2561,83 @@
     } catch (_) {}
   }
 
+  /**
+   * Drop every PiP-only class/layout effect and force YT to reflow against the
+   * live viewport. Must run on PiP exit before portrait repair / landscape FS.
+   */
+  function clearPipPageChrome(reason) {
+    document.documentElement.classList.remove("mode-pip");
+    // Only clear class + reflow — do not clobber a newly assigned uiMode.
+    resetPageLayout(reason || "clearPip", true);
+    dispatchPlayerResize(reason || "clearPip");
+    send({ type: "pipChromeCleared", reason: reason || "" });
+  }
+
+  /**
+   * Landscape FS leaves a large CSS viewport that PiP then crops badly. Exit
+   * YouTube FS / bare movie_player FS, reflow plain watch layout, then apply
+   * mode-pip fill — call before enterPictureInPictureMode when possible.
+   */
+  function prepareForPip(reason) {
+    exitPlayerFullscreen();
+    exitBarePlayerApiFullscreen();
+    document.documentElement.classList.remove(
+      "mode-pip",
+      "mode-fs",
+      "mode-watch-landscape",
+    );
+    uiMode = "expanded";
+    resetPageLayout("prepareForPip", true);
+    dispatchPlayerResize("prepareForPip");
+    document.documentElement.classList.add("mode-pip");
+    uiMode = "pip";
+    resetPageLayout("prepareForPip-fill", true);
+    dispatchPlayerResize("prepareForPip-fill");
+    send({ type: "pipPrepared", reason: reason || "" });
+    setTimeout(() => runVideoSizeCheck("pip-prepared"), 80);
+  }
+
+  /**
+   * After the PiP surface size is known, force another reflow so innerWidth
+   * matches the small window (not a leftover 2400×1080 landscape FS viewport).
+   */
+  function pipSurfaceReady(surfaceW, surfaceH, reason) {
+    if (uiMode !== "pip") {
+      document.documentElement.classList.add("mode-pip");
+      uiMode = "pip";
+    }
+    resetPageLayout(reason || "pipSurface", true);
+    dispatchPlayerResize(reason || "pipSurface");
+    setTimeout(() => runVideoSizeCheck("pip", surfaceW, surfaceH), 100);
+    setTimeout(() => runVideoSizeCheck("pip", surfaceW, surfaceH), 350);
+  }
+
   function setUiMode(mode, opts) {
     const options = opts || {};
+    const next = mode || "expanded";
+    const leavingPip = uiMode === "pip" && next !== "pip";
+    // Keep mode-pip attached when refreshing PiP so prepareForPip fill is not
+    // briefly cleared by a later setUiMode("pip") from native.
     document.documentElement.classList.remove(
       "mode-mini",
-      "mode-pip",
       "mode-fs",
       "mode-watch",
       "mode-watch-landscape",
     );
+    if (next !== "pip") {
+      document.documentElement.classList.remove("mode-pip");
+    }
     if (!videoIdFromLocation()) {
       uiMode = "expanded";
       ensurePullHandle();
       ensureWatchQueueButton();
       return;
     }
-    uiMode = mode || "expanded";
+    uiMode = next;
+    if (leavingPip) {
+      // Undo fixed/inset fill before any expanded / FS layout work.
+      clearPipPageChrome("leave-" + uiMode);
+    }
     if (uiMode === "fullscreen") {
       document.documentElement.classList.add("mode-fs");
       const already = isYoutubeFullscreen();
@@ -2584,6 +2652,7 @@
     } else if (uiMode === "pip") {
       document.documentElement.classList.add("mode-pip");
       if (document.fullscreenElement) exitPlayerFullscreen();
+      exitBarePlayerApiFullscreen();
       // Drop leftover FS transforms so fixed video fill owns the PiP surface.
       resetPageLayout("pip-enter", true);
       dispatchPlayerResize("pip-enter");
@@ -3101,6 +3170,19 @@
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
+    if (message.type === "prepareForPip") {
+      prepareForPip(message.reason || "native");
+    }
+    if (message.type === "clearPipChrome") {
+      clearPipPageChrome(message.reason || "native");
+    }
+    if (message.type === "pipSurfaceReady") {
+      pipSurfaceReady(
+        message.surfaceWidth,
+        message.surfaceHeight,
+        message.reason || "pipSurface",
+      );
+    }
     if (message.type === "enterFullscreen") {
       if (message.resetBudget) {
         const budget = Number(message.attemptBudget);
@@ -3113,7 +3195,11 @@
       });
     }
     if (message.type === "checkVideoSize") {
-      runVideoSizeCheck(message.reason || "native");
+      runVideoSizeCheck(
+        message.reason || "native",
+        message.surfaceWidth,
+        message.surfaceHeight,
+      );
     }
     if (message.type === "dispatchPlayerResize") {
       dispatchPlayerResize(message.reason || "native");
@@ -3138,7 +3224,9 @@
       }
     }
     if (message.type === "exitFullscreen") {
+      clearPipPageChrome("exitFullscreen");
       setUiMode("expanded");
+      resetPageLayout("exitFullscreen", true);
       setTimeout(() => resetPageLayout("exitFullscreen", true), 250);
     }
     if (message.type === "restoreBrowseScroll") {
