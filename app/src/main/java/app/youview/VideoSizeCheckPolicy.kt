@@ -1,11 +1,12 @@
 package app.youview
 
 /**
- * Helper self-check: the video rect must be non-zero and lie inside both the
- * player and the viewport (a top:-414 video must fail).
+ * Helper self-check: the video rect must be non-zero, lie inside both the player
+ * and the viewport, and not be much smaller than the player (PiP leftover).
  */
 object VideoSizeCheckPolicy {
     const val TOLERANCE_PX = 8
+    const val MIN_FILL_RATIO = 0.85
 
     fun isAcceptable(
         videoLeft: Double,
@@ -18,10 +19,11 @@ object VideoSizeCheckPolicy {
         playerHeight: Double,
         viewportWidth: Double,
         viewportHeight: Double,
+        uiMode: String = "expanded",
     ): Boolean = detail(
         videoLeft, videoTop, videoWidth, videoHeight,
         playerLeft, playerTop, playerWidth, playerHeight,
-        viewportWidth, viewportHeight,
+        viewportWidth, viewportHeight, uiMode,
     ) == "fit"
 
     fun detail(
@@ -35,6 +37,7 @@ object VideoSizeCheckPolicy {
         playerHeight: Double,
         viewportWidth: Double,
         viewportHeight: Double,
+        uiMode: String = "expanded",
     ): String {
         if (videoWidth < 2.0 || videoHeight < 2.0) return "video-zero"
         if (playerWidth < 2.0 || playerHeight < 2.0) return "missing-el"
@@ -55,6 +58,24 @@ object VideoSizeCheckPolicy {
             vRight > viewportWidth + TOLERANCE_PX
         ) {
             return "outside-viewport"
+        }
+        // Letterboxing/pillarboxing fills one axis; reject only when neither does
+        // (much smaller leftover after PiP / bad layout).
+        if (playerWidth >= 80.0 &&
+            videoWidth < playerWidth * MIN_FILL_RATIO &&
+            videoHeight < playerHeight * MIN_FILL_RATIO
+        ) {
+            return "undersized"
+        }
+        // Shifted player shell (typical post-PiP leftover), not letterboxing inside a
+        // full-width player.
+        if (viewportWidth >= 80.0 &&
+            uiMode != "mini" &&
+            uiMode != "pip" &&
+            playerLeft > 24.0 &&
+            playerWidth < viewportWidth * 0.92
+        ) {
+            return "undersized-viewport"
         }
         return "fit"
     }

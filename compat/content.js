@@ -2033,6 +2033,23 @@
         vRight > vw + 8
       ) {
         detail = "outside-viewport";
+      } else if (
+        playerRect.width >= 80 &&
+        videoRect.width < playerRect.width * 0.85 &&
+        videoRect.height < playerRect.height * 0.85
+      ) {
+        // Letterbox/pillarbox fills one axis; reject only when neither does.
+        detail = "undersized";
+      } else if (
+        vw >= 80 &&
+        uiMode !== "mini" &&
+        uiMode !== "pip" &&
+        playerRect.left > 24 &&
+        playerRect.width < vw * 0.92
+      ) {
+        // Shifted player shell after PiP (e.g. 362×204 at left 52 in a 414 viewport),
+        // not letterboxing inside a full-width player.
+        detail = "undersized-viewport";
       } else {
         ok = true;
         detail = "fit";

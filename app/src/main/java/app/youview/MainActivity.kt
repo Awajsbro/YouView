@@ -94,12 +94,15 @@ class MainActivity : AppCompatActivity() {
     /** Ignore gecko fullscreen transitions briefly after a deliberate collapse. */
     private var suppressFullscreenUntilElapsed = 0L
     /**
-     * After Back / YT exit while still landscape, block sensor re-enter until
-     * the next portrait orientation — without forcing requestedOrientation.
+     * After Back / YT exit while the device is still landscape, keep portrait
+     * locked until the phone is upright so applyOrientation cannot re-enter
+     * fullscreen (same policy as d9d62f0).
      */
-    private var suppressFullscreenUntilPortrait = false
+    private var lockPortraitAfterFsExit = false
     /** Sensor FS requested before the media element is ready — retry when playing. */
     private var pendingSensorFullscreen = false
+    /** True when the current sensor FS enter was deferred until media ready. */
+    private var sensorFullscreenDeferred = false
     /** Ignore transient video-pause → userPaused right after playbackConfirmed. */
     private var playbackConfirmedAtElapsed = 0L
     /** Extra grace during orientation / FS exit so YT's rotate-pause is not sticky. */
@@ -665,6 +668,8 @@ class MainActivity : AppCompatActivity() {
                         if (youtubeFullscreenOk) return@postDelayed
                         if (!geckoFullscreen) return@postDelayed
                         Log.i(TAG, "gecko DOM FS without YT chrome — exit DOM FS, retry YT handler")
+                        ignoreGeckoFsExitUntilElapsed =
+                            android.os.SystemClock.elapsedRealtime() + 2_000L
                         clearGeckoFullscreen()
                         focusPlayerSession()
                         sendHelper(
@@ -689,10 +694,16 @@ class MainActivity : AppCompatActivity() {
                         )
                         return
                     }
-                    // Rotation often drops DOM FS for a few hundred ms while still
+                    // Rotation / deferred enter often drops DOM FS while still
                     // landscape — do not tear down immersive / lock portrait.
                     if (now < ignoreGeckoFsExitUntilElapsed && isLandscape()) {
                         Log.i(TAG, "ignore transient gecko FS exit (enter window, landscape)")
+                        return
+                    }
+                    // Still chasing real YT chrome after a media-ready deferred enter —
+                    // a bare DOM drop must not abort the attempt.
+                    if (!youtubeFullscreenOk && isLandscape() && !nativeVideoFit) {
+                        Log.i(TAG, "ignore gecko FS exit while awaiting YT chrome")
                         return
                     }
                     // Always leave app fullscreen when YouTube exits, even if still
@@ -1215,10 +1226,12 @@ class MainActivity : AppCompatActivity() {
                         "video=${json.optJSONObject("videoRect")} " +
                         "uiMode=${json.optString("uiMode")}",
                 )
-                if (!ok && fullscreen && (
+                if (!ok && (
                     detail == "video-zero" ||
                         detail == "outside-player" ||
-                        detail == "outside-viewport"
+                        detail == "outside-viewport" ||
+                        detail == "undersized" ||
+                        detail == "undersized-viewport"
                     )
                 ) {
                     requestPlayerResize("size-check:$detail")
@@ -2711,13 +2724,26 @@ class MainActivity : AppCompatActivity() {
             holdPortraitFullscreen = false
             restoreBrowseFocusability()
             showSystemBars()
+            resetPlayerViewLayout()
             applyPlayerLayout()
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
-            sendHelper(
-                playerSession,
-                JSONObject().put("type", "checkVideoSize").put("reason", "pipExit"),
-            )
             applyOrientation(newConfig)
+            // Wait for the post-PiP window size, then ask YT to relayout.
+            playerHost.post {
+                if (isInPictureInPictureMode || miniPlayer) return@post
+                resetPlayerViewLayout()
+                applyPlayerLayout()
+                playerView.requestLayout()
+                playerHost.requestLayout()
+                playerHost.postDelayed({
+                    if (isInPictureInPictureMode || miniPlayer) return@postDelayed
+                    requestPlayerResize("pipExit")
+                    sendHelper(
+                        playerSession,
+                        JSONObject().put("type", "checkVideoSize").put("reason", "pipExit"),
+                    )
+                }, 280L)
+            }
         }
     }
 
@@ -2728,27 +2754,39 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyOrientation(config: Configuration) {
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (!landscape && suppressFullscreenUntilPortrait) {
-            Log.i(TAG, "portrait reached — clear suppressFullscreenUntilPortrait")
-            suppressFullscreenUntilPortrait = false
-            suppressFullscreenUntilElapsed = 0L
+        // d9d62f0: after deliberate FS exit while still landscape, stay
+        // portrait-locked until upright — then re-enable sensor.
+        if (lockPortraitAfterFsExit) {
+            if (!landscape) {
+                lockPortraitAfterFsExit = false
+                if (!holdPortraitFullscreen && !fullscreen) {
+                    requestedOrientation = preferredSensorOrientation()
+                }
+            } else {
+                // Still landscape physically — do not re-enter.
+                return
+            }
         }
         if (fullscreen && landscape) {
             fullscreenReachedLandscape = true
             pendingPortraitExit?.let { playerHost.removeCallbacks(it) }
             pendingPortraitExit = null
+            val sensorMode = preferredSensorOrientation()
+            if (!holdPortraitFullscreen && requestedOrientation != sensorMode) {
+                requestedOrientation = sensorMode
+            }
             if (nativeVideoFit) scheduleVideoFitTransform()
             focusPlayerSession()
         }
         val canAutoEnter =
             prefs.autoFullscreenLandscape &&
                 !fullscreen &&
-                !suppressFullscreenUntilPortrait &&
                 android.os.SystemClock.elapsedRealtime() >= suppressFullscreenUntilElapsed &&
                 OrientationPolicy.shouldEnterFullscreen(landscape, playerOpen && !miniPlayer)
         if (canAutoEnter) {
             if (!isPlayerMediaReady()) {
                 pendingSensorFullscreen = true
+                sensorFullscreenDeferred = true
                 Log.i(TAG, "defer sensor FS until media ready")
             } else {
                 pendingSensorFullscreen = false
@@ -2813,6 +2851,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun applySensorOrientationPolicy() {
         if (holdPortraitFullscreen) return
+        if (lockPortraitAfterFsExit) return
         if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) return
         requestedOrientation = preferredSensorOrientation()
     }
@@ -2827,13 +2866,15 @@ class MainActivity : AppCompatActivity() {
         if (!pendingSensorFullscreen) return
         if (!prefs.autoFullscreenLandscape) {
             pendingSensorFullscreen = false
+            sensorFullscreenDeferred = false
             return
         }
         if (!playerOpen || miniPlayer || fullscreen || isInPictureInPictureMode) return
-        if (suppressFullscreenUntilPortrait) return
+        if (lockPortraitAfterFsExit) return
         if (!isLandscape()) return
         if (!isPlayerMediaReady()) return
         pendingSensorFullscreen = false
+        sensorFullscreenDeferred = true
         Log.i(TAG, "pending sensor FS — media ready")
         enterFullscreen(requestYoutube = true, fromGecko = false)
     }
@@ -3001,26 +3042,28 @@ class MainActivity : AppCompatActivity() {
         }
         if (miniPlayer ||
             android.os.SystemClock.elapsedRealtime() < suppressFullscreenUntilElapsed ||
-            suppressFullscreenUntilPortrait
+            lockPortraitAfterFsExit
         ) {
-            Log.i(TAG, "enterFullscreen ignored (mini/suppressed)")
+            Log.i(TAG, "enterFullscreen ignored (mini/suppressed/lockPortrait)")
             clearGeckoFullscreen()
             return
         }
         val already = fullscreen
         val landscape = isLandscape()
         val tryYoutube = requestYoutube && !fromGecko && !youtubeFullscreenOk
+        val deferred = sensorFullscreenDeferred
         Log.i(
             TAG,
             "enterFullscreen requestYoutube=$requestYoutube fromGecko=$fromGecko " +
                 "tryYoutube=$tryYoutube already=$already landscape=$landscape " +
-                "geckoFs=$geckoFullscreen youtubeOk=$youtubeFullscreenOk " +
+                "deferred=$deferred geckoFs=$geckoFullscreen youtubeOk=$youtubeFullscreenOk " +
                 "trustedOnlyPref=$fullscreenTrustedOnlyPref " +
                 "horizontal=${horizontalVideo()} diag=$lastVideoDiag",
         )
         fullscreen = true
         miniPlayer = false
         pendingSensorFullscreen = false
+        lockPortraitAfterFsExit = false
         if (!already) {
             fullscreenAttemptGeneration += 1
         }
@@ -3038,6 +3081,7 @@ class MainActivity : AppCompatActivity() {
             cancelNativeVideoFit()
             fullscreenReachedLandscape = true
             holdPortraitFullscreen = false
+            requestedOrientation = preferredSensorOrientation()
             captureFitBaseFromPlayerView()
         } else {
             cancelNativeVideoFit()
@@ -3054,7 +3098,9 @@ class MainActivity : AppCompatActivity() {
         focusPlayerSession()
         logFullscreenTrustedPref()
         val now = android.os.SystemClock.elapsedRealtime()
-        ignoreGeckoFsExitUntilElapsed = now + 1_500L
+        // Deferred enters need a long ignore window so retries that clear bare
+        // DOM FS cannot bounce us out before slow emulator YT chrome lands.
+        ignoreGeckoFsExitUntilElapsed = now + if (deferred) 10_000L else 1_500L
         val reason = if (landscape && !fromGecko) "sensor" else if (fromGecko) "gecko" else "manual"
         val gen = fullscreenAttemptGeneration
         if (tryYoutube) {
@@ -3063,9 +3109,16 @@ class MainActivity : AppCompatActivity() {
                 tryYoutube = true,
                 gen = gen,
                 resetBudget = true,
+                prompt = deferred,
             )
             scheduleFullscreenRetry()
-            scheduleNativeFitFallback(if (landscape) "sensor" else "manual")
+            // After a media-ready wait, keep retrying YT chrome — do not fall back
+            // to nativeVideoFit until much later (emulator load can take tens of s).
+            scheduleNativeFitFallback(
+                reason = if (landscape) "sensor" else "manual",
+                delayMs = if (deferred) 12_000L else 3_000L,
+            )
+            sensorFullscreenDeferred = false
         } else {
             sendHelper(
                 playerSession,
@@ -3119,6 +3172,7 @@ class MainActivity : AppCompatActivity() {
         tryYoutube: Boolean,
         gen: Int,
         resetBudget: Boolean,
+        prompt: Boolean = false,
     ) {
         val attempt = object : Runnable {
             var tries = 0
@@ -3157,11 +3211,16 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
-        val initialDelay = if (reason == "sensor" || reason.startsWith("retry")) 200L else 0L
+        // After a media-ready wait, enter promptly (no extra settle delay).
+        val initialDelay = when {
+            prompt -> 0L
+            reason == "sensor" || reason.startsWith("retry") -> 200L
+            else -> 0L
+        }
         playerHost.postDelayed(attempt, initialDelay)
     }
 
-    /** Bounded YouTube-handler retries, then nativeVideoFit after ~3s. */
+    /** Bounded YouTube-handler retries, then nativeVideoFit after the fallback delay. */
     private fun scheduleFullscreenRetry() {
         val gen = fullscreenAttemptGeneration
         listOf(700L, 1400L, 2200L).forEach { delayMs ->
@@ -3172,6 +3231,9 @@ class MainActivity : AppCompatActivity() {
                 Log.i(TAG, "fullscreen retry delay=${delayMs}ms gen=$gen")
                 focusPlayerSession()
                 if (geckoFullscreen && !youtubeFullscreenOk) {
+                    // Clearing bare DOM FS must not look like a user exit.
+                    ignoreGeckoFsExitUntilElapsed =
+                        android.os.SystemClock.elapsedRealtime() + 2_000L
                     clearGeckoFullscreen()
                 }
                 scheduleYoutubeFullscreenEnter(
@@ -3208,14 +3270,19 @@ class MainActivity : AppCompatActivity() {
      * Last-resort native scale when real YouTube chrome never lands. Do NOT treat
      * bare gecko DOM FS as success — that path hides YT controls.
      */
-    private fun scheduleNativeFitFallback(reason: String) {
+    private fun scheduleNativeFitFallback(reason: String, delayMs: Long = 3_000L) {
         val gen = fullscreenAttemptGeneration
-        Log.i(TAG, "fullscreen fallback armed reason=$reason gen=$gen")
+        Log.i(TAG, "fullscreen fallback armed reason=$reason gen=$gen delay=${delayMs}ms")
         playerHost.postDelayed({
             if (gen != fullscreenAttemptGeneration) return@postDelayed
             if (!canRunFullscreenHelpers()) return@postDelayed
             if (!fullscreen || youtubeFullscreenOk) {
                 Log.i(TAG, "fullscreen fallback skipped (YT chrome ok) reason=$reason")
+                return@postDelayed
+            }
+            // Still waiting on media for a deferred sensor enter — never fall back.
+            if (pendingSensorFullscreen) {
+                Log.i(TAG, "fullscreen fallback skipped (media pending) reason=$reason")
                 return@postDelayed
             }
             if (nativeVideoFit) return@postDelayed
@@ -3230,7 +3297,7 @@ class MainActivity : AppCompatActivity() {
             captureFitBaseFromPlayerView()
             applyPlayerLayout()
             scheduleVideoFitTransform()
-        }, 3_000L)
+        }, delayMs)
     }
 
     private fun exitFullscreen() {
@@ -3247,16 +3314,13 @@ class MainActivity : AppCompatActivity() {
         fullscreenReachedLandscape = false
         holdPortraitFullscreen = false
         pendingSensorFullscreen = false
+        sensorFullscreenDeferred = false
+        // d9d62f0: force portrait chrome so manual FS (SENSOR_LANDSCAPE) cannot
+        // leave the display stuck landscape while the phone is upright.
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+        lockPortraitAfterFsExit = stillLandscape
         val now = android.os.SystemClock.elapsedRealtime()
-        // Stay exited in landscape until the next portrait orientation change.
-        // Do not force requestedOrientation — that snapped the display to portrait.
-        if (stillLandscape) {
-            suppressFullscreenUntilPortrait = true
-            suppressFullscreenUntilElapsed = now + 60_000L
-        } else {
-            suppressFullscreenUntilPortrait = false
-            suppressFullscreenUntilElapsed = now + 1200L
-        }
+        suppressFullscreenUntilElapsed = now + if (stillLandscape) 2500L else 1200L
         suppressCollapseUntilElapsed = now + 1000L
         showSystemBars()
         clearGeckoFullscreen()
@@ -3283,6 +3347,14 @@ class MainActivity : AppCompatActivity() {
             playerSession,
             JSONObject().put("type", "checkVideoSize").put("reason", "exitFullscreen"),
         )
+        // Re-enable sensor once upright (or immediately if already portrait).
+        if (!stillLandscape) {
+            playerHost.postDelayed({
+                if (!fullscreen && !lockPortraitAfterFsExit) {
+                    requestedOrientation = preferredSensorOrientation()
+                }
+            }, 400L)
+        }
     }
 
     private fun clearGeckoFullscreen() {

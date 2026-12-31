@@ -38,6 +38,30 @@ class VideoSizeCheckPolicyTest {
     }
 
     @Test
+    fun rejectsVideoMuchSmallerThanPlayer() {
+        assertEquals(
+            "undersized",
+            VideoSizeCheckPolicy.detail(
+                videoLeft = 40.0, videoTop = 80.0, videoWidth = 250.0, videoHeight = 140.0,
+                playerLeft = 0.0, playerTop = 48.0, playerWidth = 414.0, playerHeight = 233.0,
+                viewportWidth = 414.0, viewportHeight = 763.0,
+            ),
+        )
+    }
+
+    @Test
+    fun rejectsShiftedUndersizedViewportAfterPip() {
+        assertEquals(
+            "undersized-viewport",
+            VideoSizeCheckPolicy.detail(
+                videoLeft = 52.0, videoTop = 48.0, videoWidth = 362.0, videoHeight = 204.0,
+                playerLeft = 52.0, playerTop = 48.0, playerWidth = 362.0, playerHeight = 204.0,
+                viewportWidth = 414.0, viewportHeight = 763.0,
+            ),
+        )
+    }
+
+    @Test
     fun acceptsLetterboxedFit() {
         assertTrue(
             VideoSizeCheckPolicy.isAcceptable(
