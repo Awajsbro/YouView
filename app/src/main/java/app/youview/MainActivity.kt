@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Rational
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -38,6 +39,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoPreferenceController
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
@@ -112,8 +114,18 @@ class MainActivity : AppCompatActivity() {
     private var videoFitGeneration = 0
     /** Bumped to cancel pending native-fit fullscreen fallbacks. */
     private var fullscreenAttemptGeneration = 0
+    /** Native button-tap attempts used in the current fullscreen generation. */
+    private var fullscreenNativeTapAttempts = 0
     /** Helper reported YouTube CSS / button fullscreen (may or may not be DOM FS). */
     private var youtubeFullscreenOk = false
+    /** Last real finger touch on the player surface (not synthetic FS taps). */
+    private var lastPlayerUserTouchElapsed = 0L
+    /** True while we inject a synthetic MotionEvent for the FS button. */
+    private var injectingTrustedTap = false
+    /** After Back exits FS, ignore a collapse that races the same gesture. */
+    private var suppressCollapseUntilElapsed = 0L
+    /** Cached readback of full-screen-api.allow-trusted-requests-only. */
+    private var fullscreenTrustedOnlyPref: Boolean? = null
     /** Avoid applying the local resume seek more than once per open. */
     private var resumeSeekAppliedForId: String? = null
     /**
@@ -382,6 +394,16 @@ class MainActivity : AppCompatActivity() {
         // often goes black when the GeckoView is resized.
         browseView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
         playerView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+        // Track real user touches so in-player pause sticks during force-play grace.
+        playerView.setOnTouchListener { _, event ->
+            if (!injectingTrustedTap &&
+                (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                    event.actionMasked == MotionEvent.ACTION_UP)
+            ) {
+                lastPlayerUserTouchElapsed = SystemClock.elapsedRealtime()
+            }
+            false
+        }
         playerHost = findViewById(R.id.playerHost)
         playerDragHandle = findViewById(R.id.playerDragHandle)
         miniTouchShield = findViewById(R.id.miniTouchShield)
@@ -625,8 +647,8 @@ class MainActivity : AppCompatActivity() {
                         cancelNativeVideoFit()
                     }
                     enterFullscreen(requestYoutube = false, fromGecko = true)
-                    // Ask helper whether this is real YT FS; if not, exit DOM FS
-                    // and keep driving a trusted tap on the YT control.
+                    // Ask helper whether this is real YT FS; if not, exit bare DOM FS
+                    // and make one bounded YouTube-handler retry (no tap storm).
                     playerHost.postDelayed({
                         if (!geckoFullscreen || youtubeFullscreenOk) return@postDelayed
                         sendHelper(
@@ -640,7 +662,7 @@ class MainActivity : AppCompatActivity() {
                         if (!playerOpen || miniPlayer || !fullscreen) return@postDelayed
                         if (youtubeFullscreenOk) return@postDelayed
                         if (!geckoFullscreen) return@postDelayed
-                        Log.i(TAG, "gecko DOM FS without YT chrome — exiting DOM FS to retry tap")
+                        Log.i(TAG, "gecko DOM FS without YT chrome — exit DOM FS, retry YT handler")
                         clearGeckoFullscreen()
                         focusPlayerSession()
                         sendHelper(
@@ -649,7 +671,8 @@ class MainActivity : AppCompatActivity() {
                                 .put("type", "enterFullscreen")
                                 .put("requestYoutube", true)
                                 .put("alreadyFullscreen", false)
-                                .put("trustedTap", true)
+                                .put("resetBudget", false)
+                                .put("allowNativeTap", true)
                                 .put("reason", "after-bare-dom-fs"),
                         )
                     }, 700L)
@@ -747,15 +770,24 @@ class MainActivity : AppCompatActivity() {
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
                 if (session != playerSession) return
                 val now = android.os.SystemClock.elapsedRealtime()
+                val msSinceTouch =
+                    if (lastPlayerUserTouchElapsed > 0L) now - lastPlayerUserTouchElapsed else null
+                val userTouch = UserPausePolicy.isUserInitiated(
+                    reason = "video-pause",
+                    msSinceTrustedInput = msSinceTouch,
+                )
                 Log.i(
                     TAG,
                     "mediaSession pause mini=$miniPlayer pip=${isInPictureInPictureMode} " +
                         "forcePlayArmed=$forcePlayArmed userPaused=$userPausedPlayback " +
-                        "forcePlay=${now < forcePlayUntilElapsed} diag=$lastVideoDiag",
+                        "forcePlay=${now < forcePlayUntilElapsed} userTouch=$userTouch " +
+                        "msSinceTouch=$msSinceTouch diag=$lastVideoDiag",
                 )
                 // A user pause must always stick — never resume over it.
-                if (userPausedPlayback) {
+                if (userPausedPlayback || userTouch) {
+                    userPausedPlayback = true
                     playing = false
+                    disarmForcePlay("mediaSessionUserPause")
                     updateMiniPlayButton()
                     startPlaybackService(force = true)
                     return
@@ -1175,12 +1207,17 @@ class MainActivity : AppCompatActivity() {
                 positionStore.clear(id)
                 resumeSeekAppliedForId = id
             }
+            "userInput" -> {
+                if (fromBrowse) return
+                lastPlayerUserTouchElapsed = android.os.SystemClock.elapsedRealtime()
+            }
             "userPause" -> {
                 if (fromBrowse) return
                 val reason = json.optString("reason")
                 val pauseId = json.optString("videoId")
                 // Ending-clip / load / advance pauses must not sticky-lock the
                 // successor — especially the race right after openPlayer.
+                // A pause that follows a real player touch always sticks.
                 if (shouldIgnoreTransientUserPause(reason, pauseId)) {
                     Log.i(
                         TAG,
@@ -1654,7 +1691,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestCollapsePlayer() {
         if (!playerOpen || miniPlayer) return
-        if (fullscreen) exitFullscreen()
+        if (fullscreen) {
+            exitFullscreen()
+            // Back may race a helper collapse; keep the watch page expanded.
+            if (android.os.SystemClock.elapsedRealtime() < suppressCollapseUntilElapsed) {
+                Log.i(TAG, "collapse suppressed after fullscreen exit")
+                return
+            }
+        }
         collapsePlayer()
     }
 
@@ -2700,19 +2744,19 @@ class MainActivity : AppCompatActivity() {
      * the ending-clip pause that lands 2ms after [openPlayer].
      */
     private fun shouldIgnoreTransientUserPause(reason: String, pauseId: String): Boolean {
-        if (reason != "video-pause" && reason != "native-pause") {
-            // Notification / explicit helper pauses still stick.
-            if (reason == "notification") return false
-        }
-        if (inUserPauseGrace()) return true
-        val expected = expectedVideoId
-        if (expected != null && pauseId.isNotBlank() && pauseId != expected) {
-            // Ending clip paused after we already targeted the successor.
-            return true
-        }
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now < autoAdvancingUntilElapsed) return true
-        return false
+        val msSinceTouch =
+            if (lastPlayerUserTouchElapsed > 0L) now - lastPlayerUserTouchElapsed else null
+        val inGrace =
+            inUserPauseGrace() || now < autoAdvancingUntilElapsed
+        return UserPausePolicy.shouldIgnoreTransient(
+            reason = reason,
+            msSinceTrustedInput = msSinceTouch,
+            inGrace = inGrace,
+            forcePlayArmed = forcePlayArmed,
+            pauseId = pauseId,
+            expectedId = expectedVideoId,
+        )
     }
 
     private fun focusPlayerSession() {
@@ -2831,21 +2875,25 @@ class MainActivity : AppCompatActivity() {
         }
         val already = fullscreen
         val landscape = isLandscape()
-        // Drive YouTube's own FS control; nativeVideoFit is last-resort only.
+        // Drive YouTube's own FS handler (API / .fullscreen-icon). Pref
+        // full-screen-api.allow-trusted-requests-only=false lets that work without
+        // a finger tap. nativeVideoFit remains last-resort only.
         val tryYoutube = requestYoutube && !fromGecko && !youtubeFullscreenOk
-        // Sensor landscape must use a real touchscreen gesture — same as a manual
-        // tap on YT's fullscreen button. Synthetic API/click often yields bare DOM FS.
-        val trustedTap = tryYoutube && landscape
         Log.i(
             TAG,
             "enterFullscreen requestYoutube=$requestYoutube fromGecko=$fromGecko " +
-                "tryYoutube=$tryYoutube trustedTap=$trustedTap already=$already " +
-                "landscape=$landscape geckoFs=$geckoFullscreen youtubeOk=$youtubeFullscreenOk " +
+                "tryYoutube=$tryYoutube already=$already landscape=$landscape " +
+                "geckoFs=$geckoFullscreen youtubeOk=$youtubeFullscreenOk " +
+                "trustedOnlyPref=$fullscreenTrustedOnlyPref " +
                 "horizontal=${horizontalVideo()} diag=$lastVideoDiag",
         )
         fullscreen = true
         miniPlayer = false
         lockPortraitAfterFsExit = false
+        if (!already) {
+            fullscreenNativeTapAttempts = 0
+            fullscreenAttemptGeneration += 1
+        }
         if (fromGecko) {
             // Never treat gecko DOM FS as proof of YT chrome.
             holdPortraitFullscreen = !landscape
@@ -2878,33 +2926,52 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.root).requestApplyInsets()
         // Focus the player tab before requesting FS (Gecko denies unfocused tabs).
         focusPlayerSession()
-        sendHelper(
-            playerSession,
-            JSONObject()
-                .put("type", "enterFullscreen")
-                .put("requestYoutube", tryYoutube)
-                .put("alreadyFullscreen", youtubeFullscreenOk)
-                .put("trustedTap", trustedTap)
-                .put("reason", if (landscape) "sensor" else "manual"),
-        )
+        logFullscreenTrustedPref()
+        val reason = if (landscape && !fromGecko) "sensor" else if (fromGecko) "gecko" else "manual"
+        // Wait for rotation layout + window focus before asking YouTube to enter FS.
+        val settleMs = if (landscape && !fromGecko && tryYoutube) 350L else 0L
+        val gen = fullscreenAttemptGeneration
+        val sendEnter = Runnable {
+            if (gen != fullscreenAttemptGeneration) return@Runnable
+            if (!fullscreen || miniPlayer || youtubeFullscreenOk) return@Runnable
+            focusPlayerSession()
+            if (!hasWindowFocus()) {
+                Log.i(TAG, "enterFullscreen waiting for window focus reason=$reason")
+            }
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "enterFullscreen")
+                    .put("requestYoutube", tryYoutube)
+                    .put("alreadyFullscreen", youtubeFullscreenOk)
+                    .put("resetBudget", true)
+                    .put("attemptBudget", FullscreenEnterPolicy.MAX_ATTEMPTS)
+                    .put("allowNativeTap", true)
+                    .put("reason", reason),
+            )
+        }
+        if (settleMs > 0L) {
+            playerHost.postDelayed(sendEnter, settleMs)
+        } else {
+            sendEnter.run()
+        }
         if (!fromGecko && tryYoutube) {
-            scheduleFullscreenRetry(trustedTap = trustedTap)
+            scheduleFullscreenRetry()
             scheduleNativeFitFallback(if (landscape) "sensor" else "manual")
         }
         if (nativeVideoFit) scheduleVideoFitTransform()
     }
 
-    /** Brief retries after focus settle — first sensor rotate often races the tab. */
-    private fun scheduleFullscreenRetry(trustedTap: Boolean) {
+    /** At most two bounded YouTube-handler retries after layout/focus settle. */
+    private fun scheduleFullscreenRetry() {
         val gen = fullscreenAttemptGeneration
-        listOf(300L, 700L, 1200L).forEach { delayMs ->
+        listOf(700L, 1300L).forEach { delayMs ->
             playerHost.postDelayed({
                 if (gen != fullscreenAttemptGeneration) return@postDelayed
                 if (!playerOpen || miniPlayer || !fullscreen) return@postDelayed
                 if (youtubeFullscreenOk) return@postDelayed
-                Log.i(TAG, "fullscreen retry delay=${delayMs}ms trustedTap=$trustedTap gen=$gen")
+                Log.i(TAG, "fullscreen retry delay=${delayMs}ms gen=$gen")
                 focusPlayerSession()
-                // Drop bare DOM FS so the next trusted tap can reach YT's handler.
                 if (geckoFullscreen && !youtubeFullscreenOk) {
                     clearGeckoFullscreen()
                 }
@@ -2914,7 +2981,8 @@ class MainActivity : AppCompatActivity() {
                         .put("type", "enterFullscreen")
                         .put("requestYoutube", true)
                         .put("alreadyFullscreen", false)
-                        .put("trustedTap", trustedTap)
+                        .put("resetBudget", false)
+                        .put("allowNativeTap", true)
                         .put("reason", "retry-$delayMs"),
                 )
             }, delayMs)
@@ -2922,11 +2990,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Trusted MotionEvent into GeckoView — same class of input as a finger tap
-     * on YouTube's fullscreen button.
+     * Native MotionEvent only on a known visible fullscreen button rect.
+     * Never tap the video center (double-tap seek / pause).
      */
     private fun handleFullscreenTapRequest(json: JSONObject) {
         if (!fullscreen || miniPlayer || youtubeFullscreenOk) return
+        val button = json.optJSONObject("button")
+        val buttonVisible = button != null &&
+            button.optDouble("w", 0.0) >= 2.0 &&
+            button.optDouble("h", 0.0) >= 2.0
+        if (!FullscreenEnterPolicy.allowNativeTap(
+                buttonVisible = buttonVisible,
+                attemptsUsed = fullscreenNativeTapAttempts,
+                youtubeFullscreenOk = youtubeFullscreenOk,
+            )
+        ) {
+            Log.i(
+                TAG,
+                "fullscreen tap refused button=$buttonVisible " +
+                    "attempts=$fullscreenNativeTapAttempts youtubeOk=$youtubeFullscreenOk " +
+                    "reason=${json.optString("reason")}",
+            )
+            return
+        }
         // Scaling/transform from nativeVideoFit remaps hit testing — clear it.
         if (nativeVideoFit) {
             Log.i(TAG, "fullscreen tap: clearing nativeVideoFit so hits reach YT")
@@ -2935,40 +3021,16 @@ class MainActivity : AppCompatActivity() {
             applyPlayerLayout()
         }
         focusPlayerSession()
-        val button = json.optJSONObject("button")
-        val videoCenter = json.optJSONObject("videoCenter")
-        fun tapCss(xCss: Double, yCss: Double, label: String) {
-            // getBoundingClientRect is CSS px; GeckoView matches the page 1:1 when unscaled.
-            val x = xCss.toFloat()
-            val y = yCss.toFloat()
-            Log.i(
-                TAG,
-                "fullscreen trusted tap $label css=${xCss}x$yCss view=${x}x$y " +
-                    "scale=${playerView.scaleX}",
-            )
-            dispatchTrustedTap(playerView, x, y)
-        }
-        if (button != null) {
-            tapCss(button.optDouble("x"), button.optDouble("y"), "fs-button")
-        } else if (videoCenter != null) {
-            // Reveal controls first, then ask again for button coords.
-            tapCss(videoCenter.optDouble("x"), videoCenter.optDouble("y"), "video-center")
-            playerHost.postDelayed({
-                if (!fullscreen || youtubeFullscreenOk) return@postDelayed
-                sendHelper(
-                    playerSession,
-                    JSONObject()
-                        .put("type", "enterFullscreen")
-                        .put("requestYoutube", true)
-                        .put("alreadyFullscreen", false)
-                        .put("trustedTap", true)
-                        .put("reason", "after-video-tap"),
-                )
-            }, 400L)
-        } else {
-            Log.i(TAG, "fullscreenTapRequest without coords")
-        }
-        // Verify after the tap settles.
+        fullscreenNativeTapAttempts += 1
+        val x = button!!.optDouble("x").toFloat()
+        val y = button.optDouble("y").toFloat()
+        Log.i(
+            TAG,
+            "fullscreen trusted tap fs-button css=${x}x$y " +
+                "attempt=$fullscreenNativeTapAttempts scale=${playerView.scaleX}",
+        )
+        dispatchTrustedTap(playerView, x, y)
+        // Verify only — helper must not loop back into another tap request.
         playerHost.postDelayed({
             if (!fullscreen || youtubeFullscreenOk) return@postDelayed
             sendHelper(
@@ -2981,6 +3043,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dispatchTrustedTap(view: GeckoView, x: Float, y: Float) {
+        injectingTrustedTap = true
         val downTime = android.os.SystemClock.uptimeMillis()
         val props = arrayOf(
             MotionEvent.PointerProperties().apply {
@@ -3047,6 +3110,27 @@ class MainActivity : AppCompatActivity() {
         } finally {
             down.recycle()
             up.recycle()
+            injectingTrustedTap = false
+        }
+    }
+
+    /** Read back the gecko yaml pref so logcat proves it applies on GV 162. */
+    private fun logFullscreenTrustedPref() {
+        try {
+            GeckoPreferenceController.getGeckoPref(
+                "full-screen-api.allow-trusted-requests-only",
+            ).accept { pref ->
+                val value = pref?.getValue()
+                fullscreenTrustedOnlyPref = value as? Boolean
+                Log.i(
+                    TAG,
+                    "geckoPref full-screen-api.allow-trusted-requests-only=" +
+                        "$value hasUser=${pref?.getHasUserChangedValue()} " +
+                        "type=${pref?.type}",
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "geckoPref readback failed: ${e.message}")
         }
     }
 
@@ -3055,7 +3139,8 @@ class MainActivity : AppCompatActivity() {
      * bare gecko DOM FS as success — that path hides YT controls.
      */
     private fun scheduleNativeFitFallback(reason: String) {
-        val gen = ++fullscreenAttemptGeneration
+        // Share the enter generation — do not bump here or bounded retries never run.
+        val gen = fullscreenAttemptGeneration
         Log.i(TAG, "fullscreen fallback armed reason=$reason gen=$gen")
         playerHost.postDelayed({
             if (gen != fullscreenAttemptGeneration) return@postDelayed
@@ -3086,6 +3171,7 @@ class MainActivity : AppCompatActivity() {
         fullscreen = false
         youtubeFullscreenOk = false
         fullscreenAttemptGeneration += 1
+        fullscreenNativeTapAttempts = 0
         cancelNativeVideoFit()
         fullscreenReachedLandscape = false
         holdPortraitFullscreen = false
@@ -3095,8 +3181,10 @@ class MainActivity : AppCompatActivity() {
         // While the device is still landscape, keep portrait locked until upright
         // so sensor policy cannot bounce us back into fullscreen.
         lockPortraitAfterFsExit = stillLandscape
-        suppressFullscreenUntilElapsed =
-            android.os.SystemClock.elapsedRealtime() + if (stillLandscape) 2500L else 1200L
+        val now = android.os.SystemClock.elapsedRealtime()
+        suppressFullscreenUntilElapsed = now + if (stillLandscape) 2500L else 1200L
+        // Keep watch expanded if Back races a helper collapse.
+        suppressCollapseUntilElapsed = now + 1000L
         showSystemBars()
         clearGeckoFullscreen()
         applyPlayerLayout()
@@ -3219,11 +3307,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Consume Back while immersive so Gecko/YouTube cannot also history.back()
+     * into the feed and leave us on home + mini.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK &&
+            event.action == KeyEvent.ACTION_UP &&
+            fullscreen &&
+            !isInPictureInPictureMode
+        ) {
+            Log.i(TAG, "Back consumed → exitFullscreen only")
+            exitFullscreen()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
             queuePanel.visibility == View.VISIBLE -> queuePanel.visibility = View.GONE
             fullscreen && !isInPictureInPictureMode -> exitFullscreen()
+            playerOpen && !miniPlayer &&
+                android.os.SystemClock.elapsedRealtime() < suppressCollapseUntilElapsed -> {
+                Log.i(TAG, "Back collapse suppressed after fullscreen exit")
+            }
             playerOpen && !miniPlayer -> collapsePlayer()
             playerOpen && miniPlayer && playerCanGoBack -> playerSession.goBack()
             browseCanGoBack -> browseSession.goBack()

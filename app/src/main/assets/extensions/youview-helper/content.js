@@ -38,6 +38,10 @@
   let userPausedLocked = false;
   let lastUserPauseAt = 0;
   let lastForcePlayAt = 0;
+  /** Last real touch/click on the player or its controls (ms). */
+  let lastTrustedInputAt = 0;
+  /** Remaining YouTube-FS enter attempts for the current native generation. */
+  let fullscreenEnterBudget = 0;
   /** Ignore transient pauses right after cold-load confirmation. */
   let ignoreUserPauseUntil = 0;
   /** Throttle media-session position/channel ticks from timeupdate. */
@@ -387,12 +391,30 @@
     send({ type: "collapse" });
   }
 
+  function markTrustedInput(reason) {
+    lastTrustedInputAt = Date.now();
+    send({
+      type: "userInput",
+      reason: reason || "touch",
+      videoId: videoIdFromLocation(),
+    });
+  }
+
+  function recentTrustedInput(windowMs) {
+    const window = windowMs || 1000;
+    return lastTrustedInputAt > 0 && Date.now() - lastTrustedInputAt < window;
+  }
+
   function onTouchStart(event) {
     const touch = event.touches && event.touches[0];
     if (!touch) return;
 
     clearTimeout(longPressTimer);
     longPressTimer = null;
+
+    if (inPlayerArea(event.target) || videoIdFromLocation()) {
+      markTrustedInput("touch");
+    }
 
     const card = cardFromNode(event.target);
     if (card && !inPlayerArea(event.target) && !videoIdFromLocation()) {
@@ -412,11 +434,13 @@
       location.pathname.indexOf("/watch") >= 0 ||
       uiMode === "expanded" ||
       uiMode === "fullscreen";
+    // Never arm pull-to-mini while immersive FS — Back/exit must not collapse.
     pullArmed =
       inPlayerArea(event.target) &&
       onWatchPage &&
       uiMode !== "mini" &&
-      uiMode !== "pip";
+      uiMode !== "pip" &&
+      uiMode !== "fullscreen";
     pullMoved = false;
     pullStartY = touch.clientY;
     pullStartX = touch.clientX;
@@ -462,6 +486,9 @@
   document.addEventListener("touchcancel", onTouchEnd, { passive: true, capture: true });
 
   document.addEventListener("click", (event) => {
+    if (inPlayerArea(event.target) || videoIdFromLocation()) {
+      markTrustedInput("click");
+    }
     const btn = event.target && event.target.closest && event.target.closest(
       (selectors && selectors.menuButton) || "button[aria-label*=\"Menu\"], button[aria-label*=\"Autres\"]",
     );
@@ -1016,9 +1043,8 @@
             maybeEmitNearEnd(video, SEEK_END_SECONDS);
             maybeAdvanceFromUpNext();
             // Treat in-player pause as user intent once media has actually started.
-            // Skip while force-play is still armed (cold load / queue advance),
-            // briefly after playbackConfirmed, near-end / ended (auto-advance),
-            // and while armPlay is targeting a different successor id.
+            // A real touch/click within ~1s always sticks (even during force-play grace).
+            // Otherwise skip cold load / queue advance / near-end churn.
             const hadProgress = isFinite(video.currentTime) && video.currentTime > 0.4;
             const inGrace = Date.now() < ignoreUserPauseUntil;
             const duration = video.duration;
@@ -1030,7 +1056,10 @@
             const endedOrEnding = !!video.ended || nearEnd;
             const advanceArmed =
               !!armPlayExpected && id && armPlayExpected !== id;
-            if (
+            const userTouched = recentTrustedInput(1000);
+            if (hadProgress && !document.hidden && !endedOrEnding && userTouched) {
+              lockUserPause("user-touch-pause");
+            } else if (
               hadProgress &&
               !document.hidden &&
               !armPlayExpected &&
@@ -1043,7 +1072,8 @@
               lastForcePlayAt > 0 &&
               Date.now() - lastForcePlayAt < 1500 &&
               hadProgress &&
-              !endedOrEnding
+              !endedOrEnding &&
+              !userTouched
             ) {
               send({
                 type: "pauseUndone",
@@ -1822,6 +1852,13 @@
     const btn = firstMatch(selectors && selectors.fullscreenButton);
     if (!btn) return false;
     try {
+      // Prefer the unwrapped page object so YouTube's own handler runs
+      // (requestFullscreen + chrome update) under allow-trusted-requests-only=false.
+      const raw = unwrap(btn);
+      if (raw && typeof raw.click === "function") {
+        raw.click();
+        return true;
+      }
       btn.click();
       return true;
     } catch (_) {
@@ -2009,18 +2046,45 @@
 
   function requestNativeFullscreenTap(reason) {
     if (isYoutubeFullscreen()) return;
+    const button = fullscreenButtonRect();
+    // Hard rule: never ask native to tap the video surface (seek/pause storm).
+    if (!button) {
+      reportFullscreenPath(
+        "native-tap-request",
+        false,
+        (reason || "fallback") + ":no-button",
+      );
+      return;
+    }
     send({
       type: "fullscreenTapRequest",
       reason: reason || "fallback",
-      button: fullscreenButtonRect(),
-      videoCenter: videoCenterRect(),
+      button: button,
       youtubeFs: false,
     });
     reportFullscreenPath(
       "native-tap-request",
       false,
-      (reason || "fallback") + (fullscreenButtonRect() ? ":button" : ":no-button"),
+      (reason || "fallback") + ":button",
     );
+  }
+
+  function consumeFullscreenBudget(reason) {
+    if (fullscreenEnterBudget <= 0) {
+      reportFullscreenPath("budget-exhausted", false, reason || "");
+      return false;
+    }
+    fullscreenEnterBudget -= 1;
+    return true;
+  }
+
+  function verifyYoutubeFullscreenSoon(path, onFail) {
+    setTimeout(() => {
+      const ok = isYoutubeFullscreen();
+      reportFullscreenPath(path, ok);
+      dumpFullscreenState(path);
+      if (!ok && typeof onFail === "function") onFail();
+    }, 450);
   }
 
   function requestPlayerFullscreen(opts) {
@@ -2030,46 +2094,53 @@
       dumpFullscreenState("already");
       return true;
     }
-    // Sensor / landscape: skip synthetic API/click (often yields DOM FS without
-    // YT chrome). Ask native for a real touchscreen MotionEvent on the control —
-    // identical to the manual tap path that works.
-    if (options.trustedTap) {
-      dumpFullscreenState("before-trusted-tap");
-      revealPlayerControls();
-      requestNativeFullscreenTap(options.reason || "trusted-primary");
+    if (!consumeFullscreenBudget(options.reason || "enter")) {
       return false;
     }
-    // Portrait / non-sensor: try API then synthetic click, always verify chrome.
+    dumpFullscreenState("before-enter:" + (options.reason || ""));
+    // Reveal chrome via mousemove only — never a tap that toggles play/seek.
+    revealPlayerControls();
+
+    // Prefer YouTube's own handler (player API / .fullscreen-icon click) so YT
+    // itself calls requestFullscreen and updates its UI. Requires gecko pref
+    // full-screen-api.allow-trusted-requests-only=false.
     if (tryPlayerApiFullscreen()) {
       reportFullscreenPath("player-api", false, "pending-verify");
-      setTimeout(() => {
-        const ok = isYoutubeFullscreen();
-        reportFullscreenPath("player-api-verify", ok);
-        dumpFullscreenState("player-api-verify");
-        if (!ok) {
-          // Bail out of bare DOM FS so a trusted tap can drive YT's handler.
-          try {
-            if (document.fullscreenElement && document.exitFullscreen) {
-              document.exitFullscreen().catch(() => {});
-            }
-          } catch (_) {}
-          requestNativeFullscreenTap("api-miss");
+      verifyYoutubeFullscreenSoon("player-api-verify", () => {
+        try {
+          if (document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(() => {});
+          }
+        } catch (_) {}
+        // One bounded follow-up: button click, then optional native button tap.
+        if (fullscreenEnterBudget > 0) {
+          requestPlayerFullscreen({
+            reason: "api-miss",
+            allowNativeTap: true,
+          });
         }
-      }, 400);
+      });
       return false;
     }
-    revealPlayerControls();
     if (clickFullscreenButton()) {
       reportFullscreenPath("youtube-button", false, "pending-verify");
-      setTimeout(() => {
-        const ok = isYoutubeFullscreen();
-        reportFullscreenPath("youtube-button-verify", ok);
-        dumpFullscreenState("youtube-button-verify");
-        if (!ok) requestNativeFullscreenTap("button-miss");
-      }, 450);
+      verifyYoutubeFullscreenSoon("youtube-button-verify", () => {
+        if (fullscreenEnterBudget > 0 && options.allowNativeTap !== false) {
+          const btn = fullscreenButtonRect();
+          if (btn) requestNativeFullscreenTap("button-miss");
+          else reportFullscreenPath("no-button-give-up", false, "button-miss");
+        }
+      });
       return false;
     }
-    requestNativeFullscreenTap("no-button");
+    if (options.allowNativeTap !== false) {
+      const btn = fullscreenButtonRect();
+      if (btn) {
+        requestNativeFullscreenTap(options.reason || "no-api");
+        return false;
+      }
+    }
+    reportFullscreenPath("no-button-give-up", false, options.reason || "");
     return false;
   }
 
@@ -2110,8 +2181,8 @@
       // enough to skip requesting real YT chrome.
       if (options.requestYoutube !== false && !already) {
         requestPlayerFullscreen({
-          trustedTap: !!options.trustedTap,
           reason: options.reason || "enterFullscreen",
+          allowNativeTap: options.allowNativeTap !== false,
         });
       } else if (already) {
         dumpFullscreenState("setUiMode-already");
@@ -2414,7 +2485,8 @@
 
   function seekVideoTo(seconds) {
     const target = Number(seconds);
-    if (!isFinite(target) || target < 1) {
+    // 0 is a valid seek (clear local resume / scrubber to start).
+    if (!isFinite(target) || target < 0) {
       return { ok: false, error: "bad-seconds" };
     }
     const video = videoEl();
@@ -2426,6 +2498,14 @@
         video.currentTime = target;
       } else {
         return { ok: false, error: "no-media" };
+      }
+      if (target < 1) {
+        send({
+          type: "clearLocalResume",
+          videoId: videoIdFromLocation(),
+          reason: "seek-to-start",
+          currentTime: target,
+        });
       }
       return { ok: true, currentTime: target };
     } catch (err) {
@@ -2620,11 +2700,18 @@
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
     if (message.type === "enterFullscreen") {
+      if (message.resetBudget || typeof message.attemptBudget === "number") {
+        const budget = Number(message.attemptBudget);
+        fullscreenEnterBudget = isFinite(budget) && budget > 0 ? budget : 3;
+      } else if (fullscreenEnterBudget <= 0) {
+        fullscreenEnterBudget = 3;
+      }
       setUiMode("fullscreen", {
         requestYoutube: message.requestYoutube !== false,
         alreadyFullscreen: !!message.alreadyFullscreen,
-        trustedTap: !!message.trustedTap,
+        trustedTap: false,
         reason: message.reason || "",
+        allowNativeTap: message.allowNativeTap !== false,
       });
     }
     if (message.type === "queryFullscreen" || message.type === "dumpFullscreen") {
@@ -2633,18 +2720,8 @@
         message.type === "dumpFullscreen" ? "dump" : "native-tap-verify",
         !!dump.youtubeFs,
       );
-      if (!dump.youtubeFs && message.type === "queryFullscreen") {
-        // Exit bare DOM FS if present, then retry with another trusted tap.
-        try {
-          if (document.fullscreenElement && document.exitFullscreen) {
-            document.exitFullscreen().catch(() => {});
-          }
-        } catch (_) {}
-        requestPlayerFullscreen({
-          trustedTap: true,
-          reason: "verify-retry",
-        });
-      }
+      // Never recursively re-enter the tap/API path from verify — that caused
+      // the runaway native-tap storm. Native owns the bounded retry budget.
     }
     if (message.type === "exitFullscreen") setUiMode("expanded");
     if (message.type === "restoreBrowseScroll") {
