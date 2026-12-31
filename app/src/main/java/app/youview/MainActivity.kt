@@ -94,11 +94,20 @@ class MainActivity : AppCompatActivity() {
     /** Ignore gecko fullscreen transitions briefly after a deliberate collapse. */
     private var suppressFullscreenUntilElapsed = 0L
     /**
-     * After Back / YT exit while the device is still landscape, keep portrait
-     * locked until the phone is upright so applyOrientation cannot re-enter
-     * fullscreen (same policy as d9d62f0).
+     * After exit from manual FS started in portrait (or when already upright),
+     * keep USER_PORTRAIT until the phone is upright so SENSOR_LANDSCAPE cannot
+     * leave the display stuck landscape.
      */
     private var lockPortraitAfterFsExit = false
+    /**
+     * After exit while the sensor is still landscape: do not force portrait
+     * (avoids the 0.7–1.1s portrait snap). Block auto re-entry until the next
+     * portrait orientation change.
+     */
+    private var suppressFullscreenUntilPortrait = false
+    /** Bumped to cancel in-flight post-exit / post-PiP layout repair retries. */
+    private var layoutRepairGeneration = 0
+    private var layoutRepairAttempts = 0
     /** Sensor FS requested before the media element is ready — retry when playing. */
     private var pendingSensorFullscreen = false
     /** True when the current sensor FS enter was deferred until media ready. */
@@ -1234,7 +1243,13 @@ class MainActivity : AppCompatActivity() {
                         detail == "undersized-viewport"
                     )
                 ) {
-                    requestPlayerResize("size-check:$detail")
+                    if (!fullscreen && !miniPlayer && !isInPictureInPictureMode) {
+                        scheduleLayoutRepairRetry("size-check:$detail")
+                    } else {
+                        requestPlayerResize("size-check:$detail")
+                    }
+                } else if (ok) {
+                    layoutRepairAttempts = LAYOUT_REPAIR_MAX
                 }
             }
             "userPlay" -> {
@@ -1773,6 +1788,8 @@ class MainActivity : AppCompatActivity() {
         if (!preserveChrome) {
             miniPlayer = false
             suppressFullscreenUntilElapsed = 0L
+            suppressFullscreenUntilPortrait = false
+            lockPortraitAfterFsExit = false
             // Manual / diverted open — not an end-driven advance.
             endReachedForVideoId = null
         }
@@ -2148,6 +2165,9 @@ class MainActivity : AppCompatActivity() {
         holdPortraitFullscreen = false
         cancelNativeVideoFit()
         suppressFullscreenUntilElapsed = 0L
+        suppressFullscreenUntilPortrait = false
+        lockPortraitAfterFsExit = false
+        layoutRepairGeneration += 1
         requestedOrientation = preferredSensorOrientation()
         showSystemBars()
         playerSession.loadUri("about:blank")
@@ -2728,22 +2748,7 @@ class MainActivity : AppCompatActivity() {
             applyPlayerLayout()
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
             applyOrientation(newConfig)
-            // Wait for the post-PiP window size, then ask YT to relayout.
-            playerHost.post {
-                if (isInPictureInPictureMode || miniPlayer) return@post
-                resetPlayerViewLayout()
-                applyPlayerLayout()
-                playerView.requestLayout()
-                playerHost.requestLayout()
-                playerHost.postDelayed({
-                    if (isInPictureInPictureMode || miniPlayer) return@postDelayed
-                    requestPlayerResize("pipExit")
-                    sendHelper(
-                        playerSession,
-                        JSONObject().put("type", "checkVideoSize").put("reason", "pipExit"),
-                    )
-                }, 280L)
-            }
+            schedulePostExitLayoutRepair("pipExit")
         }
     }
 
@@ -2754,8 +2759,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyOrientation(config: Configuration) {
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
-        // d9d62f0: after deliberate FS exit while still landscape, stay
-        // portrait-locked until upright — then re-enable sensor.
+        if (!landscape && suppressFullscreenUntilPortrait) {
+            Log.i(TAG, "portrait reached — clear suppressFullscreenUntilPortrait")
+            suppressFullscreenUntilPortrait = false
+            suppressFullscreenUntilElapsed = 0L
+        }
+        // After manual FS that started in portrait: stay USER_PORTRAIT until upright.
         if (lockPortraitAfterFsExit) {
             if (!landscape) {
                 lockPortraitAfterFsExit = false
@@ -2763,7 +2772,7 @@ class MainActivity : AppCompatActivity() {
                     requestedOrientation = preferredSensorOrientation()
                 }
             } else {
-                // Still landscape physically — do not re-enter.
+                // Still landscape on display — do not re-enter.
                 return
             }
         }
@@ -2781,6 +2790,7 @@ class MainActivity : AppCompatActivity() {
         val canAutoEnter =
             prefs.autoFullscreenLandscape &&
                 !fullscreen &&
+                !suppressFullscreenUntilPortrait &&
                 android.os.SystemClock.elapsedRealtime() >= suppressFullscreenUntilElapsed &&
                 OrientationPolicy.shouldEnterFullscreen(landscape, playerOpen && !miniPlayer)
         if (canAutoEnter) {
@@ -2852,6 +2862,7 @@ class MainActivity : AppCompatActivity() {
     private fun applySensorOrientationPolicy() {
         if (holdPortraitFullscreen) return
         if (lockPortraitAfterFsExit) return
+        if (suppressFullscreenUntilPortrait) return
         if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) return
         requestedOrientation = preferredSensorOrientation()
     }
@@ -2870,7 +2881,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!playerOpen || miniPlayer || fullscreen || isInPictureInPictureMode) return
-        if (lockPortraitAfterFsExit) return
+        if (lockPortraitAfterFsExit || suppressFullscreenUntilPortrait) return
         if (!isLandscape()) return
         if (!isPlayerMediaReady()) return
         pendingSensorFullscreen = false
@@ -3042,7 +3053,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (miniPlayer ||
             android.os.SystemClock.elapsedRealtime() < suppressFullscreenUntilElapsed ||
-            lockPortraitAfterFsExit
+            lockPortraitAfterFsExit ||
+            suppressFullscreenUntilPortrait
         ) {
             Log.i(TAG, "enterFullscreen ignored (mini/suppressed/lockPortrait)")
             clearGeckoFullscreen()
@@ -3161,6 +3173,61 @@ class MainActivity : AppCompatActivity() {
                 .put("type", "dispatchPlayerResize")
                 .put("reason", reason),
         )
+    }
+
+    /**
+     * After PiP / FS exit: wait for the final window size, reset native + page
+     * offsets, then ask YT to relayout and re-check size.
+     */
+    private fun schedulePostExitLayoutRepair(reason: String) {
+        val gen = ++layoutRepairGeneration
+        layoutRepairAttempts = 0
+        playerHost.post {
+            if (gen != layoutRepairGeneration) return@post
+            if (fullscreen || miniPlayer || isInPictureInPictureMode) return@post
+            resetPlayerViewLayout()
+            applyPlayerLayout()
+            playerView.requestLayout()
+            playerHost.requestLayout()
+            playerHost.postDelayed({
+                if (gen != layoutRepairGeneration) return@postDelayed
+                if (fullscreen || miniPlayer || isInPictureInPictureMode) return@postDelayed
+                runLayoutRepairPass(reason, gen)
+            }, 280L)
+        }
+    }
+
+    private fun runLayoutRepairPass(reason: String, gen: Int) {
+        if (gen != layoutRepairGeneration) return
+        if (!playerOpen || fullscreen || miniPlayer || isInPictureInPictureMode) return
+        resetPlayerViewLayout()
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "resetPageLayout")
+                .put("reason", reason),
+        )
+        requestPlayerResize(reason)
+        sendHelper(
+            playerSession,
+            JSONObject().put("type", "checkVideoSize").put("reason", reason),
+        )
+    }
+
+    /** Bounded retry when videoSizeCheck reports a shifted/undersized layout. */
+    private fun scheduleLayoutRepairRetry(reason: String) {
+        if (layoutRepairAttempts >= LAYOUT_REPAIR_MAX) {
+            Log.i(TAG, "layout repair exhausted reason=$reason")
+            return
+        }
+        val gen = layoutRepairGeneration
+        layoutRepairAttempts += 1
+        val attempt = layoutRepairAttempts
+        Log.i(TAG, "layout repair retry=$attempt/$LAYOUT_REPAIR_MAX reason=$reason")
+        playerHost.postDelayed({
+            if (gen != layoutRepairGeneration) return@postDelayed
+            runLayoutRepairPass("retry-$attempt:$reason", gen)
+        }, 220L)
     }
 
     /**
@@ -3303,7 +3370,16 @@ class MainActivity : AppCompatActivity() {
     private fun exitFullscreen() {
         val wasFullscreen = fullscreen
         val stillLandscape = isLandscape()
-        Log.i(TAG, "exitFullscreen was=$wasFullscreen geckoFs=$geckoFullscreen landscape=$stillLandscape")
+        val wasHoldPortrait = holdPortraitFullscreen
+        val forcePortrait = FullscreenExitOrientationPolicy.shouldForcePortrait(
+            displayLandscape = stillLandscape,
+            holdPortraitFullscreen = wasHoldPortrait,
+        )
+        Log.i(
+            TAG,
+            "exitFullscreen was=$wasFullscreen geckoFs=$geckoFullscreen " +
+                "landscape=$stillLandscape holdPortrait=$wasHoldPortrait forcePortrait=$forcePortrait",
+        )
         pendingPortraitExit?.let { playerHost.removeCallbacks(it) }
         pendingPortraitExit = null
         fullscreen = false
@@ -3315,12 +3391,22 @@ class MainActivity : AppCompatActivity() {
         holdPortraitFullscreen = false
         pendingSensorFullscreen = false
         sensorFullscreenDeferred = false
-        // d9d62f0: force portrait chrome so manual FS (SENSOR_LANDSCAPE) cannot
-        // leave the display stuck landscape while the phone is upright.
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
-        lockPortraitAfterFsExit = stillLandscape
         val now = android.os.SystemClock.elapsedRealtime()
-        suppressFullscreenUntilElapsed = now + if (stillLandscape) 2500L else 1200L
+        if (forcePortrait) {
+            // Upright sensor, or manual FS that started in portrait: unlock from
+            // SENSOR_LANDSCAPE so the display can follow portrait again.
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+            lockPortraitAfterFsExit = stillLandscape
+            suppressFullscreenUntilPortrait = false
+            suppressFullscreenUntilElapsed = now + if (stillLandscape) 2500L else 1200L
+        } else {
+            // Sensor still landscape: keep landscape display (no portrait snap)
+            // and only block auto re-entry until the next portrait change.
+            lockPortraitAfterFsExit = false
+            suppressFullscreenUntilPortrait = true
+            requestedOrientation = preferredSensorOrientation()
+            suppressFullscreenUntilElapsed = now + 60_000L
+        }
         suppressCollapseUntilElapsed = now + 1000L
         showSystemBars()
         clearGeckoFullscreen()
@@ -3328,13 +3414,6 @@ class MainActivity : AppCompatActivity() {
         resetPlayerViewLayout()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
-        playerHost.post {
-            if (fullscreen || miniPlayer) return@post
-            resetPlayerViewLayout()
-            applyPlayerLayout()
-            playerView.requestLayout()
-            playerHost.requestLayout()
-        }
         if (wasFullscreen || playerOpen) {
             sendHelper(
                 playerSession,
@@ -3343,12 +3422,11 @@ class MainActivity : AppCompatActivity() {
                     .put("landscape", stillLandscape),
             )
         }
-        sendHelper(
-            playerSession,
-            JSONObject().put("type", "checkVideoSize").put("reason", "exitFullscreen"),
-        )
-        // Re-enable sensor once upright (or immediately if already portrait).
-        if (!stillLandscape) {
+        // Same deferred resize path as PiP exit — fixes shifted portrait layout
+        // after landscape auto-advance / FS exit.
+        schedulePostExitLayoutRepair("exitFullscreen")
+        // Re-enable sensor once upright (force-portrait path only).
+        if (forcePortrait && !stillLandscape) {
             playerHost.postDelayed({
                 if (!fullscreen && !lockPortraitAfterFsExit) {
                     requestedOrientation = preferredSensorOrientation()
@@ -3609,6 +3687,7 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_BROWSE_URL = "browse_url"
         private const val STATE_PLAYER_ID = "player_id"
         private const val EXTERNAL_OPEN_DEBOUNCE_MS = 800L
+        private const val LAYOUT_REPAIR_MAX = 4
         const val ACTION_DEBUG_SEEK_NEAR_END = "app.youview.DEBUG_SEEK_NEAR_END"
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
         const val ACTION_DEBUG_OPEN_SETTINGS = "app.youview.DEBUG_OPEN_SETTINGS"
