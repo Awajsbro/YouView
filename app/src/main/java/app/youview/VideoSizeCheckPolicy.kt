@@ -3,10 +3,14 @@ package app.youview
 /**
  * Helper self-check: the video rect must be non-zero, lie inside both the player
  * and the viewport, and not be much smaller than the player (PiP leftover).
+ * In PiP, compare against the GeckoView/window viewport after MATCH_PARENT resize —
+ * not a leftover landscape FS page rect (e.g. left:92 in a 920-wide layout).
  */
 object VideoSizeCheckPolicy {
     const val TOLERANCE_PX = 8
     const val MIN_FILL_RATIO = 0.85
+    const val PIP_MIN_AXIS_FILL = 0.92
+    const val PIP_MAX_ORIGIN = 16.0
 
     fun isAcceptable(
         videoLeft: Double,
@@ -59,6 +63,23 @@ object VideoSizeCheckPolicy {
         ) {
             return "outside-viewport"
         }
+        if (uiMode == "pip") {
+            // Fixed inset video must own the PiP window; leftover FS offset fails.
+            if (videoLeft > PIP_MAX_ORIGIN || videoTop > PIP_MAX_ORIGIN) {
+                return "pip-offset"
+            }
+            if (viewportWidth >= 40.0 && viewportHeight >= 40.0) {
+                val fillW = videoWidth / viewportWidth
+                val fillH = videoHeight / viewportHeight
+                if (fillW < PIP_MIN_AXIS_FILL && fillH < PIP_MIN_AXIS_FILL) {
+                    return "undersized"
+                }
+                if (maxOf(fillW, fillH) < PIP_MIN_AXIS_FILL) {
+                    return "undersized"
+                }
+            }
+            return "fit"
+        }
         // Letterboxing/pillarboxing fills one axis; reject only when neither does
         // (much smaller leftover after PiP / bad layout).
         if (playerWidth >= 80.0 &&
@@ -71,7 +92,6 @@ object VideoSizeCheckPolicy {
         // full-width player.
         if (viewportWidth >= 80.0 &&
             uiMode != "mini" &&
-            uiMode != "pip" &&
             playerLeft > 24.0 &&
             playerWidth < viewportWidth * 0.92
         ) {

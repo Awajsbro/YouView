@@ -19,6 +19,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -92,6 +93,8 @@ class MainActivity : AppCompatActivity() {
     private var suppressSurfaceRebindUntilElapsed = 0L
     /** Snapshot of GeckoView / fit chrome before PiP so exit can restore exactly. */
     private var pipSavedChrome: PipSavedChrome? = null
+    /** Bumped to cancel in-flight PiP→landscape layout waits. */
+    private var pipExitLayoutGeneration = 0
     /** True only while GeckoSession reports DOM/content fullscreen. */
     private var geckoFullscreen = false
     /** True after this fullscreen session has been in landscape at least once. */
@@ -2294,9 +2297,10 @@ class MainActivity : AppCompatActivity() {
             params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
             params.bottomToTop = ConstraintLayout.LayoutParams.UNSET
             params.bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
-            if (nativeVideoFit) {
+            if (nativeVideoFit && !appInPip) {
                 // Same trick as mini: keep the watch GeckoView at portrait expanded
                 // size and scale/clip the video rect into the immersive host.
+                // Never in PiP — surface must MATCH_PARENT the PiP window.
                 val keepW = when {
                     fitBaseW > 0 -> fitBaseW
                     expandedPlayerW > 0 -> expandedPlayerW
@@ -2433,7 +2437,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun scheduleVideoFitTransform() {
-        if (!nativeVideoFit || !fullscreen || !playerOpen) return
+        if (!nativeVideoFit || !fullscreen || !playerOpen || appInPip) return
         val gen = videoFitGeneration
         val run = Runnable {
             if (gen != videoFitGeneration) return@Runnable
@@ -2536,7 +2540,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyVideoFitTransform() {
-        if (!nativeVideoFit || !fullscreen || !playerOpen || miniPlayer) return
+        if (!nativeVideoFit || !fullscreen || !playerOpen || miniPlayer || appInPip) return
         val hostW = playerHost.width.takeIf { it > 0 } ?: return
         val hostH = playerHost.height.takeIf { it > 0 } ?: return
         val crop = videoCropCss()
@@ -2553,13 +2557,8 @@ class MainActivity : AppCompatActivity() {
         val topPx = cssTop * (viewH / innerH)
         val videoPxW = (cssW * (viewW / innerW)).coerceAtLeast(1f)
         val videoPxH = (cssH * (viewH / innerH)).coerceAtLeast(1f)
-        // PiP: fill the window (cover). Sensor landscape: show the full video centered (contain).
-        val cover = appInPip || isInPictureInPictureMode
-        val scale = if (cover) {
-            maxOf(hostW / videoPxW, hostH / videoPxH)
-        } else {
-            minOf(hostW / videoPxW, hostH / videoPxH)
-        }
+        // Sensor landscape fallback: show the full video centered (contain).
+        val scale = minOf(hostW / videoPxW, hostH / videoPxH)
         playerView.pivotX = 0f
         playerView.pivotY = 0f
         playerView.scaleX = scale
@@ -2568,7 +2567,7 @@ class MainActivity : AppCompatActivity() {
         playerView.translationY = (hostH - videoPxH * scale) / 2f - topPx * scale
         Log.i(
             TAG,
-            "videoFit cover=$cover scale=$scale host=${hostW}x$hostH " +
+            "videoFit contain scale=$scale host=${hostW}x$hostH " +
                 "video=${cssW}x$cssH@$cssLeft,$cssTop stable=$hasStableMiniCrop $lastVideoDiag",
         )
     }
@@ -2766,6 +2765,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun pipAspectRatio(): Rational {
+        val w = when {
+            videoPixelW > 0 && videoPixelH > 0 -> videoPixelW
+            videoCssW > 1f && videoCssH > 1f -> videoCssW.toInt().coerceAtLeast(1)
+            else -> 16
+        }
+        val h = when {
+            videoPixelW > 0 && videoPixelH > 0 -> videoPixelH
+            videoCssW > 1f && videoCssH > 1f -> videoCssH.toInt().coerceAtLeast(1)
+            else -> 9
+        }
+        // Android PiP rejects aspects outside ~1:2.39 .. 2.39:1.
+        val aspect = w.toDouble() / h.toDouble()
+        return when {
+            aspect > 2.39 -> Rational(239, 100)
+            aspect < 100.0 / 239.0 -> Rational(100, 239)
+            else -> Rational(w, h)
+        }
+    }
+
+    private fun buildPipParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder().setAspectRatio(pipAspectRatio())
+        val hint = Rect()
+        if (playerView.getGlobalVisibleRect(hint) && hint.width() >= 2 && hint.height() >= 2) {
+            builder.setSourceRectHint(hint)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams(reason: String) {
+        if (Build.VERSION.SDK_INT < 26) return
+        if (!appInPip && !isInPictureInPictureMode) return
+        try {
+            setPictureInPictureParams(buildPipParams())
+            Log.i(
+                TAG,
+                "pipParams reason=$reason aspect=${pipAspectRatio()} " +
+                    "pv=${playerView.width}x${playerView.height}",
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "pipParams failed: ${e.message}")
+        }
+    }
+
     private fun enterPip() {
         if (Build.VERSION.SDK_INT < 26) return
         cancelPendingFullscreenWork("enterPip")
@@ -2778,10 +2821,7 @@ class MainActivity : AppCompatActivity() {
         ignoreUserPauseUntilElapsed =
             android.os.SystemClock.elapsedRealtime() + 4_000L
         captureFitBaseFromPlayerView()
-        val params = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
-            .build()
-        enterPictureInPictureMode(params)
+        enterPictureInPictureMode(buildPipParams())
     }
 
     /** Bump generation so delayed FS helpers cannot fire in PiP / after cancel. */
@@ -2846,21 +2886,129 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Undo every GeckoView transform PiP applied, then restore the exact pre-PiP
-     * fitBase / expanded sizes. Must run before exitFullscreen / enterFullscreen.
+     * fitBase / expanded sizes. Never restore nativeVideoFit — that re-locks a
+     * portrait fitBase into landscape and sticks fallback across rotations.
      */
     private fun restorePipChromeBeforeLayout(saved: PipSavedChrome?) {
         resetPipAppliedViewChrome()
         if (saved != null) {
-            // Clear then restore exact pre-PiP sizes (poisoned mid-PiP values go away).
             fitBaseW = saved.fitBaseW
             fitBaseH = saved.fitBaseH
             expandedPlayerW = saved.expandedPlayerW
             expandedPlayerH = saved.expandedPlayerH
-            // Restore fit flag; scale/translation/layout stay cleared — PiP leftovers.
-            // Portrait exit / landscape re-enter then own the chrome.
-            nativeVideoFit = saved.nativeVideoFit
+            nativeVideoFit = false
             pipSavedChrome = null
         }
+    }
+
+    /**
+     * Wait until GeckoView has a landscape size after PiP exit, then run [onReady].
+     */
+    private fun waitForLandscapePlayerLayout(layoutGen: Int, onReady: () -> Unit) {
+        val attempt = object : Runnable {
+            var tries = 0
+            override fun run() {
+                if (layoutGen != pipExitLayoutGeneration) return
+                if (appInPip || !playerOpen) return
+                val w = playerView.width
+                val h = playerView.height
+                if (w > h && w > 0 && h > 0) {
+                    Log.i(TAG, "pipExit land layout ready pv=${w}x$h tries=$tries")
+                    onReady()
+                    return
+                }
+                if (tries++ < 24) {
+                    playerHost.postDelayed(this, 50L)
+                } else {
+                    Log.w(TAG, "pipExit land layout timeout pv=${w}x$h — continue")
+                    onReady()
+                }
+            }
+        }
+        playerHost.post(attempt)
+    }
+
+    /**
+     * Landscape PiP return: full reset → wait for landscape GeckoView size →
+     * clear stale FS → same sensor-path YouTube enter → verify / retry / fallback.
+     */
+    private fun schedulePipExitLandscapeFullscreen() {
+        val layoutGen = ++pipExitLayoutGeneration
+        // Cancel stale FS timers before we wait on layout.
+        fullscreenAttemptGeneration += 1
+        cancelNativeVideoFit()
+        youtubeFullscreenOk = false
+        fullscreen = true
+        fullscreenReachedLandscape = true
+        holdPortraitFullscreen = false
+        hideSystemBars()
+        findViewById<View>(R.id.root).requestApplyInsets()
+        resetPipAppliedViewChrome()
+        applyPlayerLayout()
+        playerView.requestLayout()
+        playerHost.requestLayout()
+        waitForLandscapePlayerLayout(layoutGen) {
+            if (layoutGen != pipExitLayoutGeneration || appInPip || !playerOpen) {
+                return@waitForLandscapePlayerLayout
+            }
+            resetPipAppliedViewChrome()
+            applyPlayerLayout()
+            focusPlayerSession()
+            // Exit any stale DOM / bare FS before the ytm button click path.
+            if (geckoFullscreen) {
+                ignoreGeckoFsExitUntilElapsed =
+                    android.os.SystemClock.elapsedRealtime() + 2_000L
+                clearGeckoFullscreen()
+            }
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "exitFullscreen"),
+            )
+            playerHost.postDelayed({
+                if (layoutGen != pipExitLayoutGeneration || appInPip || !playerOpen) {
+                    return@postDelayed
+                }
+                pushUiModeFromAppState()
+                enterFullscreen(requestYoutube = true, fromGecko = false)
+                // Use the gen enterFullscreen just armed (retries + fallback share it).
+                schedulePipExitLandscapeVerify(fullscreenAttemptGeneration)
+            }, 180L)
+        }
+    }
+
+    /** Verify rendered video vs viewport after PiP→landscape; retry once then fall back. */
+    private fun schedulePipExitLandscapeVerify(gen: Int) {
+        playerHost.postDelayed({
+            if (gen != fullscreenAttemptGeneration) return@postDelayed
+            if (!fullscreen || appInPip || !isLandscape()) return@postDelayed
+            if (youtubeFullscreenOk) {
+                sendHelper(
+                    playerSession,
+                    JSONObject().put("type", "checkVideoSize").put("reason", "pipExit-land"),
+                )
+                return@postDelayed
+            }
+            Log.w(TAG, "pipExit land FS miss — retry ytm button")
+            cancelNativeVideoFit()
+            if (geckoFullscreen) {
+                ignoreGeckoFsExitUntilElapsed =
+                    android.os.SystemClock.elapsedRealtime() + 2_000L
+                clearGeckoFullscreen()
+            }
+            focusPlayerSession()
+            scheduleYoutubeFullscreenEnter(
+                reason = "pipExit-land-retry",
+                tryYoutube = true,
+                gen = gen,
+                resetBudget = true,
+            )
+            playerHost.postDelayed({
+                if (gen != fullscreenAttemptGeneration) return@postDelayed
+                if (!fullscreen || youtubeFullscreenOk || appInPip) return@postDelayed
+                Log.w(TAG, "pipExit land FS still miss — nativeFit fallback")
+                scheduleNativeFitFallback("pipExit-land", delayMs = 200L)
+            }, 2_000L)
+        }, 1_600L)
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
@@ -2873,10 +3021,9 @@ class MainActivity : AppCompatActivity() {
             miniPlayer = false
             fullscreen = true
             youtubeFullscreenOk = false
-            // Cover-fill the PiP window from the watch-page crop (same as 97912f3).
-            // Exit restores [pipSavedChrome] so fitBase/scale cannot poison portrait.
-            captureFitBaseFromPlayerView()
-            nativeVideoFit = true
+            // MATCH_PARENT surface + helper CSS video fill (not nativeVideoFit crop).
+            cancelNativeVideoFit()
+            resetPlayerViewLayout()
             // Drop DOM FS for the PiP surface — keeping it across PiP leaves a
             // landscape inline player when we later exit to portrait.
             if (geckoFullscreen) {
@@ -2886,6 +3033,9 @@ class MainActivity : AppCompatActivity() {
             }
             applyPlayerLayout()
             pushUiModeFromAppState()
+            updatePipParams("pipEnter")
+            playerHost.post { updatePipParams("pipEnter-laidOut") }
+            playerHost.postDelayed({ updatePipParams("pipEnter-settle") }, 250L)
             playing = true
             userPausedPlayback = false
             // Home / visibility often pause right as PiP starts — ignore sticky.
@@ -2905,7 +3055,6 @@ class MainActivity : AppCompatActivity() {
                     .put("force", true),
             )
             startPlaybackService(force = true)
-            scheduleVideoFitTransform()
             sendHelper(
                 playerSession,
                 JSONObject().put("type", "dumpPlayerLayout").put("reason", "pipEnter"),
@@ -2949,26 +3098,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } else {
-                // Landscape: stay in real fullscreen without nativeFit leftovers.
-                fullscreenReachedLandscape = true
-                holdPortraitFullscreen = false
-                youtubeFullscreenOk = false
-                fullscreen = true
-                hideSystemBars()
-                findViewById<View>(R.id.root).requestApplyInsets()
-                if (geckoFullscreen) {
-                    ignoreGeckoFsExitUntilElapsed =
-                        android.os.SystemClock.elapsedRealtime() + 2_000L
-                    clearGeckoFullscreen()
-                }
-                // Defer FS re-enter off the PiP callback / focus path.
+                // Landscape: real YouTube FS like the sensor rotation path.
                 playerHost.post {
                     if (appInPip || !playerOpen) return@post
-                    resetPipAppliedViewChrome()
-                    applyPlayerLayout()
-                    focusPlayerSession()
-                    pushUiModeFromAppState()
-                    enterFullscreen(requestYoutube = true, fromGecko = false)
+                    schedulePipExitLandscapeFullscreen()
                 }
             }
         } else {
@@ -2980,6 +3113,14 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         clearStalePipIfNeeded("config")
+        if (appInPip || isInPictureInPictureMode) {
+            // Keep GeckoView MATCH_PARENT to the PiP window across config passes.
+            cancelNativeVideoFit()
+            resetPlayerViewLayout()
+            applyPlayerLayout()
+            pushUiModeFromAppState()
+            updatePipParams("config")
+        }
         applyOrientation(newConfig)
     }
 
@@ -3334,7 +3475,9 @@ class MainActivity : AppCompatActivity() {
         miniPlayer = false
         pendingSensorFullscreen = false
         lockPortraitAfterFsExit = false
-        if (!already) {
+        // Always bump when retrying YouTube chrome so a stale nativeFit fallback
+        // timer cannot re-stick after DEBUG_ENTER_FULLSCREEN / PiP re-enter.
+        if (tryYoutube || !already) {
             fullscreenAttemptGeneration += 1
         }
         if (fromGecko) {
@@ -3642,7 +3785,16 @@ class MainActivity : AppCompatActivity() {
                     .put("reason", "before-nativeFit-$reason"),
             )
             nativeVideoFit = true
-            captureFitBaseFromPlayerView()
+            if (isLandscape()) {
+                // Never lock GeckoView to a stale portrait fitBase in landscape —
+                // that left playerView at 1080×1991 with white bands after PiP.
+                fitBaseW = 0
+                fitBaseH = 0
+                expandedPlayerW = 0
+                expandedPlayerH = 0
+            } else {
+                captureFitBaseFromPlayerView()
+            }
             applyPlayerLayout()
             scheduleVideoFitTransform()
         }, delayMs)

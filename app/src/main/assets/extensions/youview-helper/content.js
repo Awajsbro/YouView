@@ -2001,7 +2001,8 @@
 
   /**
    * Self-check: video must be non-zero and geometrically inside both the player
-   * and the viewport (top:-414 must fail).
+   * and the viewport (top:-414 must fail). PiP compares against the live
+   * GeckoView/window size after MATCH_PARENT — not a leftover landscape FS page.
    */
   function runVideoSizeCheck(reason) {
     const player = playerRootEl();
@@ -2033,6 +2034,25 @@
         vRight > vw + 8
       ) {
         detail = "outside-viewport";
+      } else if (uiMode === "pip") {
+        // Fixed inset video must own the PiP window (reject left:92 FS leftovers).
+        if (videoRect.left > 16 || videoRect.top > 16) {
+          detail = "pip-offset";
+        } else if (vw >= 40 && vh >= 40) {
+          const fillW = videoRect.width / vw;
+          const fillH = videoRect.height / vh;
+          if (fillW < 0.92 && fillH < 0.92) {
+            detail = "undersized";
+          } else if (Math.max(fillW, fillH) < 0.92) {
+            detail = "undersized";
+          } else {
+            ok = true;
+            detail = "fit";
+          }
+        } else {
+          ok = true;
+          detail = "fit";
+        }
       } else if (
         playerRect.width >= 80 &&
         videoRect.width < playerRect.width * 0.85 &&
@@ -2043,7 +2063,6 @@
       } else if (
         vw >= 80 &&
         uiMode !== "mini" &&
-        uiMode !== "pip" &&
         playerRect.left > 24 &&
         playerRect.width < vw * 0.92
       ) {
@@ -2565,7 +2584,12 @@
     } else if (uiMode === "pip") {
       document.documentElement.classList.add("mode-pip");
       if (document.fullscreenElement) exitPlayerFullscreen();
-      setTimeout(() => runVideoSizeCheck("pip"), 200);
+      // Drop leftover FS transforms so fixed video fill owns the PiP surface.
+      resetPageLayout("pip-enter", true);
+      dispatchPlayerResize("pip-enter");
+      setTimeout(() => runVideoSizeCheck("pip"), 120);
+      setTimeout(() => runVideoSizeCheck("pip"), 400);
+      setTimeout(() => runVideoSizeCheck("pip"), 900);
     } else if (uiMode === "mini") {
       document.documentElement.classList.add("mode-mini");
       if (document.fullscreenElement) exitPlayerFullscreen();

@@ -79,4 +79,30 @@ class VideoSizeCheckPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun pipRejectsOffsetVideoInsidePipWindow() {
+        assertEquals(
+            "pip-offset",
+            VideoSizeCheckPolicy.detail(
+                videoLeft = 40.0, videoTop = 0.0, videoWidth = 180.0, videoHeight = 129.0,
+                playerLeft = 0.0, playerTop = 0.0, playerWidth = 229.0, playerHeight = 129.0,
+                viewportWidth = 229.0, viewportHeight = 129.0,
+                uiMode = "pip",
+            ),
+        )
+    }
+
+    @Test
+    fun pipAcceptsFixedInsetFill() {
+        assertEquals(
+            "fit",
+            VideoSizeCheckPolicy.detail(
+                videoLeft = 0.0, videoTop = 0.0, videoWidth = 229.0, videoHeight = 129.0,
+                playerLeft = 0.0, playerTop = 0.0, playerWidth = 229.0, playerHeight = 129.0,
+                viewportWidth = 229.0, viewportHeight = 129.0,
+                uiMode = "pip",
+            ),
+        )
+    }
 }
