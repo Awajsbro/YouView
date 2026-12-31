@@ -38,6 +38,8 @@
   let userPausedLocked = false;
   let lastUserPauseAt = 0;
   let lastForcePlayAt = 0;
+  /** Ignore transient pauses right after cold-load confirmation. */
+  let ignoreUserPauseUntil = 0;
   /** Same-document queue advance uses plainlink only (native loadUri fallback). */
   const NAV_METHOD = "plainlink";
   let watchdogTimer = null;
@@ -941,6 +943,18 @@
           if (name === "seeked") {
             maybeEmitNearEnd(video, SEEK_END_SECONDS);
             maybeAdvanceFromUpNext();
+            // Deliberate scrub back to the start must clear local resume backup.
+            try {
+              const t = video.currentTime;
+              if (isFinite(t) && t < 3) {
+                send({
+                  type: "clearLocalResume",
+                  videoId: id,
+                  currentTime: t,
+                  reason: "seek-near-start",
+                });
+              }
+            } catch (_) {}
           }
           if (name === "timeupdate") {
             maybeEmitNearEnd(video);
@@ -958,9 +972,11 @@
             maybeEmitNearEnd(video, SEEK_END_SECONDS);
             maybeAdvanceFromUpNext();
             // Treat in-player pause as user intent once media has actually started.
-            // Skip while force-play is still armed (cold load / queue advance).
+            // Skip while force-play is still armed (cold load / queue advance) and
+            // briefly after playbackConfirmed — YouTube often pauses for ~100ms.
             const hadProgress = isFinite(video.currentTime) && video.currentTime > 0.4;
-            if (hadProgress && !document.hidden && !armPlayExpected) {
+            const inGrace = Date.now() < ignoreUserPauseUntil;
+            if (hadProgress && !document.hidden && !armPlayExpected && !inGrace) {
               lockUserPause("video-pause");
             } else if (
               lastForcePlayAt > 0 &&
@@ -999,6 +1015,11 @@
                 return;
               }
               userPausedLocked = false;
+              send({
+                type: "userPlay",
+                reason: "video-play",
+                videoId: id,
+              });
             }
           }
           if (name !== "timeupdate") reportState();
@@ -1746,15 +1767,26 @@
     }
   }
 
+  /**
+   * Real YouTube player chrome (ytp-fullscreen / API). Bare document.fullscreenElement
+   * alone is NOT success — that path hides YT controls.
+   */
   function isYoutubeFullscreen() {
-    if (document.fullscreenElement) return true;
-    const player = firstMatch(selectors && selectors.player);
+    const player =
+      firstMatch(selectors && selectors.player) ||
+      document.querySelector("#movie_player") ||
+      document.querySelector(".html5-video-player");
     if (!player) return false;
     try {
       if (player.classList && (
         player.classList.contains("ytp-fullscreen") ||
-        player.classList.contains("ytp-fullscreen-window")
+        player.classList.contains("ytp-fullscreen-window") ||
+        player.classList.contains("ytm-fullscreen")
       )) return true;
+    } catch (_) {}
+    try {
+      const p = unwrap(player);
+      if (p && typeof p.isFullscreen === "function" && p.isFullscreen()) return true;
     } catch (_) {}
     return false;
   }
@@ -1770,63 +1802,126 @@
     });
   }
 
+  function fullscreenButtonRect() {
+    const btn = firstMatch(selectors && selectors.fullscreenButton);
+    if (!btn) return null;
+    try {
+      const r = btn.getBoundingClientRect();
+      if (!r || r.width < 2 || r.height < 2) return null;
+      return {
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        w: r.width,
+        h: r.height,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function videoCenterRect() {
+    const video = videoEl();
+    if (!video) return null;
+    try {
+      const r = video.getBoundingClientRect();
+      if (!r || r.width < 2 || r.height < 2) return null;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function tryPlayerApiFullscreen() {
+    const player = moviePlayerEl();
+    if (!player) return false;
+    try {
+      if (typeof player.toggleFullscreen === "function") {
+        player.toggleFullscreen();
+        return true;
+      }
+    } catch (_) {}
+    try {
+      if (typeof player.setFullscreen === "function") {
+        player.setFullscreen(true);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function revealPlayerControls() {
+    const video = videoEl();
+    if (!video) return;
+    try {
+      const r = video.getBoundingClientRect();
+      const x = r.left + Math.min(40, r.width / 2);
+      const y = r.top + Math.min(40, r.height / 2);
+      video.dispatchEvent(new MouseEvent("mousemove", {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        view: window,
+      }));
+    } catch (_) {}
+  }
+
+  function requestNativeFullscreenTap(reason) {
+    if (isYoutubeFullscreen()) return;
+    send({
+      type: "fullscreenTapRequest",
+      reason: reason || "fallback",
+      button: fullscreenButtonRect(),
+      videoCenter: videoCenterRect(),
+      youtubeFs: false,
+    });
+    reportFullscreenPath(
+      "native-tap-request",
+      false,
+      (reason || "fallback") + (fullscreenButtonRect() ? ":button" : ":no-button"),
+    );
+  }
+
   function requestPlayerFullscreen() {
     if (isYoutubeFullscreen()) {
       reportFullscreenPath("already", true);
       return true;
     }
-    // Prefer YouTube's own control so HUD size / settings / exit icon stay correct.
+    // Drive YouTube's own handler — never bare element.requestFullscreen
+    // (that yields DOM FS without YT controls).
+    if (tryPlayerApiFullscreen()) {
+      reportFullscreenPath("player-api", true);
+      setTimeout(() => {
+        const ok = isYoutubeFullscreen();
+        reportFullscreenPath("player-api-verify", ok);
+        if (!ok) requestNativeFullscreenTap("api-miss");
+      }, 400);
+      return true;
+    }
+    revealPlayerControls();
     if (clickFullscreenButton()) {
       reportFullscreenPath("youtube-button", true);
       setTimeout(() => {
-        reportFullscreenPath("youtube-button-verify", isYoutubeFullscreen());
+        const ok = isYoutubeFullscreen();
+        reportFullscreenPath("youtube-button-verify", ok);
+        if (!ok) requestNativeFullscreenTap("button-miss");
       }, 450);
       return true;
     }
-    const video = videoEl();
-    const player = firstMatch(selectors && selectors.player);
-    const targets = [player, video].filter(Boolean);
-    for (const target of targets) {
-      const req = target.requestFullscreen || target.webkitRequestFullscreen || target.mozRequestFullScreen;
-      if (!req) continue;
-      try {
-        const result = req.call(target);
-        if (result && typeof result.then === "function") {
-          result.then(
-            () => reportFullscreenPath("element-requestFullscreen", true),
-            (err) => reportFullscreenPath(
-              "element-requestFullscreen",
-              false,
-              String(err && err.message ? err.message : err),
-            ),
-          );
-        } else {
-          reportFullscreenPath("element-requestFullscreen", !!document.fullscreenElement);
-        }
-        return true;
-      } catch (err) {
-        reportFullscreenPath(
-          "element-requestFullscreen",
-          false,
-          String(err && err.message ? err.message : err),
-        );
-      }
-    }
-    reportFullscreenPath("none", false, "no-button-no-api");
+    requestNativeFullscreenTap("no-button");
     return false;
   }
 
   function exitPlayerFullscreen() {
+    if (isYoutubeFullscreen()) {
+      if (tryPlayerApiFullscreen()) return;
+      if (clickFullscreenButton()) return;
+    }
     try {
       if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => {});
-        return;
       }
     } catch (_) {}
-    // CSS-only YouTube fullscreen (no DOM element) — toggle the control.
-    if (isYoutubeFullscreen()) {
-      clickFullscreenButton();
-    }
   }
 
   function setUiMode(mode, opts) {
@@ -2241,6 +2336,10 @@
       clearInterval(watchdogTimer);
       watchdogTimer = null;
     }
+    // YouTube often emits a transient pause ~100ms after loadedmetadata confirm.
+    if (String(reason || "").indexOf("confirmed") >= 0) {
+      ignoreUserPauseUntil = Date.now() + 2500;
+    }
     try {
       sessionStorage.removeItem("apId");
       sessionStorage.removeItem("apUntil");
@@ -2354,6 +2453,13 @@
         requestYoutube: message.requestYoutube !== false,
         alreadyFullscreen: !!message.alreadyFullscreen,
       });
+    }
+    if (message.type === "queryFullscreen") {
+      reportFullscreenPath("native-tap-verify", isYoutubeFullscreen());
+      if (!isYoutubeFullscreen()) {
+        // One more attempt via API / button after the trusted tap.
+        requestPlayerFullscreen();
+      }
     }
     if (message.type === "exitFullscreen") setUiMode("expanded");
     if (message.type === "restoreBrowseScroll") {
