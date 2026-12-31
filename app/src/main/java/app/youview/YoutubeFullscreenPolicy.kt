@@ -8,11 +8,12 @@ object YoutubeFullscreenPolicy {
     fun isRealMobileFullscreen(
         fullscreenElementId: String?,
         exitIconVisible: Boolean,
+        domFullscreen: Boolean = true,
     ): Boolean {
-        if (exitIconVisible) return true
         val id = fullscreenElementId?.trim().orEmpty()
-        if (id == "player-container-id") return true
-        if (id.contains("player-container")) return true
+        if (id == "player-container-id" || id.contains("player-container")) return true
+        // Exit icon alone can false-positive after a failed enter; require DOM FS too.
+        if (exitIconVisible && domFullscreen) return true
         return false
     }
 

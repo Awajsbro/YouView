@@ -29,7 +29,7 @@ class FullscreenEnterPolicyTest {
         assertFalse(
             FullscreenEnterPolicy.allowNativeTap(
                 buttonVisible = true,
-                attemptsUsed = FullscreenEnterPolicy.MAX_ATTEMPTS,
+                attemptsUsed = FullscreenEnterPolicy.MAX_NATIVE_TAPS,
                 youtubeFullscreenOk = false,
             ),
         )

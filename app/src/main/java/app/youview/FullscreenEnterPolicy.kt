@@ -6,6 +6,8 @@ package app.youview
  */
 object FullscreenEnterPolicy {
     const val MAX_ATTEMPTS = 3
+    /** Hard cap on trusted taps after focused-tab denials (never blind video taps). */
+    const val MAX_NATIVE_TAPS = 2
 
     /** Only a known, visible fullscreen control may receive a native tap. */
     fun allowNativeTap(
@@ -14,7 +16,7 @@ object FullscreenEnterPolicy {
         youtubeFullscreenOk: Boolean,
     ): Boolean {
         if (youtubeFullscreenOk) return false
-        if (attemptsUsed >= MAX_ATTEMPTS) return false
+        if (attemptsUsed >= MAX_NATIVE_TAPS) return false
         return buttonVisible
     }
 

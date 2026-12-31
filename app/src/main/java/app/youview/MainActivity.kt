@@ -33,6 +33,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -1146,19 +1147,26 @@ class MainActivity : AppCompatActivity() {
                     "fullscreenPath path=$path ok=$ok youtubeFs=$youtubeFs " +
                         "domFs=${json.optBoolean("domFs")} detail=${json.optString("detail")}",
                 )
-                // Only verified YT chrome counts — never bare DOM / unverified API.
+                // Trust helper youtubeFs only when it reports player-container or
+                // exitIcon+domFs (exitIcon alone was a false positive).
+                val detail = json.optString("detail")
+                val domFs = json.optBoolean("domFs", false)
                 val realOk = youtubeFs && (
                     path == "already" ||
-                        path == "dump" ||
                         path.endsWith("-verify") ||
-                        path == "youtube-button-verify" ||
-                        path == "player-api-verify" ||
                         path == "native-tap-verify"
+                    ) && (
+                    detail.contains("player-container") ||
+                        (domFs && detail.contains("exitIcon=true"))
                     )
                 if (realOk) {
                     onYoutubeFullscreenConfirmed("path:$path")
-                } else if (path.endsWith("-verify") && !youtubeFs) {
-                    Log.i(TAG, "fullscreen verify failed path=$path")
+                } else if (path.endsWith("-verify")) {
+                    Log.i(
+                        TAG,
+                        "fullscreen verify rejected path=$path youtubeFs=$youtubeFs " +
+                            "domFs=$domFs detail=$detail",
+                    )
                 }
                 // Portrait DEBUG dumps must not look like an enter failure.
             }
@@ -1184,9 +1192,11 @@ class MainActivity : AppCompatActivity() {
                 val realOk = YoutubeFullscreenPolicy.isRealMobileFullscreen(
                     fullscreenElementId = fsEl,
                     exitIconVisible = json.optBoolean("exitIcon", false),
+                    domFullscreen = json.optBoolean("domFs", false),
                 ) || (
                     json.optBoolean("youtubeFs", false) &&
-                        !YoutubeFullscreenPolicy.isBarePlayerApiFullscreen(fsEl)
+                        !YoutubeFullscreenPolicy.isBarePlayerApiFullscreen(fsEl) &&
+                        (fsEl.contains("player-container") || json.optBoolean("domFs", false))
                     )
                 if (realOk) {
                     onYoutubeFullscreenConfirmed("dump:${json.optString("reason")}")
@@ -2616,12 +2626,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterPip() {
         if (Build.VERSION.SDK_INT < 26) return
+        // Cancel any in-flight sensor FS retry/rescue before the activity leaves
+        // the foreground — otherwise rescue runs with windowFocus=false in PiP.
+        cancelPendingFullscreenWork("enterPip")
         // Lock portrait mapping before the system shrinks the activity.
         captureFitBaseFromPlayerView()
         val params = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
             .build()
         enterPictureInPictureMode(params)
+    }
+
+    /** Bump generation / clear debouncers so delayed FS helpers cannot fire in PiP. */
+    private fun cancelPendingFullscreenWork(reason: String) {
+        fullscreenAttemptGeneration += 1
+        realFullscreenRescueAttempts = FullscreenEnterPolicy.MAX_ATTEMPTS + 1
+        pendingPortraitExit?.let { playerHost.removeCallbacks(it) }
+        pendingPortraitExit = null
+        Log.i(TAG, "cancelPendingFullscreenWork reason=$reason gen=$fullscreenAttemptGeneration")
+    }
+
+    private fun canRunFullscreenHelpers(): Boolean {
+        if (isInPictureInPictureMode) return false
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+        if (!playerOpen || miniPlayer) return false
+        return true
     }
 
     /** Remember portrait watch-page GeckoView size for mini/native-fit crops. */
@@ -2645,13 +2674,16 @@ class MainActivity : AppCompatActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
+            cancelPendingFullscreenWork("pipEnter")
             miniPlayer = false
             fullscreen = true
+            youtubeFullscreenOk = false
             nativeVideoFit = true
             applyPlayerLayout()
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "pip"))
             // Ensure playback continues after the Home-triggered pause race.
             playing = true
+            userPausedPlayback = false
             geckoMedia?.play()
             sendHelper(playerSession, JSONObject().put("type", "play"))
             startPlaybackService()
@@ -2661,6 +2693,7 @@ class MainActivity : AppCompatActivity() {
             cancelNativeVideoFit()
             fullscreenReachedLandscape = false
             holdPortraitFullscreen = false
+            restoreBrowseFocusability()
             requestedOrientation = preferredSensorOrientation()
             showSystemBars()
             applyPlayerLayout()
@@ -2753,7 +2786,7 @@ class MainActivity : AppCompatActivity() {
             playerHost.postDelayed(exit, 500L)
         }
         // Keep landscape expanded chrome (hide tabs) in sync; rescue real FS after
-        // a nativeVideoFit fallback when focus/layout settles.
+        // a nativeVideoFit fallback when focus/layout settles — never in PiP.
         if (playerOpen && !fullscreen) {
             applyPlayerLayout()
         } else if (playerOpen && fullscreen && landscape) {
@@ -2763,7 +2796,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && fullscreen && !miniPlayer && !youtubeFullscreenOk) {
+        if (hasFocus && canRunFullscreenHelpers() && fullscreen && !youtubeFullscreenOk) {
             Log.i(TAG, "onWindowFocusChanged focus gained — refocus player session")
             focusPlayerSession()
             maybeRescueRealFullscreen("windowFocus")
@@ -2819,14 +2852,30 @@ class MainActivity : AppCompatActivity() {
             // Browse must not own the focused Gecko tab — requestFullscreen is
             // denied with "not in the currently focused tab" after rotation.
             browseSession.setFocused(false)
+            browseView.isFocusable = false
+            browseView.isFocusableInTouchMode = false
             browseView.clearFocus()
+            playerView.isFocusable = true
+            playerView.isFocusableInTouchMode = true
             playerSession.setActive(true)
             playerSession.setFocused(true)
-            if (!playerView.isFocused) {
-                playerView.requestFocus()
-            }
+            playerView.requestFocus()
+            playerView.requestFocusFromTouch()
+            Log.i(
+                TAG,
+                "focusPlayerSession playerFocused=${playerView.isFocused} " +
+                    "browseFocused=${browseView.isFocused} window=${hasWindowFocus()}",
+            )
         } catch (e: Exception) {
             Log.w(TAG, "focusPlayerSession: ${e.message}")
+        }
+    }
+
+    private fun restoreBrowseFocusability() {
+        try {
+            browseView.isFocusable = true
+            browseView.isFocusableInTouchMode = true
+        } catch (_: Exception) {
         }
     }
 
@@ -2925,6 +2974,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterFullscreen(requestYoutube: Boolean = true, fromGecko: Boolean = false) {
         if (!playerOpen) return
+        if (isInPictureInPictureMode) {
+            Log.i(TAG, "enterFullscreen ignored (pip)")
+            return
+        }
         if (miniPlayer ||
             android.os.SystemClock.elapsedRealtime() < suppressFullscreenUntilElapsed ||
             lockPortraitAfterFsExit
@@ -3041,10 +3094,11 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * After nativeVideoFit fallback, retry the real YT path when focus/layout
-     * settles while still landscape (bounded, no blind taps).
+     * settles while still landscape (bounded). Never in PiP / when not resumed.
      */
     private fun maybeRescueRealFullscreen(reason: String) {
-        if (!fullscreen || miniPlayer || youtubeFullscreenOk) return
+        if (!canRunFullscreenHelpers()) return
+        if (!fullscreen || youtubeFullscreenOk) return
         if (!isLandscape()) return
         if (!nativeVideoFit) return
         if (realFullscreenRescueAttempts >= 3) return
@@ -3061,6 +3115,7 @@ class MainActivity : AppCompatActivity() {
             tryYoutube = true,
             gen = gen,
             resetBudget = true,
+            allowNativeTap = true,
         )
     }
 
@@ -3073,30 +3128,41 @@ class MainActivity : AppCompatActivity() {
         tryYoutube: Boolean,
         gen: Int,
         resetBudget: Boolean,
+        allowNativeTap: Boolean = false,
     ) {
         val attempt = object : Runnable {
             var tries = 0
             override fun run() {
                 if (gen != fullscreenAttemptGeneration) return
-                if (!fullscreen || miniPlayer || youtubeFullscreenOk) return
+                if (!canRunFullscreenHelpers()) return
+                if (!fullscreen || youtubeFullscreenOk) return
                 focusPlayerSession()
                 val windowOk = hasWindowFocus()
                 val viewOk = playerView.width > 0 && playerView.height > 0
-                if ((!windowOk || !viewOk) && tries < 20) {
+                val playerFocused = playerView.isFocused
+                if ((!windowOk || !viewOk || !playerFocused) && tries < 20) {
                     tries += 1
                     Log.i(
                         TAG,
                         "enterFullscreen defer reason=$reason try=$tries " +
                             "windowFocus=$windowOk laidOut=$viewOk " +
-                            "playerFocus=${playerView.isFocused}",
+                            "playerFocus=$playerFocused",
                     )
                     playerHost.postDelayed(this, 100L)
+                    return
+                }
+                if (!windowOk) {
+                    Log.w(
+                        TAG,
+                        "enterFullscreen aborted (no window focus) reason=$reason try=$tries",
+                    )
                     return
                 }
                 Log.i(
                     TAG,
                     "enterFullscreen send helper reason=$reason try=$tries " +
-                        "windowFocus=$windowOk player=${playerView.width}x${playerView.height}",
+                        "windowFocus=$windowOk playerFocus=$playerFocused " +
+                        "nativeTap=$allowNativeTap player=${playerView.width}x${playerView.height}",
                 )
                 sendHelper(
                     playerSession,
@@ -3106,7 +3172,7 @@ class MainActivity : AppCompatActivity() {
                         .put("alreadyFullscreen", youtubeFullscreenOk)
                         .put("resetBudget", resetBudget)
                         .put("attemptBudget", FullscreenEnterPolicy.MAX_ATTEMPTS)
-                        .put("allowNativeTap", false)
+                        .put("allowNativeTap", allowNativeTap)
                         .put("reason", reason),
                 )
             }
@@ -3122,25 +3188,37 @@ class MainActivity : AppCompatActivity() {
         playerHost.postDelayed(attempt, initialDelay)
     }
 
-    /** Bounded YouTube-handler retries for ~3s before nativeVideoFit fallback. */
+    /**
+     * Bounded YouTube-handler retries for ~3s. Late waves allow one native tap on
+     * a known visible FS button (user activation) before nativeVideoFit.
+     */
     private fun scheduleFullscreenRetry() {
         val gen = fullscreenAttemptGeneration
-        listOf(700L, 1300L, 1900L, 2500L).forEach { delayMs ->
+        listOf(
+            700L to false,
+            1300L to false,
+            1900L to false,
+            2500L to true,
+            3000L to true,
+        ).forEach { (delayMs, nativeTap) ->
             playerHost.postDelayed({
                 if (gen != fullscreenAttemptGeneration) return@postDelayed
-                if (!playerOpen || miniPlayer || !fullscreen) return@postDelayed
-                if (youtubeFullscreenOk) return@postDelayed
-                Log.i(TAG, "fullscreen retry delay=${delayMs}ms gen=$gen")
+                if (!canRunFullscreenHelpers()) return@postDelayed
+                if (!fullscreen || youtubeFullscreenOk) return@postDelayed
+                Log.i(
+                    TAG,
+                    "fullscreen retry delay=${delayMs}ms nativeTap=$nativeTap gen=$gen",
+                )
                 focusPlayerSession()
                 if (geckoFullscreen && !youtubeFullscreenOk) {
                     clearGeckoFullscreen()
                 }
-                // Fresh helper budget each wave — prior attempts may have exhausted it.
                 scheduleYoutubeFullscreenEnter(
                     reason = "retry-$delayMs",
                     tryYoutube = true,
                     gen = gen,
                     resetBudget = true,
+                    allowNativeTap = nativeTap,
                 )
             }, delayMs)
         }
@@ -3297,13 +3375,13 @@ class MainActivity : AppCompatActivity() {
      */
     private fun scheduleNativeFitFallback(reason: String) {
         // Share the enter generation — do not bump here or bounded retries never run.
-        // Wait ~3.2s so the real YT path gets several focused-tab retries first.
+        // Wait until after focused-tab retries + up to 2 native button taps (~3s).
         val gen = fullscreenAttemptGeneration
         Log.i(TAG, "fullscreen fallback armed reason=$reason gen=$gen")
         playerHost.postDelayed({
             if (gen != fullscreenAttemptGeneration) return@postDelayed
-            if (!playerOpen || miniPlayer || !fullscreen) return@postDelayed
-            if (youtubeFullscreenOk) {
+            if (!canRunFullscreenHelpers()) return@postDelayed
+            if (!fullscreen || youtubeFullscreenOk) {
                 Log.i(TAG, "fullscreen fallback skipped (YT chrome ok) reason=$reason")
                 return@postDelayed
             }
@@ -3326,7 +3404,7 @@ class MainActivity : AppCompatActivity() {
             playerHost.postDelayed({
                 maybeRescueRealFullscreen("post-fallback-2")
             }, 1800L)
-        }, 3_200L)
+        }, 3_600L)
     }
 
     private fun exitFullscreen() {
@@ -3355,6 +3433,7 @@ class MainActivity : AppCompatActivity() {
         suppressCollapseUntilElapsed = now + 1000L
         showSystemBars()
         clearGeckoFullscreen()
+        restoreBrowseFocusability()
         // Idempotent layout restore — wipe any nativeFit scale/size leftovers.
         resetPlayerViewLayout()
         applyPlayerLayout()
@@ -3367,7 +3446,12 @@ class MainActivity : AppCompatActivity() {
             playerHost.requestLayout()
         }
         if (wasFullscreen || playerOpen) {
-            sendHelper(playerSession, JSONObject().put("type", "exitFullscreen"))
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "exitFullscreen")
+                    .put("landscape", stillLandscape),
+            )
         }
         // Only re-enable sensor once upright (or immediately if already portrait).
         if (!stillLandscape) {

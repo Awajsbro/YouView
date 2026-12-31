@@ -1974,17 +1974,73 @@
   }
 
   /**
-   * Real m.youtube.com fullscreen only: player-container-id as fullscreenElement
-   * and/or a visible exit-fullscreen control. Do NOT trust #movie_player
-   * ytp-fullscreen / player.isFullscreen() — that path skips mobile chrome.
+   * Real m.youtube.com fullscreen only: player-container-id as fullscreenElement,
+   * or a visible exit control while document.fullscreenElement is set. Do NOT
+   * trust exitIcon alone (false positive) or #movie_player ytp-fullscreen.
    */
   function isYoutubeFullscreen() {
-    if (exitFullscreenIconVisible()) return true;
     const id = fullscreenElementId();
     if (id === "player-container-id" || id.indexOf("player-container") >= 0) {
       return true;
     }
+    try {
+      if (document.fullscreenElement && exitFullscreenIconVisible()) return true;
+    } catch (_) {}
     return false;
+  }
+
+  /** Drop leftover height/transform from expanded / nativeFit / portrait sizing. */
+  function clearStalePlayerSizing(reason) {
+    const nodes = [];
+    try {
+      const video = videoEl();
+      if (video) nodes.push(video);
+    } catch (_) {}
+    try {
+      const player = playerRootEl();
+      if (player) nodes.push(player);
+      const container = playerContainerEl();
+      if (container && container !== player) nodes.push(container);
+      const wrap = document.querySelector(".html5-video-container");
+      if (wrap) nodes.push(wrap);
+    } catch (_) {}
+    nodes.forEach((el) => {
+      if (!el || !el.style) return;
+      try {
+        [
+          "height",
+          "width",
+          "max-height",
+          "min-height",
+          "max-width",
+          "min-width",
+          "transform",
+          "top",
+          "left",
+          "right",
+          "bottom",
+          "object-fit",
+        ].forEach((prop) => {
+          try { el.style.removeProperty(prop); } catch (_) {}
+        });
+      } catch (_) {}
+    });
+    if (reason) {
+      send({ type: "strategyLog", strategy: "clearSizing", step: reason || "", detail: "" });
+    }
+  }
+
+  function applyLandscapeWatchFit() {
+    const landscape = window.innerWidth > window.innerHeight;
+    const onWatch = !!videoIdFromLocation();
+    const root = document.documentElement;
+    if (!root) return;
+    if (landscape && onWatch && uiMode !== "fullscreen" && uiMode !== "mini" && uiMode !== "pip") {
+      root.classList.add("mode-watch-landscape");
+      clearStalePlayerSizing("landscape-watch");
+    } else {
+      root.classList.remove("mode-watch-landscape");
+    }
   }
 
   /** Drop the false-positive movie_player DOM FS from player.toggleFullscreen. */
@@ -2206,6 +2262,7 @@
       // Drop movie_player false-positives before judging success.
       if (!isYoutubeFullscreen()) exitBarePlayerApiFullscreen();
       const ok = isYoutubeFullscreen();
+      if (ok) clearStalePlayerSizing("verify-ok:" + path);
       const detail =
         "fsEl=" + fullscreenElementId() +
         " exitIcon=" + exitFullscreenIconVisible();
@@ -2234,6 +2291,8 @@
       return false;
     }
     exitBarePlayerApiFullscreen();
+    document.documentElement.classList.remove("mode-watch-landscape");
+    clearStalePlayerSizing("before-fs:" + (options.reason || ""));
     dumpFullscreenState("before-enter:" + (options.reason || ""));
     revealPlayerControls();
 
@@ -2329,6 +2388,7 @@
       "mode-pip",
       "mode-fs",
       "mode-watch",
+      "mode-watch-landscape",
     );
     if (!videoIdFromLocation()) {
       uiMode = "expanded";
@@ -2339,6 +2399,7 @@
     uiMode = mode || "expanded";
     if (uiMode === "fullscreen") {
       document.documentElement.classList.add("mode-fs");
+      clearStalePlayerSizing("setUiMode-fs");
       const already = isYoutubeFullscreen();
       // alreadyFullscreen from native only means "gecko DOM FS" — that is NOT
       // enough to skip requesting real YT chrome.
@@ -2348,6 +2409,7 @@
           allowNativeTap: options.allowNativeTap !== false,
         });
       } else if (already) {
+        clearStalePlayerSizing("already-fs");
         dumpFullscreenState("setUiMode-already");
       }
     } else if (uiMode === "pip") {
@@ -2358,6 +2420,7 @@
       if (document.fullscreenElement) exitPlayerFullscreen();
     } else {
       if (document.fullscreenElement) exitPlayerFullscreen();
+      applyLandscapeWatchFit();
     }
     ensurePullHandle();
     ensureWatchQueueButton();
@@ -2884,7 +2947,11 @@
       // Never recursively re-enter the tap/API path from verify — that caused
       // the runaway native-tap storm. Native owns the bounded retry budget.
     }
-    if (message.type === "exitFullscreen") setUiMode("expanded");
+    if (message.type === "exitFullscreen") {
+      setUiMode("expanded");
+      applyLandscapeWatchFit();
+      clearStalePlayerSizing("exitFullscreen");
+    }
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
     }
@@ -3197,6 +3264,7 @@
     if (!document.hidden) restoreBrowseScroll(undefined, "visible");
   });
   window.addEventListener("resize", () => {
+    applyLandscapeWatchFit();
     if (videoIdFromLocation()) return;
     const y = window.scrollY || 0;
     if (y < 40 && savedBrowseScrollY > 40) {

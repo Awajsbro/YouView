@@ -173,3 +173,41 @@ html.mode-pip #cs-host,
 html.mode-mini #cs-host {
   display: none !important;
 }
+
+/*
+ * Landscape expanded watch (after FS exit / setting off): YouTube often paints a
+ * ~422px player into a shorter viewport so the bottom is clipped. Cap height to
+ * the visible area under the header and keep 16:9 letterboxing.
+ */
+html.mode-watch-landscape #player-container-id,
+html.mode-watch-landscape .player-container,
+html.mode-watch-landscape #movie_player,
+html.mode-watch-landscape .html5-video-player,
+html.mode-watch-landscape ytm-player {
+  max-height: calc(100dvh - 56px) !important;
+  max-height: calc(100vh - 56px) !important;
+}
+html.mode-watch-landscape .html5-video-container,
+html.mode-watch-landscape .html5-video-container video,
+html.mode-watch-landscape video.html5-main-video,
+html.mode-watch-landscape video {
+  max-height: calc(100dvh - 56px) !important;
+  max-height: calc(100vh - 56px) !important;
+  width: auto !important;
+  max-width: 100% !important;
+  height: auto !important;
+  object-fit: contain !important;
+}
+
+/* Immersive FS: never keep the landscape-watch caps; let YouTube size itself. */
+html.mode-fs #player-container-id,
+html.mode-fs .player-container,
+html.mode-fs #movie_player,
+html.mode-fs .html5-video-player,
+html.mode-fs .html5-video-container,
+html.mode-fs .html5-video-container video,
+html.mode-fs video.html5-main-video,
+html.mode-fs video {
+  max-height: none !important;
+  object-fit: unset !important;
+}

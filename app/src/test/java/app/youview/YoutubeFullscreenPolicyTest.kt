@@ -6,7 +6,7 @@ import org.junit.Test
 
 class YoutubeFullscreenPolicyTest {
     @Test
-    fun playerContainerOrExitIconCountsAsReal() {
+    fun playerContainerOrExitIconWithDomFsCountsAsReal() {
         assertTrue(
             YoutubeFullscreenPolicy.isRealMobileFullscreen(
                 fullscreenElementId = "player-container-id",
@@ -17,6 +17,14 @@ class YoutubeFullscreenPolicyTest {
             YoutubeFullscreenPolicy.isRealMobileFullscreen(
                 fullscreenElementId = null,
                 exitIconVisible = true,
+                domFullscreen = true,
+            ),
+        )
+        assertFalse(
+            YoutubeFullscreenPolicy.isRealMobileFullscreen(
+                fullscreenElementId = "",
+                exitIconVisible = true,
+                domFullscreen = false,
             ),
         )
     }
