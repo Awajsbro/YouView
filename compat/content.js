@@ -2576,7 +2576,8 @@
   /**
    * Landscape FS leaves a large CSS viewport that PiP then crops badly. Exit
    * YouTube FS / bare movie_player FS, reflow plain watch layout, then apply
-   * mode-pip fill — call before enterPictureInPictureMode when possible.
+   * mode-pip fill. Called after native enterPictureInPictureMode succeeds
+   * (onPictureInPictureModeChanged) so Home PiP is never deferred past pause.
    */
   function prepareForPip(reason) {
     exitPlayerFullscreen();

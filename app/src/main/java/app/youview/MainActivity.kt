@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var browseView: GeckoView
     private lateinit var playerView: GeckoView
     private lateinit var playerHost: FrameLayout
+    private lateinit var pipCover: View
     private lateinit var playerDragHandle: View
     private lateinit var miniTouchShield: View
     private lateinit var miniChrome: View
@@ -437,6 +438,7 @@ class MainActivity : AppCompatActivity() {
             false
         }
         playerHost = findViewById(R.id.playerHost)
+        pipCover = findViewById(R.id.pipCover)
         playerDragHandle = findViewById(R.id.playerDragHandle)
         miniTouchShield = findViewById(R.id.miniTouchShield)
         miniChrome = findViewById(R.id.miniChrome)
@@ -810,6 +812,7 @@ class MainActivity : AppCompatActivity() {
                 updateMiniPlayButton()
                 startPlaybackService(force = true)
                 scheduleMediaPositionTicker()
+                publishPipParams("mediaPlay")
             }
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
@@ -1763,11 +1766,16 @@ class MainActivity : AppCompatActivity() {
         val rect = diag.optJSONObject("rect")
         val innerW = diag.optDouble("innerWidth", videoInnerW.toDouble()).toFloat()
         val innerH = diag.optDouble("innerHeight", videoInnerH.toDouble()).toFloat()
+        val prevW = videoPixelW
+        val prevH = videoPixelH
         videoPixelW = diag.optInt("videoWidth", videoPixelW)
         videoPixelH = diag.optInt("videoHeight", videoPixelH)
         lastVideoDiag = diag.toString()
         if (videoPixelW > 0 && videoPixelH > 0) {
             maybeEnterPendingSensorFullscreen()
+            if (videoPixelW != prevW || videoPixelH != prevH) {
+                publishPipParams("videoSize")
+            }
         }
         if (rect == null || diag.optBoolean("fullscreen", false)) return
         val left = rect.optDouble("left", 0.0).toFloat()
@@ -2802,33 +2810,65 @@ class MainActivity : AppCompatActivity() {
     private fun buildPipParams(): PictureInPictureParams {
         val builder = PictureInPictureParams.Builder().setAspectRatio(pipAspectRatio())
         val hint = Rect()
-        if (playerView.getGlobalVisibleRect(hint) && hint.width() >= 2 && hint.height() >= 2) {
+        if (::playerView.isInitialized &&
+            playerView.getGlobalVisibleRect(hint) &&
+            hint.width() >= 2 &&
+            hint.height() >= 2
+        ) {
             builder.setSourceRectHint(hint)
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            // System can auto-enter on Home when params are published ahead of time.
+            val auto =
+                prefs.autoPipOnHome &&
+                    playerOpen &&
+                    playing &&
+                    !userPausedPlayback &&
+                    !miniPlayer
+            builder.setAutoEnterEnabled(auto)
         }
         return builder.build()
     }
 
-    private fun updatePipParams(reason: String) {
+    /** Publish aspect / sourceRectHint / auto-enter whenever playback is ready. */
+    private fun publishPipParams(reason: String) {
         if (Build.VERSION.SDK_INT < 26) return
-        if (!appInPip && !isInPictureInPictureMode) return
+        if (!playerOpen) return
         try {
             setPictureInPictureParams(buildPipParams())
             Log.i(
                 TAG,
                 "pipParams reason=$reason aspect=${pipAspectRatio()} " +
-                    "pv=${playerView.width}x${playerView.height}",
+                    "pv=${playerView.width}x${playerView.height} " +
+                    "pip=${isInPictureInPictureMode}",
             )
         } catch (e: Exception) {
             Log.w(TAG, "pipParams failed: ${e.message}")
         }
     }
 
+    private fun showPipCoverOverlay() {
+        if (!::pipCover.isInitialized) return
+        pipCover.visibility = View.VISIBLE
+        pipCover.bringToFront()
+    }
+
+    private fun hidePipCoverOverlay() {
+        if (!::pipCover.isInitialized) return
+        pipCover.visibility = View.GONE
+    }
+
+    /**
+     * Must call [enterPictureInPictureMode] synchronously from [onUserLeaveHint].
+     * Deferred posts run after pause/stop and the system refuses PiP.
+     * Page prep (exit FS / mode-pip fill) happens in onPictureInPictureModeChanged.
+     */
     private fun enterPip() {
         if (Build.VERSION.SDK_INT < 26) return
         if (isInPictureInPictureMode) return
         cancelPendingFullscreenWork("enterPip")
         pendingSensorFullscreen = false
-        // Latch early so mediaSession / helper pauses between Home and
+        // Latch early so mediaSession / helper pauses between leave-hint and
         // onPictureInPictureModeChanged do not sticky-stop playback.
         appInPip = true
         userPausedPlayback = false
@@ -2837,31 +2877,22 @@ class MainActivity : AppCompatActivity() {
             android.os.SystemClock.elapsedRealtime() + 4_000L
         if (pipSavedChrome == null) pipSavedChrome = capturePipChrome()
         captureFitBaseFromPlayerView()
-        // Portrait PiP works because the page is already plain; landscape FS must
-        // exit YT FS / reflow plain layout + apply pip CSS BEFORE the PiP surface.
-        cancelNativeVideoFit()
-        resetPlayerViewLayout()
-        youtubeFullscreenOk = false
-        if (geckoFullscreen) {
-            ignoreGeckoFsExitUntilElapsed =
-                android.os.SystemClock.elapsedRealtime() + 2_000L
-            clearGeckoFullscreen()
+        showPipCoverOverlay()
+        publishPipParams("enterPip")
+        val entered = try {
+            enterPictureInPictureMode(buildPipParams())
+        } catch (e: Exception) {
+            Log.w(TAG, "enterPictureInPictureMode failed: ${e.message}")
+            false
         }
-        sendHelper(
-            playerSession,
-            JSONObject()
-                .put("type", "prepareForPip")
-                .put("reason", if (isLandscape()) "landFs" else "portrait"),
-        )
-        // One frame so the helper can exit FS / apply mode-pip before the surface.
-        playerHost.post {
-            if (!appInPip || isInPictureInPictureMode) return@post
-            try {
-                enterPictureInPictureMode(buildPipParams())
-            } catch (e: Exception) {
-                Log.w(TAG, "enterPictureInPictureMode failed: ${e.message}")
-                appInPip = false
-            }
+        Log.i(TAG, "pipEnter returned=$entered")
+        if (!entered) {
+            appInPip = false
+            hidePipCoverOverlay()
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "clearPipChrome").put("reason", "pipEnterRefused"),
+            )
         }
     }
 
@@ -3055,6 +3086,7 @@ class MainActivity : AppCompatActivity() {
             // Keep immersive host chrome while PiP; page uses mode-pip fill CSS.
             fullscreen = true
             youtubeFullscreenOk = false
+            showPipCoverOverlay()
             cancelNativeVideoFit()
             resetPlayerViewLayout()
             if (geckoFullscreen) {
@@ -3062,17 +3094,27 @@ class MainActivity : AppCompatActivity() {
                     android.os.SystemClock.elapsedRealtime() + 2_000L
                 clearGeckoFullscreen()
             }
+            // Layout prep AFTER sync enter — never delay enterPictureInPictureMode.
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "prepareForPip")
+                    .put("reason", if (isLandscape()) "landFs" else "portrait"),
+            )
             applyPlayerLayout()
             pushUiModeFromAppState()
-            updatePipParams("pipEnter")
+            publishPipParams("pipEnter")
             playerHost.post {
-                updatePipParams("pipEnter-laidOut")
+                publishPipParams("pipEnter-laidOut")
                 notifyPipSurfaceReady("pipEnter-laidOut")
             }
             playerHost.postDelayed({
-                updatePipParams("pipEnter-settle")
+                publishPipParams("pipEnter-settle")
                 notifyPipSurfaceReady("pipEnter-settle")
+                hidePipCoverOverlay()
             }, 250L)
+            // Safety: never leave the cover up if settle is cancelled.
+            playerHost.postDelayed({ hidePipCoverOverlay() }, 900L)
             playing = true
             userPausedPlayback = false
             ignoreUserPauseUntilElapsed =
@@ -3098,6 +3140,7 @@ class MainActivity : AppCompatActivity() {
         } else if (playerOpen) {
             // Always clear the app latch first — Android's API can lag.
             appInPip = false
+            hidePipCoverOverlay()
             pipExitLayoutGeneration += 1
             suppressSurfaceRebindUntilElapsed =
                 android.os.SystemClock.elapsedRealtime() + 2_500L
@@ -3150,6 +3193,7 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             appInPip = false
+            hidePipCoverOverlay()
             pipSavedChrome = null
         }
     }
@@ -3162,7 +3206,7 @@ class MainActivity : AppCompatActivity() {
             resetPlayerViewLayout()
             applyPlayerLayout()
             pushUiModeFromAppState()
-            updatePipParams("config")
+            publishPipParams("config")
             notifyPipSurfaceReady("config")
         }
         applyOrientation(newConfig)
@@ -3266,7 +3310,13 @@ class MainActivity : AppCompatActivity() {
         if (appInPip && !isInPictureInPictureMode) {
             Log.i(TAG, "clear stale pip flag from=$from")
             appInPip = false
+            hidePipCoverOverlay()
             cancelNativeVideoFit()
+            // Failed / aborted Home→PiP can leave mode-pip + exited YT FS chrome.
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "clearPipChrome").put("reason", "stalePip-$from"),
+            )
             pushUiModeFromAppState()
         }
     }
@@ -3514,6 +3564,12 @@ class MainActivity : AppCompatActivity() {
                 "deferred=$deferred geckoFs=$geckoFullscreen youtubeOk=$youtubeFullscreenOk " +
                 "trustedOnlyPref=$fullscreenTrustedOnlyPref " +
                 "horizontal=${horizontalVideo()} diag=$lastVideoDiag",
+        )
+        // Drop leftover mode-pip / plain-layout from a refused Home→PiP so YT
+        // chrome (header hide) can enter cleanly on the next manual FS.
+        sendHelper(
+            playerSession,
+            JSONObject().put("type", "clearPipChrome").put("reason", "enterFullscreen"),
         )
         fullscreen = true
         miniPlayer = false
