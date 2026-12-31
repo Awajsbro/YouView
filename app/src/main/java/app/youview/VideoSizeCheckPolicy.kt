@@ -99,4 +99,50 @@ object VideoSizeCheckPolicy {
         }
         return "fit"
     }
+
+    /**
+     * Native GeckoView size is the PiP source of truth. CSS innerWidth /
+     * visualViewport can report a filled PiP rect while the compositor still
+     * paints the leftover landscape-FS viewport (left half black, video cropped).
+     *
+     * [geckoWidthPx] / [geckoHeightPx] are view pixels. CSS lengths are compared
+     * after converting with [devicePixelRatio], or treated as already-CSS when
+     * that is closer to [innerWidth].
+     */
+    fun cssViewportMatchesGecko(
+        innerWidth: Double,
+        innerHeight: Double,
+        geckoWidthPx: Int,
+        geckoHeightPx: Int,
+        devicePixelRatio: Double,
+        visualViewportW: Double = 0.0,
+        visualViewportH: Double = 0.0,
+    ): Boolean {
+        if (geckoWidthPx < 2 || geckoHeightPx < 2) return true
+        if (innerWidth < 2.0 || innerHeight < 2.0) return false
+        val geckoCssW = geckoSizeInCssPx(geckoWidthPx, devicePixelRatio, innerWidth)
+        val geckoCssH = geckoSizeInCssPx(geckoHeightPx, devicePixelRatio, innerHeight)
+        if (!axisClose(innerWidth, geckoCssW) || !axisClose(innerHeight, geckoCssH)) {
+            return false
+        }
+        if (visualViewportW >= 2.0 && !axisClose(visualViewportW, geckoCssW)) return false
+        if (visualViewportH >= 2.0 && !axisClose(visualViewportH, geckoCssH)) return false
+        return true
+    }
+
+    fun geckoSizeInCssPx(geckoPx: Int, devicePixelRatio: Double, innerCss: Double): Double {
+        val dpr = if (devicePixelRatio > 0.5) devicePixelRatio else 1.0
+        val asCss = geckoPx / dpr
+        if (innerCss <= 0.0) return asCss
+        val distPx = kotlin.math.abs(innerCss - geckoPx.toDouble())
+        val distCss = kotlin.math.abs(innerCss - asCss)
+        // Prefer the interpretation closer to the CSS viewport we actually got.
+        return if (distPx + 0.5 < distCss) geckoPx.toDouble() else asCss
+    }
+
+    private fun axisClose(css: Double, geckoCss: Double): Boolean {
+        if (geckoCss < 2.0) return true
+        val tol = maxOf(16.0, geckoCss * 0.20)
+        return kotlin.math.abs(css - geckoCss) <= tol
+    }
 }

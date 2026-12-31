@@ -108,6 +108,16 @@ class MainActivity : AppCompatActivity() {
     private var sizeLayoutListener: View.OnLayoutChangeListener? = null
     private var lastSizeLayoutW = -1
     private var lastSizeLayoutH = -1
+    /** PiP-only: refill whenever GeckoView size actually moves after enter. */
+    private var pipGeckoSizeListener: View.OnLayoutChangeListener? = null
+    private var lastPipGeckoW = -1
+    private var lastPipGeckoH = -1
+    private var lastPipFillW = -1
+    private var lastPipFillH = -1
+    private var pipFillGeneration = 0
+    private var pipFillStableRecheck: Runnable? = null
+    /** Caps PiP refill when CSS still disagrees with GeckoView size. */
+    private var pipGeckoMismatchRetries = 0
     /** Block local-resume seeks briefly after PiP exit (stale near-zero samples). */
     private var suppressLocalResumeUntilElapsed = 0L
     /**
@@ -1288,11 +1298,28 @@ class MainActivity : AppCompatActivity() {
                         "scale=${playerView.scaleX} tx=${playerView.translationX} " +
                         "pv=${playerView.width}x${playerView.height}",
                 )
-                if (ok && appInPip) {
+                val pipGeckoMismatch = appInPip && !cssViewportMatchesPlayerView(json)
+                if (ok && appInPip && !pipGeckoMismatch) {
                     hidePipCoverOverlay()
                 }
-                if (!ok && appInPip && (
+                if (pipGeckoMismatch) {
+                    Log.i(
+                        TAG,
+                        "pip gecko mismatch inner=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
+                            "vv=${json.opt("visualViewportW")}x${json.opt("visualViewportH")} " +
+                            "dpr=${json.opt("devicePixelRatio")} " +
+                            "pv=${playerView.width}x${playerView.height} " +
+                            "retries=$pipGeckoMismatchRetries",
+                    )
+                    val w = playerView.width
+                    val h = playerView.height
+                    if (w >= 2 && h >= 2 && pipGeckoMismatchRetries < 4) {
+                        pipGeckoMismatchRetries += 1
+                        applyPipLayoutForSurface(w, h, "size-check:pip-gecko-mismatch")
+                    }
+                } else if (!ok && appInPip && (
                     detail == "pip-stale-viewport" ||
+                        detail == "pip-gecko-mismatch" ||
                         detail == "pip-offset" ||
                         detail == "undersized" ||
                         detail == "outside-viewport"
@@ -3160,8 +3187,15 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun applyPipLayoutForSurface(w: Int, h: Int, reason: String) {
+    private fun applyPipLayoutForSurface(
+        w: Int,
+        h: Int,
+        reason: String,
+        scheduleStable: Boolean = true,
+    ) {
         if (!appInPip && !isInPictureInPictureMode) return
+        lastPipFillW = w
+        lastPipFillH = h
         resetPlayerViewLayout()
         applyPlayerLayout()
         publishPipParams("pipSize:$reason")
@@ -3174,6 +3208,100 @@ class MainActivity : AppCompatActivity() {
                 .put("surfaceHeight", h),
         )
         logPipGeometry("pipSize:$reason")
+        if (scheduleStable) schedulePipFillStableRecheck()
+    }
+
+    /**
+     * While in PiP, GeckoView can land on the final PiP size in more than one
+     * step after landscape FS (2400×1080). The one-shot [armLayoutOnSizeChange]
+     * only fills the first change; refill every later GeckoView size.
+     */
+    private fun startPipGeckoSizeTracking() {
+        stopPipGeckoSizeTracking()
+        lastPipGeckoW = playerView.width
+        lastPipGeckoH = playerView.height
+        val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (!appInPip) return@OnLayoutChangeListener
+            val w = playerView.width
+            val h = playerView.height
+            if (w < 2 || h < 2) return@OnLayoutChangeListener
+            if (w == lastPipGeckoW && h == lastPipGeckoH) return@OnLayoutChangeListener
+            lastPipGeckoW = w
+            lastPipGeckoH = h
+            Log.i(TAG, "pip gecko size change pv=${w}x$h lastFill=${lastPipFillW}x$lastPipFillH")
+            pipGeckoMismatchRetries = 0
+            if (w != lastPipFillW || h != lastPipFillH) {
+                applyPipLayoutForSurface(w, h, "pip-gecko-size")
+            } else {
+                schedulePipFillStableRecheck()
+            }
+        }
+        pipGeckoSizeListener = listener
+        playerView.addOnLayoutChangeListener(listener)
+        schedulePipFillStableRecheck()
+    }
+
+    private fun schedulePipFillStableRecheck() {
+        if (!::playerHost.isInitialized) return
+        pipFillStableRecheck?.let { playerHost.removeCallbacks(it) }
+        val gen = ++pipFillGeneration
+        val run = Runnable {
+            if (gen != pipFillGeneration) return@Runnable
+            if (!appInPip) return@Runnable
+            val w = playerView.width
+            val h = playerView.height
+            if (w < 2 || h < 2) return@Runnable
+            Log.i(TAG, "pip fill stable recheck pv=${w}x$h")
+            // Re-apply fill after the compositor has had time to settle on the
+            // PiP GeckoView size, then check against that native size.
+            applyPipLayoutForSurface(w, h, "pip-stable-1s", scheduleStable = false)
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "checkVideoSize")
+                    .put("reason", "pip-stable-1s")
+                    .put("surfaceWidth", w)
+                    .put("surfaceHeight", h),
+            )
+        }
+        pipFillStableRecheck = run
+        playerHost.postDelayed(run, 1_000L)
+    }
+
+    private fun stopPipGeckoSizeTracking() {
+        pipFillGeneration += 1
+        pipFillStableRecheck?.let { runnable ->
+            if (::playerHost.isInitialized) playerHost.removeCallbacks(runnable)
+        }
+        pipFillStableRecheck = null
+        pipGeckoSizeListener?.let { listener ->
+            if (::playerView.isInitialized) {
+                playerView.removeOnLayoutChangeListener(listener)
+            }
+        }
+        pipGeckoSizeListener = null
+        lastPipGeckoW = -1
+        lastPipGeckoH = -1
+        lastPipFillW = -1
+        lastPipFillH = -1
+        pipGeckoMismatchRetries = 0
+    }
+
+    /** CSS viewport vs live GeckoView size — CSS ok=true can still hide a bad capture. */
+    private fun cssViewportMatchesPlayerView(json: JSONObject): Boolean {
+        if (!::playerView.isInitialized) return true
+        val dpr = json.optDouble("devicePixelRatio", 0.0).let { reported ->
+            if (reported > 0.5) reported else resources.displayMetrics.density.toDouble()
+        }
+        return VideoSizeCheckPolicy.cssViewportMatchesGecko(
+            innerWidth = json.optDouble("innerWidth", 0.0),
+            innerHeight = json.optDouble("innerHeight", 0.0),
+            geckoWidthPx = playerView.width,
+            geckoHeightPx = playerView.height,
+            devicePixelRatio = dpr,
+            visualViewportW = json.optDouble("visualViewportW", 0.0),
+            visualViewportH = json.optDouble("visualViewportH", 0.0),
+        )
     }
 
     /** Bump generation so delayed FS helpers cannot fire in PiP / after cancel. */
@@ -3376,6 +3504,7 @@ class MainActivity : AppCompatActivity() {
             armLayoutOnSizeChange("pipEnter", requireChange = requireChange) { w, h ->
                 applyPipLayoutForSurface(w, h, "pipEnter")
             }
+            startPipGeckoSizeTracking()
             // Safety: never leave the cover up if settle is cancelled.
             playerHost.postDelayed({
                 if (appInPip && ::pipCover.isInitialized && pipCover.visibility == View.VISIBLE) {
@@ -3405,6 +3534,7 @@ class MainActivity : AppCompatActivity() {
             appInPip = false
             hidePipCoverOverlay()
             clearSizeLayoutArm()
+            stopPipGeckoSizeTracking()
             pipExitLayoutGeneration += 1
             sizeLayoutGeneration += 1
             suppressSurfaceRebindUntilElapsed =
@@ -3483,6 +3613,7 @@ class MainActivity : AppCompatActivity() {
             appInPip = false
             hidePipCoverOverlay()
             clearSizeLayoutArm()
+            stopPipGeckoSizeTracking()
             pipSavedChrome = null
         }
     }
@@ -3604,6 +3735,7 @@ class MainActivity : AppCompatActivity() {
             appInPip = false
             hidePipCoverOverlay()
             clearSizeLayoutArm()
+            stopPipGeckoSizeTracking()
             cancelNativeVideoFit()
             // Failed / aborted Home→PiP can leave mode-pip + exited YT FS chrome.
             sendHelper(
@@ -4481,6 +4613,7 @@ class MainActivity : AppCompatActivity() {
         if (::browseSession.isInitialized) {
             try { browseSession.close() } catch (_: Exception) {}
         }
+        stopPipGeckoSizeTracking()
         if (::playerSession.isInitialized) {
             try { playerSession.close() } catch (_: Exception) {}
         }

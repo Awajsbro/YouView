@@ -105,4 +105,55 @@ class VideoSizeCheckPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun pipCssMatchesGeckoWhenCssEqualsViewOverDpr() {
+        assertTrue(
+            VideoSizeCheckPolicy.cssViewportMatchesGecko(
+                innerWidth = 229.0,
+                innerHeight = 129.0,
+                geckoWidthPx = 600,
+                geckoHeightPx = 338,
+                devicePixelRatio = 2.62,
+                visualViewportW = 229.0,
+                visualViewportH = 129.0,
+            ),
+        )
+    }
+
+    @Test
+    fun pipCssRejectsLeftoverLandscapeViewportVsGeckoPipSize() {
+        // CSS still looks like landscape FS while GeckoView is already PiP-sized.
+        assertFalse(
+            VideoSizeCheckPolicy.cssViewportMatchesGecko(
+                innerWidth = 2400.0,
+                innerHeight = 1080.0,
+                geckoWidthPx = 600,
+                geckoHeightPx = 338,
+                devicePixelRatio = 1.0,
+            ),
+        )
+        assertFalse(
+            VideoSizeCheckPolicy.cssViewportMatchesGecko(
+                innerWidth = 914.0,
+                innerHeight = 411.0,
+                geckoWidthPx = 600,
+                geckoHeightPx = 338,
+                devicePixelRatio = 2.62,
+            ),
+        )
+    }
+
+    @Test
+    fun pipCssAcceptsDprOneWhenInnerMatchesGeckoPixels() {
+        assertTrue(
+            VideoSizeCheckPolicy.cssViewportMatchesGecko(
+                innerWidth = 400.0,
+                innerHeight = 225.0,
+                geckoWidthPx = 400,
+                geckoHeightPx = 225,
+                devicePixelRatio = 1.0,
+            ),
+        )
+    }
 }
