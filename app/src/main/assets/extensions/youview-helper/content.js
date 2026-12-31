@@ -2033,6 +2033,23 @@
         vRight > vw + 8
       ) {
         detail = "outside-viewport";
+      } else if (
+        playerRect.width >= 80 &&
+        videoRect.width < playerRect.width * 0.85 &&
+        videoRect.height < playerRect.height * 0.85
+      ) {
+        // Letterbox/pillarbox fills one axis; reject only when neither does.
+        detail = "undersized";
+      } else if (
+        vw >= 80 &&
+        uiMode !== "mini" &&
+        uiMode !== "pip" &&
+        playerRect.left > 24 &&
+        playerRect.width < vw * 0.92
+      ) {
+        // Shifted player shell after PiP (e.g. 362×204 at left 52 in a 414 viewport),
+        // not letterboxing inside a full-width player.
+        detail = "undersized-viewport";
       } else {
         ok = true;
         detail = "fit";
@@ -2052,10 +2069,43 @@
     return ok;
   }
 
+  /**
+   * Clear horizontal scroll / leftover transforms that leave the watch page
+   * shifted after landscape FS → portrait (e.g. player left 52 in a 414 viewport).
+   */
+  function resetPageLayout(reason) {
+    try {
+      const y = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+      window.scrollTo(0, y);
+      if (document.documentElement) document.documentElement.scrollLeft = 0;
+      if (document.body) document.body.scrollLeft = 0;
+      const root = document.documentElement;
+      if (root && root.style) {
+        if (root.style.transform) root.style.transform = "";
+        if (root.style.left) root.style.left = "";
+      }
+      const player = playerRootEl();
+      if (player && player.style) {
+        if (player.style.transform) player.style.transform = "";
+        if (player.style.left) player.style.left = "";
+      }
+      const video = videoEl();
+      if (video && video.style && video.style.transform) {
+        video.style.transform = "";
+      }
+    } catch (_) {}
+    dispatchPlayerResize(reason || "resetPageLayout");
+  }
+
   /** After real FS only: ask the page to reflow — never strip YT inline styles. */
   function dispatchPlayerResize(reason) {
     try {
       window.dispatchEvent(new Event("resize"));
+    } catch (_) {}
+    try {
+      if (window.visualViewport) {
+        window.dispatchEvent(new Event("scroll"));
+      }
     } catch (_) {}
     if (reason) {
       send({
@@ -2926,6 +2976,9 @@
     if (message.type === "dispatchPlayerResize") {
       dispatchPlayerResize(message.reason || "native");
     }
+    if (message.type === "resetPageLayout") {
+      resetPageLayout(message.reason || "native");
+    }
     if (message.type === "queryFullscreen" || message.type === "dumpFullscreen") {
       const dump = dumpFullscreenState(message.reason || message.type || "query");
       reportFullscreenPath(
@@ -2938,7 +2991,7 @@
     }
     if (message.type === "exitFullscreen") {
       setUiMode("expanded");
-      setTimeout(() => runVideoSizeCheck("exitFullscreen"), 250);
+      setTimeout(() => resetPageLayout("exitFullscreen"), 250);
     }
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
