@@ -21,8 +21,8 @@ class TestHooksGateTest {
             "production VERSION_NAME=$name must not enable ENABLE_TEST_HOOKS",
             enablesTestHooks(name),
         )
-        // Plain semver variants that ci-release-version.sh can emit.
-        listOf("1.0.0", "1.0.1", "2.3.4").forEach { candidate ->
+        // Plain semver / 1.0.<versionCode> variants that ci-release-version.sh emits.
+        listOf("1.0.0", "1.0.1", "1.0.52", "2.3.4").forEach { candidate ->
             assertFalse(candidate, enablesTestHooks(candidate))
         }
     }

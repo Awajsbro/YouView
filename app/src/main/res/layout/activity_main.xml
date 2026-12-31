@@ -33,14 +33,26 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
+        <!-- Blocks YouTube HUD taps while minimized; tap expands. Sized in code
+             to the video strip so miniChrome play/close stay clickable. -->
+        <View
+            android:id="@+id/miniTouchShield"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@android:color/transparent"
+            android:clickable="true"
+            android:elevation="8dp"
+            android:focusable="true"
+            android:visibility="gone" />
+
         <!-- Native pull-down hit target above the GeckoView. Hidden in fullscreen.
-             Tall enough to stay usable while the watch document is still loading. -->
+             Transparent so it does not look like a bottom-sheet grab bar. -->
         <View
             android:id="@+id/playerDragHandle"
             android:layout_width="match_parent"
             android:layout_height="48dp"
             android:layout_gravity="top"
-            android:background="#66000000"
+            android:background="@android:color/transparent"
             android:contentDescription="@string/player_pull_down"
             android:elevation="12dp"
             android:visibility="gone" />

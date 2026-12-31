@@ -147,6 +147,9 @@ html.hide-shorts-rails [data-hs="1"] {
 #ph-host {
   display: block;
 }
+/* Keep the host for probe/healthcheck, but never paint a grab bar and never
+   steal taps from YouTube's top player controls (autoplay / CC / settings).
+   Pull-to-mini still works via document touch listeners + native drag handle. */
 #ph-host {
   position: absolute;
   top: 0;
@@ -154,7 +157,9 @@ html.hide-shorts-rails [data-hs="1"] {
   right: 0;
   height: 28px;
   z-index: 2147483000;
-  pointer-events: auto;
+  pointer-events: none !important;
+  background: transparent !important;
+  opacity: 0 !important;
 }
 
 /* Chrome-only: hide our pull-handle / comment search in mini/pip/fullscreen.

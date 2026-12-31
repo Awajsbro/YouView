@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var playerView: GeckoView
     private lateinit var playerHost: FrameLayout
     private lateinit var playerDragHandle: View
+    private lateinit var miniTouchShield: View
     private lateinit var miniChrome: View
     private lateinit var miniTitle: TextView
     private lateinit var btnMiniPlay: ImageButton
@@ -62,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateChecker: UpdateChecker
     private lateinit var prefs: YouViewPrefs
     private lateinit var avatarStore: AccountAvatarStore
+    private lateinit var positionStore: PlaybackPositionStore
     private var queueDragActive = false
     private var queueItemTouchHelper: ItemTouchHelper? = null
 
@@ -91,13 +93,19 @@ class MainActivity : AppCompatActivity() {
     /** True after we captured a portrait watch-page video rect suitable for mini crop. */
     private var hasStableMiniCrop = false
     /**
-     * Sensor landscape / PiP: fit the watch-page video with the same native
-     * scale/clip as mini. DOM fullscreen needs a user gesture and fails here.
+     * Fallback only: scale/clip the watch-page video when real YouTube / DOM
+     * fullscreen could not be entered (sensor landscape / queue advance).
      * Manual YouTube FS (fromGecko) leaves this false so YT paints itself.
      */
     private var nativeVideoFit = false
     /** Bumped to cancel in-flight delayed video-fit posts after collapse/exit. */
     private var videoFitGeneration = 0
+    /** Bumped to cancel pending native-fit fullscreen fallbacks. */
+    private var fullscreenAttemptGeneration = 0
+    /** Helper reported YouTube CSS / button fullscreen (may or may not be DOM FS). */
+    private var youtubeFullscreenOk = false
+    /** Avoid applying the local resume seek more than once per open. */
+    private var resumeSeekAppliedForId: String? = null
     /**
      * Portrait expanded GeckoView size captured before landscape/PiP. Used for
      * mini/native-fit so orientation cycles cannot poison the crop mapping.
@@ -166,6 +174,7 @@ class MainActivity : AppCompatActivity() {
         prefs = YouViewPrefs(this)
         LocaleHelper.apply(prefs.uiLanguage)
         avatarStore = AccountAvatarStore(this)
+        positionStore = PlaybackPositionStore(this)
         queueStore = QueueStore(File(filesDir, "queue.json"))
         updateChecker = UpdateChecker(this)
         ThumbnailLoader.prefetch(queueStore.snapshot().map { it.videoId })
@@ -197,6 +206,7 @@ class MainActivity : AppCompatActivity() {
      * adb shell am broadcast -a app.youview.DEBUG_SEEK_NEAR_END -p io.github.awajsbro.youview.debug
      * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p io.github.awajsbro.youview.debug --es ids "id1,id2,id3"
      * adb shell am broadcast -a app.youview.DEBUG_OPEN_SETTINGS -p io.github.awajsbro.youview.debug
+     * adb shell am broadcast -a app.youview.DEBUG_ENTER_FULLSCREEN -p io.github.awajsbro.youview.debug
      * ```
      */
     private fun registerDebugHooksIfEnabled() {
@@ -240,6 +250,11 @@ class MainActivity : AppCompatActivity() {
                         Log.i(TAG, "debugOpenSettings")
                         openYouViewSettings()
                     }
+                    ACTION_DEBUG_ENTER_FULLSCREEN -> {
+                        Log.i(TAG, "debugEnterFullscreen playerOpen=$playerOpen")
+                        if (!playerOpen || miniPlayer) return
+                        enterFullscreen(requestYoutube = true, fromGecko = false)
+                    }
                 }
             }
         }
@@ -248,6 +263,7 @@ class MainActivity : AppCompatActivity() {
             addAction(ACTION_DEBUG_SEEK_NEAR_END)
             addAction(ACTION_DEBUG_QUEUE)
             addAction(ACTION_DEBUG_OPEN_SETTINGS)
+            addAction(ACTION_DEBUG_ENTER_FULLSCREEN)
         }
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, android.content.Context.RECEIVER_EXPORTED)
@@ -258,7 +274,7 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "test hooks enabled: $ACTION_DEBUG_SEEK_NEAR_END $ACTION_DEBUG_QUEUE " +
-                "$ACTION_DEBUG_OPEN_SETTINGS nav=$STRATEGY_PLAINLINK",
+                "$ACTION_DEBUG_OPEN_SETTINGS $ACTION_DEBUG_ENTER_FULLSCREEN nav=$STRATEGY_PLAINLINK",
         )
     }
 
@@ -294,6 +310,7 @@ class MainActivity : AppCompatActivity() {
         playerView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
         playerHost = findViewById(R.id.playerHost)
         playerDragHandle = findViewById(R.id.playerDragHandle)
+        miniTouchShield = findViewById(R.id.miniTouchShield)
         miniChrome = findViewById(R.id.miniChrome)
         miniTitle = findViewById(R.id.miniTitle)
         btnMiniPlay = findViewById(R.id.btnMiniPlay)
@@ -526,11 +543,17 @@ class MainActivity : AppCompatActivity() {
                         scheduleMiniTransform()
                         return
                     }
+                    youtubeFullscreenOk = true
+                    fullscreenAttemptGeneration += 1
+                    if (nativeVideoFit) {
+                        Log.i(TAG, "gecko DOM FS — dropping nativeVideoFit")
+                        cancelNativeVideoFit()
+                    }
                     enterFullscreen(requestYoutube = false, fromGecko = true)
                 } else if (fullscreen && !isInPictureInPictureMode) {
                     val now = android.os.SystemClock.elapsedRealtime()
                     // Queue advance reloads the watch page and YT drops DOM FS;
-                    // keep our immersive chrome (esp. sensor landscape native fit).
+                    // keep immersive chrome while we re-request real FS / fallback.
                     if (now < autoAdvancingUntilElapsed || (nativeVideoFit && isLandscape())) {
                         Log.i(
                             TAG,
@@ -550,7 +573,7 @@ class MainActivity : AppCompatActivity() {
                 if (session == playerSession) {
                     geckoMedia = mediaSession
                     // Prefer helper play after canplay; media session play is a backup.
-                    if (!playing) {
+                    if (!playing && !userPausedPlayback) {
                         try {
                             mediaSession.play()
                         } catch (_: Exception) {
@@ -566,8 +589,15 @@ class MainActivity : AppCompatActivity() {
                 // Do not disarm here: after pushState the URL can already show the
                 // new id while the OLD media is still playing. Wait for
                 // playbackConfirmed (expected getVideoData id + ~1s progress).
+                if (userPausedPlayback) {
+                    Log.i(TAG, "mediaSession onPlay ignored (userPaused) diag=$lastVideoDiag")
+                    try {
+                        mediaSession.pause()
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
                 playing = true
-                userPausedPlayback = false
                 updateMiniPlayButton()
                 startPlaybackService()
             }
@@ -578,14 +608,22 @@ class MainActivity : AppCompatActivity() {
                 Log.i(
                     TAG,
                     "mediaSession pause mini=$miniPlayer pip=${isInPictureInPictureMode} " +
-                        "forcePlayArmed=$forcePlayArmed " +
+                        "forcePlayArmed=$forcePlayArmed userPaused=$userPausedPlayback " +
                         "forcePlay=${now < forcePlayUntilElapsed} diag=$lastVideoDiag",
                 )
+                // A user pause must always stick — never resume over it.
+                if (userPausedPlayback) {
+                    playing = false
+                    updateMiniPlayButton()
+                    startPlaybackService()
+                    return
+                }
                 // Home→PiP often pauses the media session; keep playback going.
                 // Only fight cold-load pauses while forcePlay is still armed —
                 // once the new video is confirmed playing we disarm so a user
                 // pause sticks.
                 if (isInPictureInPictureMode || forcePlayArmed) {
+                    Log.i(TAG, "forcePlay resume after mediaSession pause reason=mediaPauseResume")
                     playing = true
                     try {
                         mediaSession.play()
@@ -603,12 +641,17 @@ class MainActivity : AppCompatActivity() {
                 }
                 userPausedPlayback = true
                 playing = false
+                disarmForcePlay("mediaSessionPause")
                 updateMiniPlayButton()
                 startPlaybackService()
             }
 
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
                 if (session != playerSession) return
+                if (userPausedPlayback) {
+                    playing = false
+                    return
+                }
                 if (forcePlayArmed) {
                     maybeForcePlay("mediaStop")
                     return
@@ -660,6 +703,17 @@ class MainActivity : AppCompatActivity() {
         }
         playerHost.setOnClickListener {
             if (miniPlayer) expandPlayer()
+        }
+        miniTouchShield.setOnClickListener {
+            if (miniPlayer) expandPlayer()
+        }
+        // Swallow touches so the docked GeckoView never receives YouTube HUD taps.
+        miniTouchShield.setOnTouchListener { _, event ->
+            if (!miniPlayer) return@setOnTouchListener false
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                expandPlayer()
+            }
+            true
         }
         setupPlayerDragHandle()
     }
@@ -877,9 +931,69 @@ class MainActivity : AppCompatActivity() {
                     freezeBrowseScroll = true
                     val y = json.optInt("scrollY", lastBrowseScrollY)
                     if (y > lastBrowseScrollY) lastBrowseScrollY = y
-                    Log.i(TAG, "helper openWatch $url scrollY=$lastBrowseScrollY")
+                    Log.i(
+                        TAG,
+                        "helper openWatch $url start=${UrlPolicy.startSeconds(url)} " +
+                            "scrollY=$lastBrowseScrollY",
+                    )
                     openPlayer(url)
                 }
+            }
+            "fullscreenPath" -> {
+                if (fromBrowse) return
+                val path = json.optString("path")
+                val ok = json.optBoolean("ok", false)
+                Log.i(
+                    TAG,
+                    "fullscreenPath path=$path ok=$ok youtubeFs=${json.optBoolean("youtubeFs")} " +
+                        "domFs=${json.optBoolean("domFs")} detail=${json.optString("detail")}",
+                )
+                if (ok) {
+                    youtubeFullscreenOk = true
+                    if (nativeVideoFit && fullscreen) {
+                        Log.i(TAG, "fullscreen real path succeeded — dropping nativeVideoFit")
+                        cancelNativeVideoFit()
+                        resetPlayerViewLayout()
+                        applyPlayerLayout()
+                    }
+                }
+            }
+            "userPause" -> {
+                if (fromBrowse) return
+                Log.i(TAG, "userPause reason=${json.optString("reason")} id=${json.optString("videoId")}")
+                userPausedPlayback = true
+                playing = false
+                disarmForcePlay("userPause")
+                updateMiniPlayButton()
+                startPlaybackService()
+                rememberCurrentPosition(force = true)
+            }
+            "pauseUndone" -> {
+                if (fromBrowse) return
+                Log.w(
+                    TAG,
+                    "pauseUndone detail=${json.optString("detail")} " +
+                        "msSincePause=${json.opt("msSincePause")} " +
+                        "msSinceForcePlay=${json.opt("msSinceForcePlay")} " +
+                        "id=${json.optString("videoId")}",
+                )
+            }
+            "forcePlayApplied" -> {
+                if (fromBrowse) return
+                Log.i(
+                    TAG,
+                    "forcePlayApplied reason=${json.optString("reason")} " +
+                        "id=${json.optString("videoId")} t=${json.opt("currentTime")} " +
+                        "detail=${json.optString("detail")}",
+                )
+            }
+            "seekApplied" -> {
+                if (fromBrowse) return
+                Log.i(
+                    TAG,
+                    "seekApplied ok=${json.optBoolean("ok")} seconds=${json.opt("seconds")} " +
+                        "error=${json.optString("error")} id=${json.optString("videoId")}",
+                )
             }
             "browseScroll" -> {
                 val y = json.optInt("y", -1)
@@ -1003,10 +1117,13 @@ class MainActivity : AppCompatActivity() {
                 if (!ok) {
                     // plainlink verify failed — cold loadUri + playVideo watchdog.
                     val id = json.optString("videoId").ifBlank { expectedVideoId.orEmpty() }
+                    val start = json.optInt("startSeconds", 0).takeIf { it > 0 }
+                        ?: UrlPolicy.startSeconds(json.optString("url"))
                     if (id.isNotBlank()) {
-                        Log.i(TAG, "navOutcome fallback loadUri id=$id")
+                        val fallback = UrlPolicy.watchUrl(id, start)
+                        Log.i(TAG, "navOutcome fallback loadUri id=$id start=$start url=$fallback")
                         playerSession.setActive(true)
-                        playerSession.loadUri(UrlPolicy.watchUrl(id))
+                        playerSession.loadUri(fallback)
                         armForcePlay("navFallback")
                     }
                 }
@@ -1014,14 +1131,32 @@ class MainActivity : AppCompatActivity() {
             "pauseDiag" -> {
                 if (fromBrowse) return
                 rememberVideoDiag(json)
-                Log.i(TAG, "pauseDiag mini=$miniPlayer fs=$fullscreen geckoFs=$geckoFullscreen $lastVideoDiag")
+                if (json.optBoolean("userPaused", false)) {
+                    userPausedPlayback = true
+                    playing = false
+                    disarmForcePlay("pauseDiag")
+                    updateMiniPlayButton()
+                }
+                Log.i(
+                    TAG,
+                    "pauseDiag mini=$miniPlayer fs=$fullscreen geckoFs=$geckoFullscreen " +
+                        "userPaused=$userPausedPlayback $lastVideoDiag",
+                )
             }
             "videoChanged", "videoState" -> {
                 if (fromBrowse) return
                 val id = json.optString("videoId")
                 val title = sanitizeTitle(json.optString("title"))
+                val pageUrl = json.optString("url")
+                val watchUrl = UrlPolicy.canonicalWatchUrl(pageUrl)
+                    ?: if (id.isNotBlank()) UrlPolicy.watchUrl(id) else ""
                 if (id.isNotBlank()) {
-                    handlePlayerVideoId(id, UrlPolicy.watchUrl(id), source = type, title = title)
+                    handlePlayerVideoId(
+                        id,
+                        watchUrl.ifBlank { UrlPolicy.watchUrl(id) },
+                        source = type,
+                        title = title,
+                    )
                     // Never apply a foreign/stale title onto the new now-playing row.
                     if (id == currentVideoId || id == expectedVideoId) {
                         applyKnownTitle(title)
@@ -1029,10 +1164,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 // Trust the page's paused bit over a stale native playing flag.
                 if (json.has("playing") && (id.isBlank() || id == currentVideoId || id == expectedVideoId)) {
-                    playing = json.optBoolean("playing")
+                    val pagePlaying = json.optBoolean("playing")
+                    if (!pagePlaying && playing && !forcePlayArmed) {
+                        userPausedPlayback = true
+                    }
+                    if (!(userPausedPlayback && pagePlaying)) {
+                        playing = pagePlaying
+                    }
                 }
                 updateMiniPlayButton()
                 rememberVideoDiag(json)
+                val currentTime = json.optDouble("currentTime", Double.NaN)
+                val duration = json.optDouble("duration", Double.NaN)
+                if (id.isNotBlank() && id == currentVideoId) {
+                    if (currentTime.isFinite()) {
+                        positionStore.remember(id, currentTime, duration)
+                    }
+                    maybeApplyLocalResume(id, currentTime, duration)
+                }
                 if (json.optBoolean("ended", false) && type == "videoState") {
                     if (id.isNotBlank() && (id == currentVideoId || id == expectedVideoId)) {
                         endReachedForVideoId = id
@@ -1280,10 +1429,19 @@ class MainActivity : AppCompatActivity() {
         currentVideoId = id
         userPausedPlayback = false
         playing = false
+        resumeSeekAppliedForId = null
         updateMiniPlayButton()
-        // Load a clean watch URL (drop radio/mix playlist params) so the player
-        // session is not buried under YouTube Mix sheets that break pull-down.
-        val playUrl = if (!id.isNullOrBlank()) UrlPolicy.watchUrl(id) else url
+        // Keep resume timestamps (t=/start=); drop Mix/radio playlist params.
+        val urlStart = UrlPolicy.startSeconds(url)
+        val localStart = if (urlStart == null && !id.isNullOrBlank()) {
+            positionStore.recall(id)
+        } else {
+            null
+        }
+        val playUrl = when {
+            !id.isNullOrBlank() -> UrlPolicy.watchUrl(id, urlStart ?: localStart)
+            else -> url
+        }
         if (!id.isNullOrBlank()) {
             // Use video id until a real title arrives — never store "YouTube".
             queueStore.ensureNowPlaying(
@@ -1298,6 +1456,7 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "openPlayer id=$id expected=$expectedVideoId url=$playUrl " +
+                "start=${urlStart ?: localStart} localResume=${localStart != null && urlStart == null} " +
                 "(from=$url preserve=$preserveChrome mini=$keepMini fs=$keepFs " +
                 "sameDoc=$sameDoc strategy=$STRATEGY_PLAINLINK pip=$keepPip)",
         )
@@ -1310,6 +1469,7 @@ class MainActivity : AppCompatActivity() {
                     .put("type", "navigateWatch")
                     .put("url", playUrl)
                     .put("videoId", id)
+                    .put("startSeconds", urlStart ?: localStart ?: 0)
                     .put("windowMs", 20_000),
             )
         } else {
@@ -1322,25 +1482,34 @@ class MainActivity : AppCompatActivity() {
             scheduleMiniTransform()
         } else if (keepFs || (keepPip && fullscreen)) {
             fullscreen = true
-            // DOM fullscreen dies on navigateWatch/loadUri (no user gesture to
-            // re-enter). Stay immersive via native fit for the rest of this
-            // landscape session so queue advance never drops out of fullscreen.
-            nativeVideoFit = true
+            // Prefer real YouTube FS again after navigate; fall back to native fit
+            // only if the helper cannot re-enter fullscreen without a gesture.
+            youtubeFullscreenOk = false
+            nativeVideoFit = false
             hideSystemBars()
             applyPlayerLayout()
-            scheduleVideoFitTransform()
             sendHelper(
                 playerSession,
                 JSONObject()
                     .put("type", "enterFullscreen")
-                    .put("requestYoutube", false)
+                    .put("requestYoutube", true)
                     .put("alreadyFullscreen", geckoFullscreen),
             )
+            scheduleNativeFitFallback("advance")
             // Re-assert immersive chrome after YT tears down DOM FS mid-load.
             listOf(400L, 1200L, 2500L).forEach { delay ->
                 playerHost.postDelayed({
                     if (!playerOpen || miniPlayer || !fullscreen) return@postDelayed
                     hideSystemBars()
+                    if (!geckoFullscreen && !youtubeFullscreenOk) {
+                        sendHelper(
+                            playerSession,
+                            JSONObject()
+                                .put("type", "enterFullscreen")
+                                .put("requestYoutube", true)
+                                .put("alreadyFullscreen", false),
+                        )
+                    }
                     if (nativeVideoFit) scheduleVideoFitTransform()
                 }, delay)
             }
@@ -1419,7 +1588,10 @@ class MainActivity : AppCompatActivity() {
         Log.i(TAG, "forcePlay disarm reason=$reason expected=$expectedVideoId")
         sendHelper(
             playerSession,
-            JSONObject().put("type", "clearArmPlay").put("reason", reason),
+            JSONObject()
+                .put("type", "clearArmPlay")
+                .put("reason", reason)
+                .put("userPaused", userPausedPlayback),
         )
     }
 
@@ -1444,6 +1616,37 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         startPlaybackService()
+    }
+
+    private fun rememberCurrentPosition(force: Boolean = false) {
+        // Positions are persisted from videoState; this is only a log breadcrumb
+        // when the user pauses from the in-player / notification controls.
+        if (!force) return
+        Log.i(TAG, "rememberCurrentPosition id=$currentVideoId diag=$lastVideoDiag")
+    }
+
+    /**
+     * Local resume backup when the watch URL had no t=/start= and YouTube left
+     * the media near zero. Never overrides an in-progress YouTube resume.
+     */
+    private fun maybeApplyLocalResume(videoId: String, currentTime: Double, duration: Double) {
+        if (resumeSeekAppliedForId == videoId) return
+        if (!currentTime.isFinite() || currentTime > 3.0) {
+            if (currentTime.isFinite() && currentTime > 3.0) {
+                resumeSeekAppliedForId = videoId
+            }
+            return
+        }
+        val start = positionStore.recall(videoId, duration) ?: return
+        if (start <= 3) return
+        resumeSeekAppliedForId = videoId
+        Log.i(TAG, "localResume seek id=$videoId to=${start}s (pageWas=$currentTime)")
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "seekTo")
+                .put("seconds", start),
+        )
     }
 
     private fun collapsePlayer() {
@@ -1565,6 +1768,7 @@ class MainActivity : AppCompatActivity() {
         if (!playerOpen) {
             playerHost.visibility = View.GONE
             playerDragHandle.visibility = View.GONE
+            miniTouchShield.visibility = View.GONE
             browseView.visibility = View.VISIBLE
             bottomBar.visibility = View.VISIBLE
             miniChrome.visibility = View.GONE
@@ -1579,6 +1783,7 @@ class MainActivity : AppCompatActivity() {
             bottomBar.visibility = View.GONE
             queuePanel.visibility = View.GONE
             miniChrome.visibility = View.GONE
+            miniTouchShield.visibility = View.GONE
             playerDragHandle.visibility = View.GONE
             params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
             params.height = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
@@ -1613,6 +1818,7 @@ class MainActivity : AppCompatActivity() {
             browseView.visibility = View.VISIBLE
             bottomBar.visibility = View.VISIBLE
             miniChrome.visibility = View.VISIBLE
+            miniTouchShield.visibility = View.VISIBLE
             playerDragHandle.visibility = View.GONE
             val miniH = (72 * density).toInt()
             params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
@@ -1641,12 +1847,15 @@ class MainActivity : AppCompatActivity() {
             miniTitle.text = currentTitle
             updateMiniPlayButton()
             playerHost.bringToFront()
+            miniTouchShield.bringToFront()
+            miniChrome.bringToFront()
             bottomBar.bringToFront()
             scheduleMiniTransform()
         } else {
             browseView.visibility = View.GONE
             bottomBar.visibility = View.VISIBLE
             miniChrome.visibility = View.GONE
+            miniTouchShield.visibility = View.GONE
             playerDragHandle.visibility = View.VISIBLE
             resetPlayerViewLayout()
             params.width = ConstraintLayout.LayoutParams.MATCH_CONSTRAINT
@@ -1794,6 +2003,16 @@ class MainActivity : AppCompatActivity() {
         chromeLp.marginStart = stripW
         chromeLp.gravity = Gravity.TOP or Gravity.START
         miniChrome.layoutParams = chromeLp
+        // Cover only the video strip so mini play/close stay clickable.
+        val shieldLp = (miniTouchShield.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(stripW, ViewGroup.LayoutParams.MATCH_PARENT)
+        shieldLp.width = stripW
+        shieldLp.height = ViewGroup.LayoutParams.MATCH_PARENT
+        shieldLp.gravity = Gravity.TOP or Gravity.START
+        miniTouchShield.layoutParams = shieldLp
+        miniTouchShield.visibility = View.VISIBLE
+        miniTouchShield.bringToFront()
+        miniChrome.bringToFront()
         Log.i(
             TAG,
             "miniTransform scale=$scale strip=$stripW hostH=$hostH stable=$hasStableMiniCrop " +
@@ -1889,7 +2108,13 @@ class MainActivity : AppCompatActivity() {
         playing = false
         updateMiniPlayButton()
         geckoMedia?.pause()
-        sendHelper(playerSession, JSONObject().put("type", "pause"))
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "pause")
+                .put("reason", "notification")
+                .put("userPaused", true),
+        )
         startPlaybackService()
     }
 
@@ -2119,27 +2344,33 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val already = fullscreen
-        // Sensor rotation cannot satisfy DOM fullscreen's user-gesture requirement.
-        // Fit the video with the native scale/clip used for mini instead.
-        val sensorNative = !fromGecko && isLandscape() && !geckoFullscreen
+        val landscape = isLandscape()
+        // Try real YouTube / DOM fullscreen first (gecko pref relaxes trusted-only).
+        // nativeVideoFit is only a timed fallback when that path fails.
+        val tryYoutube = requestYoutube && !fromGecko && !geckoFullscreen && !youtubeFullscreenOk
         Log.i(
             TAG,
             "enterFullscreen requestYoutube=$requestYoutube fromGecko=$fromGecko " +
-                "sensorNative=$sensorNative already=$already landscape=${isLandscape()} " +
+                "tryYoutube=$tryYoutube already=$already landscape=$landscape " +
+                "geckoFs=$geckoFullscreen youtubeOk=$youtubeFullscreenOk " +
                 "horizontal=${horizontalVideo()} diag=$lastVideoDiag",
         )
         fullscreen = true
         miniPlayer = false
         if (fromGecko) {
-            // Manual YouTube FS paints the video; do not apply native fit.
+            youtubeFullscreenOk = true
             nativeVideoFit = false
             holdPortraitFullscreen = true
             if (!already) fullscreenReachedLandscape = false
-            if (horizontalVideo() && !isLandscape()) {
+            if (horizontalVideo() && !landscape) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
-        } else if (sensorNative || isLandscape()) {
-            nativeVideoFit = true
+            fullscreenAttemptGeneration += 1
+        } else if (landscape) {
+            // Optimistic real FS; scheduleNativeFitFallback if helper cannot enter.
+            if (!geckoFullscreen && !youtubeFullscreenOk) {
+                nativeVideoFit = false
+            }
             fullscreenReachedLandscape = true
             holdPortraitFullscreen = false
             requestedOrientation = preferredSensorOrientation()
@@ -2155,21 +2386,53 @@ class MainActivity : AppCompatActivity() {
         hideSystemBars()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
-        // Hide pull-handle only. Never request YouTube FS for sensor (gesture fails).
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "enterFullscreen")
-                .put("requestYoutube", fromGecko.not() && requestYoutube && !geckoFullscreen && !nativeVideoFit)
-                .put("alreadyFullscreen", fromGecko || geckoFullscreen),
+                .put("requestYoutube", tryYoutube)
+                .put("alreadyFullscreen", fromGecko || geckoFullscreen || youtubeFullscreenOk),
         )
+        if (!fromGecko && tryYoutube) {
+            scheduleNativeFitFallback(if (landscape) "sensor" else "manual")
+        }
         if (nativeVideoFit) scheduleVideoFitTransform()
+    }
+
+    /**
+     * If real YouTube / DOM fullscreen does not land, fall back to native scale
+     * so landscape is still immersive. Cancelled when [youtubeFullscreenOk] or
+     * gecko reports DOM fullscreen.
+     */
+    private fun scheduleNativeFitFallback(reason: String) {
+        val gen = ++fullscreenAttemptGeneration
+        Log.i(TAG, "fullscreen fallback armed reason=$reason gen=$gen")
+        playerHost.postDelayed({
+            if (gen != fullscreenAttemptGeneration) return@postDelayed
+            if (!playerOpen || miniPlayer || !fullscreen) return@postDelayed
+            if (geckoFullscreen || youtubeFullscreenOk) {
+                Log.i(
+                    TAG,
+                    "fullscreen fallback skipped (real FS ok) gecko=$geckoFullscreen " +
+                        "youtubeOk=$youtubeFullscreenOk reason=$reason",
+                )
+                return@postDelayed
+            }
+            if (nativeVideoFit) return@postDelayed
+            Log.w(TAG, "fullscreen fallback → nativeVideoFit reason=$reason")
+            nativeVideoFit = true
+            captureFitBaseFromPlayerView()
+            applyPlayerLayout()
+            scheduleVideoFitTransform()
+        }, 900L)
     }
 
     private fun exitFullscreen() {
         val wasFullscreen = fullscreen
         Log.i(TAG, "exitFullscreen was=$wasFullscreen geckoFs=$geckoFullscreen landscape=${isLandscape()}")
         fullscreen = false
+        youtubeFullscreenOk = false
+        fullscreenAttemptGeneration += 1
         cancelNativeVideoFit()
         fullscreenReachedLandscape = false
         holdPortraitFullscreen = false
@@ -2368,6 +2631,7 @@ class MainActivity : AppCompatActivity() {
         const val ACTION_DEBUG_SEEK_NEAR_END = "app.youview.DEBUG_SEEK_NEAR_END"
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
         const val ACTION_DEBUG_OPEN_SETTINGS = "app.youview.DEBUG_OPEN_SETTINGS"
+        const val ACTION_DEBUG_ENTER_FULLSCREEN = "app.youview.DEBUG_ENTER_FULLSCREEN"
 
         const val STRATEGY_PLAINLINK = "plainlink"
 

@@ -34,6 +34,10 @@
   let armPlayUntil = 0;
   let lastArmLogKey = "";
   let lastArmLogAt = 0;
+  /** When true, watchdog / playVideo must not resume after a user pause. */
+  let userPausedLocked = false;
+  let lastUserPauseAt = 0;
+  let lastForcePlayAt = 0;
   /** Same-document queue advance uses plainlink only (native loadUri fallback). */
   const NAV_METHOD = "plainlink";
   let watchdogTimer = null;
@@ -255,6 +259,36 @@
     return null;
   }
 
+  function startSecondsFromHref(href) {
+    if (!href) return 0;
+    try {
+      const url = new URL(href, location.href);
+      const raw = url.searchParams.get("t") || url.searchParams.get("start") || "";
+      if (!raw) return 0;
+      if (/^\d+$/.test(raw)) return parseInt(raw, 10) || 0;
+      if (/^\d+s$/i.test(raw)) return parseInt(raw, 10) || 0;
+      let total = 0;
+      const re = /(\d+)(h|m|s)/gi;
+      let match;
+      while ((match = re.exec(raw))) {
+        const n = parseInt(match[1], 10) || 0;
+        if (match[2].toLowerCase() === "h") total += n * 3600;
+        else if (match[2].toLowerCase() === "m") total += n * 60;
+        else total += n;
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function watchUrlForId(id, startSeconds) {
+    let url = "https://m.youtube.com/watch?v=" + id;
+    const start = Math.floor(Number(startSeconds) || 0);
+    if (start > 0) url += "&t=" + start + "s";
+    return url;
+  }
+
   function videoInfoFromCard(card) {
     if (!card) return null;
     const link = card.querySelector("a[href*='/watch'], a[href*='/shorts/']");
@@ -268,7 +302,7 @@
     return {
       videoId: id,
       title,
-      url: "https://m.youtube.com/watch?v=" + id,
+      url: watchUrlForId(id, startSecondsFromHref(href)),
     };
   }
 
@@ -901,12 +935,49 @@
             // Paused at/near the end is another path YouTube uses instead of ended.
             maybeEmitNearEnd(video, SEEK_END_SECONDS);
             maybeAdvanceFromUpNext();
+            // Treat in-player pause as user intent once media has actually started.
+            // Skip while force-play is still armed (cold load / queue advance).
+            const hadProgress = isFinite(video.currentTime) && video.currentTime > 0.4;
+            if (hadProgress && !document.hidden && !armPlayExpected) {
+              lockUserPause("video-pause");
+            } else if (
+              lastForcePlayAt > 0 &&
+              Date.now() - lastForcePlayAt < 1500 &&
+              hadProgress
+            ) {
+              send({
+                type: "pauseUndone",
+                videoId: id,
+                detail: "pause-soon-after-forcePlay",
+                msSinceForcePlay: Date.now() - lastForcePlayAt,
+              });
+            }
             send({
               type: "pauseDiag",
               videoId: id,
               uiMode,
+              userPaused: userPausedLocked,
               diag: videoDiag(video),
             });
+          }
+          if (name === "play") {
+            if (userPausedLocked) {
+              // Only fight resumes that our own force-play just triggered.
+              if (
+                lastForcePlayAt >= lastUserPauseAt &&
+                Date.now() - lastForcePlayAt < 1200
+              ) {
+                send({
+                  type: "pauseUndone",
+                  videoId: id,
+                  detail: "forcePlay-after-user-pause",
+                  msSincePause: Date.now() - lastUserPauseAt,
+                });
+                try { video.pause(); } catch (_) {}
+                return;
+              }
+              userPausedLocked = false;
+            }
           }
           if (name !== "timeupdate") reportState();
         });
@@ -936,27 +1007,16 @@
       pullHandleHost.setAttribute("aria-label", t("reduce_player"));
       pullHandleShadow = pullHandleHost.attachShadow({ mode: "closed" });
       const style = document.createElement("style");
+      // No visible grip/gradient. pointer-events:none so YT top controls stay
+      // tappable; collapse still comes from video pull-down + native handle.
       style.textContent =
-        ":host{display:flex;align-items:center;justify-content:center;height:28px;" +
-        "background:linear-gradient(to bottom,rgba(0,0,0,0.45),transparent);}" +
-        ".grip{width:42px;height:4px;border-radius:2px;background:rgba(255,255,255,0.7);}";
+        ":host{display:block;height:28px;background:transparent;opacity:0;" +
+        "pointer-events:none;}" +
+        ".grip{display:none;}";
       const grip = document.createElement("div");
       grip.className = "grip";
       pullHandleShadow.appendChild(style);
       pullHandleShadow.appendChild(grip);
-      pullHandleHost.addEventListener("touchstart", (event) => {
-        const touch = event.touches && event.touches[0];
-        if (!touch) return;
-        pullArmed = true;
-        pullMoved = false;
-        pullStartY = touch.clientY;
-        pullStartX = touch.clientX;
-      }, { passive: true });
-      pullHandleHost.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        emitCollapse();
-      });
     }
     const host = player.style ? player : player.parentElement;
     if (!host) return;
@@ -1677,8 +1737,30 @@
     return false;
   }
 
+  function reportFullscreenPath(path, ok, detail) {
+    send({
+      type: "fullscreenPath",
+      path: path || "",
+      ok: !!ok,
+      detail: detail || "",
+      youtubeFs: isYoutubeFullscreen(),
+      domFs: !!document.fullscreenElement,
+    });
+  }
+
   function requestPlayerFullscreen() {
-    if (isYoutubeFullscreen()) return true;
+    if (isYoutubeFullscreen()) {
+      reportFullscreenPath("already", true);
+      return true;
+    }
+    // Prefer YouTube's own control so HUD size / settings / exit icon stay correct.
+    if (clickFullscreenButton()) {
+      reportFullscreenPath("youtube-button", true);
+      setTimeout(() => {
+        reportFullscreenPath("youtube-button-verify", isYoutubeFullscreen());
+      }, 450);
+      return true;
+    }
     const video = videoEl();
     const player = firstMatch(selectors && selectors.player);
     const targets = [player, video].filter(Boolean);
@@ -1687,19 +1769,42 @@
       if (!req) continue;
       try {
         const result = req.call(target);
-        if (result && typeof result.catch === "function") result.catch(() => {});
+        if (result && typeof result.then === "function") {
+          result.then(
+            () => reportFullscreenPath("element-requestFullscreen", true),
+            (err) => reportFullscreenPath(
+              "element-requestFullscreen",
+              false,
+              String(err && err.message ? err.message : err),
+            ),
+          );
+        } else {
+          reportFullscreenPath("element-requestFullscreen", !!document.fullscreenElement);
+        }
         return true;
-      } catch (_) {}
+      } catch (err) {
+        reportFullscreenPath(
+          "element-requestFullscreen",
+          false,
+          String(err && err.message ? err.message : err),
+        );
+      }
     }
-    return clickFullscreenButton();
+    reportFullscreenPath("none", false, "no-button-no-api");
+    return false;
   }
 
   function exitPlayerFullscreen() {
     try {
       if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => {});
+        return;
       }
     } catch (_) {}
+    // CSS-only YouTube fullscreen (no DOM element) — toggle the control.
+    if (isYoutubeFullscreen()) {
+      clickFullscreenButton();
+    }
   }
 
   function setUiMode(mode, opts) {
@@ -1876,8 +1981,10 @@
     };
   }
 
-  function tryPlainLink(videoId) {
-    const href = "/watch?v=" + videoId;
+  function tryPlainLink(videoId, startSeconds) {
+    let href = "/watch?v=" + videoId;
+    const start = Math.floor(Number(startSeconds) || 0);
+    if (start > 0) href += "&t=" + start + "s";
     const app = document.querySelector("ytm-app") || document.querySelector("ytd-app") || document.body;
     if (!app) return { ok: false, method: "plainlink", error: "no-app" };
     try {
@@ -1932,9 +2039,9 @@
     });
   }
 
-  async function navigateViaPlainLink(videoId) {
-    logStrategy("try:plainlink", videoId);
-    const fired = tryPlainLink(videoId);
+  async function navigateViaPlainLink(videoId, startSeconds) {
+    logStrategy("try:plainlink", videoId + (startSeconds ? "@" + startSeconds : ""));
+    const fired = tryPlainLink(videoId, startSeconds);
     logStrategy(fired.ok ? "ok:plainlink" : "fail:plainlink", fired.error || "");
     if (!fired.ok) {
       return {
@@ -1973,6 +2080,10 @@
   }
 
   function playVideoIfNeeded(expectedId) {
+    // Never fight an explicit user / native pause while armed.
+    if (userPausedLocked) {
+      return { ok: true, skipped: true, state: 2, videoId: "", error: "user-paused" };
+    }
     const { player, state, data } = playerState();
     if (!player || typeof player.playVideo !== "function") {
       return { ok: false, error: "no-playVideo", state, videoId: data.video_id || "" };
@@ -1988,7 +2099,23 @@
       return { ok: false, error: "bad-state:" + state, state, videoId: data.video_id || "" };
     }
     try {
+      const before = (() => {
+        try {
+          const video = videoEl();
+          return video ? video.currentTime : 0;
+        } catch (_) {
+          return 0;
+        }
+      })();
+      lastForcePlayAt = Date.now();
       player.playVideo();
+      send({
+        type: "forcePlayApplied",
+        reason: "playVideoIfNeeded",
+        videoId: data.video_id || expectedId || "",
+        currentTime: before,
+        playerState: state,
+      });
       return { ok: true, state, videoId: data.video_id || "" };
     } catch (err) {
       return {
@@ -1997,6 +2124,27 @@
         state,
         videoId: data.video_id || "",
       };
+    }
+  }
+
+  function seekVideoTo(seconds) {
+    const target = Number(seconds);
+    if (!isFinite(target) || target < 1) {
+      return { ok: false, error: "bad-seconds" };
+    }
+    const video = videoEl();
+    const { player } = playerState();
+    try {
+      if (player && typeof player.seekTo === "function") {
+        player.seekTo(target, true);
+      } else if (video) {
+        video.currentTime = target;
+      } else {
+        return { ok: false, error: "no-media" };
+      }
+      return { ok: true, currentTime: target };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message ? err.message : err) };
     }
   }
 
@@ -2012,8 +2160,14 @@
       if (op === "playVideo") {
         return Promise.resolve(playVideoIfNeeded((args && args.expectedId) || ""));
       }
+      if (op === "seekTo") {
+        return Promise.resolve(seekVideoTo(args && args.seconds));
+      }
       if (op === "navigate") {
-        return navigateViaPlainLink((args && args.videoId) || "");
+        return navigateViaPlainLink(
+          (args && args.videoId) || "",
+          args && args.startSeconds,
+        );
       }
       return Promise.resolve({ ok: false, error: "unknown-op:" + op });
     } catch (err) {
@@ -2030,6 +2184,7 @@
   }
 
   function armPlay(expectedId, windowMs) {
+    userPausedLocked = false;
     armPlayExpected = expectedId || videoIdFromLocation() || "";
     armPlayUntil = Date.now() + (windowMs || 12000);
     armBaselineTime = -1;
@@ -2068,6 +2223,17 @@
       sessionStorage.removeItem("apId");
       sessionStorage.removeItem("apUntil");
     } catch (_) {}
+  }
+
+  function lockUserPause(reason) {
+    userPausedLocked = true;
+    lastUserPauseAt = Date.now();
+    clearArmPlay("user-pause:" + (reason || "pause"));
+    send({
+      type: "userPause",
+      reason: reason || "pause",
+      videoId: videoIdFromLocation(),
+    });
   }
 
   function maybeConfirmPlayback(snap, reason) {
@@ -2134,9 +2300,9 @@
     watchdogTimer = setInterval(tickOnce, 1000);
   }
 
-  function navigateWatch(nextId) {
+  function navigateWatch(nextId, startSeconds) {
     return ensurePageBridge().then(() =>
-      callPage("navigate", { videoId: nextId }, 10000),
+      callPage("navigate", { videoId: nextId, startSeconds: startSeconds || 0 }, 10000),
     ).then((result) => {
       send({
         type: "navOutcome",
@@ -2146,6 +2312,7 @@
         detail: result.detail || "",
         skipNav: !!result.skipNav,
         videoId: nextId,
+        startSeconds: Math.floor(Number(startSeconds) || 0),
         currentId: videoIdFromLocation(),
         strategy: NAV_METHOD,
         snapshot: result.snapshot || null,
@@ -2172,6 +2339,10 @@
     }
     if (message.type === "clearArmPlay") {
       clearArmPlay(message.reason || "native");
+      if (String(message.reason || "").indexOf("user") >= 0 || message.userPaused) {
+        userPausedLocked = true;
+        lastUserPauseAt = Date.now();
+      }
     }
     if (message.type === "armPlay") {
       const onWatch =
@@ -2179,6 +2350,7 @@
         location.pathname.indexOf("/watch") >= 0 ||
         /[?&]v=/.test(location.search);
       if (!onWatch) return;
+      if (userPausedLocked && !message.force) return;
       armPlay(message.expectedVideoId || "", message.windowMs || 12000);
     }
     if (message.type === "navigateWatch") {
@@ -2190,10 +2362,24 @@
       const nextUrl = message.url || "";
       const nextId = message.videoId || videoIdFromHref(nextUrl);
       if (!nextUrl && !nextId) return;
+      const startSeconds =
+        Number(message.startSeconds) ||
+        startSecondsFromHref(nextUrl) ||
+        0;
       endedSentFor = "";
       lastVideoId = nextId || "";
       armPlay(nextId, message.windowMs || 12000);
-      navigateWatch(nextId);
+      navigateWatch(nextId, startSeconds);
+    }
+    if (message.type === "seekTo") {
+      const result = seekVideoTo(message.seconds);
+      send({
+        type: "seekApplied",
+        ok: !!result.ok,
+        seconds: Number(message.seconds) || 0,
+        error: result.error || "",
+        videoId: videoIdFromLocation(),
+      });
     }
     if (message.type === "debugSeekNearEnd") {
       const video = videoEl();
@@ -2230,6 +2416,15 @@
       }
     }
     if (message.type === "play") {
+      if (userPausedLocked && !message.force) {
+        send({
+          type: "forcePlayApplied",
+          reason: "skipped-user-paused",
+          videoId: videoIdFromLocation(),
+          detail: message.reason || "",
+        });
+        return;
+      }
       if (message.expectedVideoId) {
         armPlay(message.expectedVideoId, Math.max(1000, armPlayUntil - Date.now()));
       } else if (armPlayExpected) {
@@ -2237,6 +2432,7 @@
       }
     }
     if (message.type === "pause") {
+      lockUserPause(message.reason || "native-pause");
       const video = videoEl();
       if (video) video.pause();
     }
@@ -2420,7 +2616,7 @@
     } catch (_) {}
     send({
       type: "openWatch",
-      url: "https://m.youtube.com/watch?v=" + id,
+      url: watchUrlForId(id, startSecondsFromHref(href)),
       videoId: id,
       title: title,
       scrollY: savedBrowseScrollY,

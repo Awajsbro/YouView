@@ -199,7 +199,52 @@ object UrlPolicy {
         return null
     }
 
-    fun watchUrl(videoId: String): String = "https://m.youtube.com/watch?v=$videoId"
+    fun watchUrl(videoId: String, startSeconds: Int? = null): String {
+        val base = "https://m.youtube.com/watch?v=$videoId"
+        val start = startSeconds?.takeIf { it > 0 } ?: return base
+        return "$base&t=${start}s"
+    }
+
+    /**
+     * Clean watch URL: keep video id + resume (`t` / `start`), drop Mix/radio
+     * playlist params that bury the player under YouTube sheets.
+     */
+    fun canonicalWatchUrl(raw: String?): String? {
+        val id = videoId(raw) ?: return null
+        return watchUrl(id, startSeconds(raw))
+    }
+
+    /**
+     * Seconds from `t=` / `start=` query params. Supports `123`, `123s`, and
+     * `1h2m3s` forms YouTube uses in share links.
+     */
+    fun startSeconds(raw: String?): Int? {
+        val uri = parse(raw ?: return null) ?: return null
+        val t = queryParam(uri, "t") ?: queryParam(uri, "start") ?: return null
+        return parseTimestampSeconds(t)
+    }
+
+    fun parseTimestampSeconds(raw: String): Int? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        value.toIntOrNull()?.takeIf { it >= 0 }?.let { return it }
+        if (value.endsWith("s", ignoreCase = true) && !value.contains('h', true) && !value.contains('m', true)) {
+            return value.dropLast(1).toIntOrNull()?.takeIf { it >= 0 }
+        }
+        var total = 0
+        var matched = false
+        val regex = Regex("(\\d+)(h|m|s)", RegexOption.IGNORE_CASE)
+        for (match in regex.findAll(value)) {
+            matched = true
+            val amount = match.groupValues[1].toIntOrNull() ?: continue
+            when (match.groupValues[2].lowercase(Locale.US)) {
+                "h" -> total += amount * 3600
+                "m" -> total += amount * 60
+                "s" -> total += amount
+            }
+        }
+        return if (matched && total >= 0) total else null
+    }
 
     /**
      * Public thumbnail CDN used by the queue list (no auth).
