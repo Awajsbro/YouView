@@ -25,6 +25,7 @@
     <string name="notification_playing">Oynatılıyor</string>
     <string name="action_play">Oynat</string>
     <string name="action_pause">Duraklat</string>
+    <string name="action_previous">Önceki</string>
     <string name="action_next">Sonraki</string>
     <string name="blocked_navigation">Gezinme YouTube ile sınırlı</string>
     <string name="signin_hint">Aboneliklerinizi görmek için Google ile oturum açın.</string>

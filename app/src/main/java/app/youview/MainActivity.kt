@@ -117,6 +117,11 @@ class MainActivity : AppCompatActivity() {
     /** Video id we intentionally opened; used to detect YouTube autoplay preemption. */
     private var expectedVideoId: String? = null
     private var currentTitle: String = ""
+    /** Channel / artist line for the system media card. */
+    private var currentArtist: String = ""
+    private var playbackPositionSec: Double = 0.0
+    private var playbackDurationSec: Double = 0.0
+    private var lastMediaNotifyElapsed = 0L
     private var browseCanGoBack = false
     private var playerCanGoBack = false
     private var geckoMedia: MediaSession? = null
@@ -164,7 +169,10 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { }
+    ) { granted ->
+        Log.i(TAG, "POST_NOTIFICATIONS granted=$granted")
+        if (granted && playerOpen) startPlaybackService(force = true)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -207,6 +215,7 @@ class MainActivity : AppCompatActivity() {
      * adb shell am broadcast -a app.youview.DEBUG_QUEUE -p io.github.awajsbro.youview.debug --es ids "id1,id2,id3"
      * adb shell am broadcast -a app.youview.DEBUG_OPEN_SETTINGS -p io.github.awajsbro.youview.debug
      * adb shell am broadcast -a app.youview.DEBUG_ENTER_FULLSCREEN -p io.github.awajsbro.youview.debug
+     * adb shell am broadcast -a app.youview.DEBUG_MEDIA_SESSION -p io.github.awajsbro.youview.debug
      * ```
      */
     private fun registerDebugHooksIfEnabled() {
@@ -255,6 +264,18 @@ class MainActivity : AppCompatActivity() {
                         if (!playerOpen || miniPlayer) return
                         enterFullscreen(requestYoutube = true, fromGecko = false)
                     }
+                    ACTION_DEBUG_MEDIA_SESSION -> {
+                        Log.i(
+                            TAG,
+                            "debugMediaSession playerOpen=$playerOpen playing=$playing " +
+                                "id=$currentVideoId title=${currentTitle.take(40)} " +
+                                "artist=${currentArtist.take(40)} " +
+                                "pos=${playbackPositionSec}s dur=${playbackDurationSec}s " +
+                                "queue=${queueStore.snapshot().size} " +
+                                "notifPerm=${notificationPermissionGranted()}",
+                        )
+                        if (playerOpen) startPlaybackService(force = true)
+                    }
                 }
             }
         }
@@ -264,6 +285,7 @@ class MainActivity : AppCompatActivity() {
             addAction(ACTION_DEBUG_QUEUE)
             addAction(ACTION_DEBUG_OPEN_SETTINGS)
             addAction(ACTION_DEBUG_ENTER_FULLSCREEN)
+            addAction(ACTION_DEBUG_MEDIA_SESSION)
         }
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, android.content.Context.RECEIVER_EXPORTED)
@@ -274,7 +296,8 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "test hooks enabled: $ACTION_DEBUG_SEEK_NEAR_END $ACTION_DEBUG_QUEUE " +
-                "$ACTION_DEBUG_OPEN_SETTINGS $ACTION_DEBUG_ENTER_FULLSCREEN nav=$STRATEGY_PLAINLINK",
+                "$ACTION_DEBUG_OPEN_SETTINGS $ACTION_DEBUG_ENTER_FULLSCREEN " +
+                "$ACTION_DEBUG_MEDIA_SESSION nav=$STRATEGY_PLAINLINK",
         )
     }
 
@@ -572,6 +595,7 @@ class MainActivity : AppCompatActivity() {
             override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
                 if (session == playerSession) {
                     geckoMedia = mediaSession
+                    Log.i(TAG, "gecko mediaSession activated")
                     // Prefer helper play after canplay; media session play is a backup.
                     if (!playing && !userPausedPlayback) {
                         try {
@@ -580,7 +604,47 @@ class MainActivity : AppCompatActivity() {
                         }
                         maybeForcePlay("mediaActivated")
                     }
+                    startPlaybackService()
                 }
+            }
+
+            override fun onMetadata(
+                session: GeckoSession,
+                mediaSession: MediaSession,
+                meta: MediaSession.Metadata,
+            ) {
+                if (session != playerSession) return
+                geckoMedia = mediaSession
+                val title = sanitizeTitle(meta.title)
+                val artist = meta.artist?.trim().orEmpty()
+                if (title.isNotBlank()) {
+                    applyKnownTitle(title)
+                }
+                if (artist.isNotBlank()) {
+                    currentArtist = artist
+                }
+                Log.i(
+                    TAG,
+                    "gecko mediaMetadata title=${title.take(40)} artist=${artist.take(40)}",
+                )
+                startPlaybackService()
+            }
+
+            override fun onPositionState(
+                session: GeckoSession,
+                mediaSession: MediaSession,
+                state: MediaSession.PositionState,
+            ) {
+                if (session != playerSession) return
+                geckoMedia = mediaSession
+                if (state.duration.isFinite() && state.duration > 0) {
+                    playbackDurationSec = state.duration
+                }
+                if (state.position.isFinite() && state.position >= 0) {
+                    playbackPositionSec = state.position
+                }
+                // Throttle notification churn; PlaybackState still estimates between ticks.
+                startPlaybackService(throttle = true)
             }
 
             override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
@@ -650,6 +714,7 @@ class MainActivity : AppCompatActivity() {
                 if (session != playerSession) return
                 if (userPausedPlayback) {
                     playing = false
+                    startPlaybackService()
                     return
                 }
                 if (forcePlayArmed) {
@@ -657,6 +722,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 playing = false
+                startPlaybackService()
             }
         }
         session.permissionDelegate = object : GeckoSession.PermissionDelegate {
@@ -1172,15 +1238,24 @@ class MainActivity : AppCompatActivity() {
                         playing = pagePlaying
                     }
                 }
+                val channel = json.optString("channel").trim()
+                if (channel.isNotBlank() && (id.isBlank() || id == currentVideoId || id == expectedVideoId)) {
+                    currentArtist = channel
+                }
                 updateMiniPlayButton()
                 rememberVideoDiag(json)
                 val currentTime = json.optDouble("currentTime", Double.NaN)
                 val duration = json.optDouble("duration", Double.NaN)
                 if (id.isNotBlank() && id == currentVideoId) {
                     if (currentTime.isFinite()) {
+                        playbackPositionSec = currentTime
                         positionStore.remember(id, currentTime, duration)
                     }
+                    if (duration.isFinite() && duration > 0) {
+                        playbackDurationSec = duration
+                    }
                     maybeApplyLocalResume(id, currentTime, duration)
+                    startPlaybackService(throttle = type == "videoState")
                 }
                 if (json.optBoolean("ended", false) && type == "videoState") {
                     if (id.isNotBlank() && (id == currentVideoId || id == expectedVideoId)) {
@@ -1430,6 +1505,11 @@ class MainActivity : AppCompatActivity() {
         userPausedPlayback = false
         playing = false
         resumeSeekAppliedForId = null
+        if (id != previousId) {
+            currentArtist = ""
+            playbackPositionSec = 0.0
+            playbackDurationSec = 0.0
+        }
         updateMiniPlayButton()
         // Keep resume timestamps (t=/start=); drop Mix/radio playlist params.
         val urlStart = UrlPolicy.startSeconds(url)
@@ -2087,6 +2167,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun playFromNotification() {
+        // Explicit user resume from the system media card / mini controls.
         userPausedPlayback = false
         disarmForcePlay("notificationPlay")
         playing = true
@@ -2097,9 +2178,10 @@ class MainActivity : AppCompatActivity() {
             JSONObject()
                 .put("type", "play")
                 .put("expectedVideoId", expectedVideoId ?: "")
-                .put("reason", "notification"),
+                .put("reason", "notification")
+                .put("force", true),
         )
-        startPlaybackService()
+        startPlaybackService(force = true)
     }
 
     fun pauseFromNotification() {
@@ -2115,14 +2197,71 @@ class MainActivity : AppCompatActivity() {
                 .put("reason", "notification")
                 .put("userPaused", true),
         )
-        startPlaybackService()
+        startPlaybackService(force = true)
     }
 
-    private fun startPlaybackService() {
+    fun seekFromNotification(seconds: Double) {
+        if (!playerOpen) return
+        val target = seconds.coerceAtLeast(0.0)
+        playbackPositionSec = target
+        Log.i(TAG, "seekFromNotification to=${target}s id=$currentVideoId")
+        try {
+            geckoMedia?.seekTo(target, true)
+        } catch (error: Exception) {
+            Log.w(TAG, "gecko seekTo failed: ${error.message}")
+        }
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "seekTo")
+                .put("seconds", target),
+        )
+        startPlaybackService(force = true)
+    }
+
+    /**
+     * Media-session previous: restart current video when mid-play. The queue
+     * does not keep history, so there is no prior item to restore.
+     */
+    fun seekOrPreviousFromNotification(positionMs: Long) {
+        if (!playerOpen) return
+        if (positionMs > 3_000L || playbackPositionSec > 3.0) {
+            seekFromNotification(0.0)
+            return
+        }
+        Log.i(TAG, "seekOrPrevious ignored (already near start) posMs=$positionMs")
+    }
+
+    private fun startPlaybackService(throttle: Boolean = false, force: Boolean = false) {
+        if (!playerOpen && !force) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (throttle && !force && now - lastMediaNotifyElapsed < 900L) return
+        lastMediaNotifyElapsed = now
+        maybeRequestNotificationPermissionForPlayback()
+        val hasNext = queueStore.snapshot().size > 1
         val intent = Intent(this, PlaybackService::class.java)
-            .putExtra(PlaybackService.EXTRA_TITLE, currentTitle.ifBlank { getString(R.string.notification_playing) })
+            .setAction(PlaybackService.ACTION_UPDATE)
+            .putExtra(
+                PlaybackService.EXTRA_TITLE,
+                currentTitle.ifBlank { getString(R.string.notification_playing) },
+            )
+            .putExtra(PlaybackService.EXTRA_ARTIST, currentArtist)
+            .putExtra(PlaybackService.EXTRA_VIDEO_ID, currentVideoId.orEmpty())
             .putExtra(PlaybackService.EXTRA_PLAYING, playing)
-        ContextCompat.startForegroundService(this, intent)
+            .putExtra(
+                PlaybackService.EXTRA_POSITION_MS,
+                (playbackPositionSec * 1000.0).toLong().coerceAtLeast(0L),
+            )
+            .putExtra(
+                PlaybackService.EXTRA_DURATION_MS,
+                (playbackDurationSec * 1000.0).toLong().coerceAtLeast(0L),
+            )
+            .putExtra(PlaybackService.EXTRA_HAS_NEXT, hasNext)
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (error: Exception) {
+            Log.e(TAG, "startPlaybackService failed: ${error.message}", error)
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -2615,12 +2754,31 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun notificationPermissionGranted(): Boolean {
+        if (Build.VERSION.SDK_INT < 33) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT < 33) return
+        if (notificationPermissionGranted()) {
+            Log.i(TAG, "notification permission already granted")
+            return
         }
+        Log.i(TAG, "requesting POST_NOTIFICATIONS")
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun maybeRequestNotificationPermissionForPlayback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (notificationPermissionGranted()) return
+        // Foreground media notifications are often exempt, but still ask once so
+        // the shade / lock-screen media card is not silently suppressed on OEMs.
+        Log.i(TAG, "POST_NOTIFICATIONS missing while starting playback — requesting")
+        requestNotificationPermission()
     }
 
     companion object {
@@ -2632,6 +2790,7 @@ class MainActivity : AppCompatActivity() {
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
         const val ACTION_DEBUG_OPEN_SETTINGS = "app.youview.DEBUG_OPEN_SETTINGS"
         const val ACTION_DEBUG_ENTER_FULLSCREEN = "app.youview.DEBUG_ENTER_FULLSCREEN"
+        const val ACTION_DEBUG_MEDIA_SESSION = "app.youview.DEBUG_MEDIA_SESSION"
 
         const val STRATEGY_PLAINLINK = "plainlink"
 

@@ -135,6 +135,27 @@
     return text;
   }
 
+  function currentChannel() {
+    const sels = [
+      "ytm-slim-owner-renderer a",
+      "ytm-channel-name-renderer a",
+      ".slim-owner-channel-name",
+      "ytm-video-owner-renderer a",
+      "#channel-name a",
+      "ytd-channel-name a",
+    ];
+    for (const sel of sels) {
+      try {
+        const node = document.querySelector(sel);
+        const text = ((node && (node.getAttribute("aria-label") || node.textContent)) || "")
+          .trim()
+          .replace(/\s+/g, " ");
+        if (text && !/^youtube$/i.test(text)) return text.slice(0, 120);
+      } catch (_) {}
+    }
+    return "";
+  }
+
   function videoEl() {
     return $(selectors && selectors.video) || document.querySelector("video");
   }
@@ -178,6 +199,7 @@
       type: extra && extra.type ? extra.type : "videoState",
       videoId: videoIdFromLocation(),
       title: currentTitle(),
+      channel: currentChannel(),
       url: location.href,
       playing: !!(video && !video.paused && !video.ended),
       ended: !!(video && video.ended),
