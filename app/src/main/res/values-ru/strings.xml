@@ -25,6 +25,7 @@
     <string name="notification_playing">Воспроизведение</string>
     <string name="action_play">Воспроизвести</string>
     <string name="action_pause">Пауза</string>
+    <string name="action_previous">Назад</string>
     <string name="action_next">Далее</string>
     <string name="blocked_navigation">Навигация ограничена YouTube</string>
     <string name="signin_hint">Войдите через Google, чтобы увидеть подписки.</string>

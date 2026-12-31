@@ -25,6 +25,7 @@
     <string name="notification_playing">Reproduciendo</string>
     <string name="action_play">Reproducir</string>
     <string name="action_pause">Pausa</string>
+    <string name="action_previous">Anterior</string>
     <string name="action_next">Siguiente</string>
     <string name="blocked_navigation">Navegación limitada a YouTube</string>
     <string name="signin_hint">Inicia sesión con Google para ver tus suscripciones.</string>

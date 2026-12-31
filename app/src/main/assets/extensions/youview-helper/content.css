@@ -147,6 +147,9 @@ html.hide-shorts-rails [data-hs="1"] {
 #ph-host {
   display: block;
 }
+/* Keep the host for probe/healthcheck, but never paint a grab bar and never
+   steal taps from YouTube's top player controls (autoplay / CC / settings).
+   Pull-to-mini still works via document touch listeners + native drag handle. */
 #ph-host {
   position: absolute;
   top: 0;
@@ -154,7 +157,9 @@ html.hide-shorts-rails [data-hs="1"] {
   right: 0;
   height: 28px;
   z-index: 2147483000;
-  pointer-events: auto;
+  pointer-events: none !important;
+  background: transparent !important;
+  opacity: 0 !important;
 }
 
 /* Chrome-only: hide our pull-handle / comment search in mini/pip/fullscreen.
@@ -167,4 +172,79 @@ html.mode-fs #cs-host,
 html.mode-pip #cs-host,
 html.mode-mini #cs-host {
   display: none !important;
+}
+
+/*
+ * Landscape expanded watch (after FS exit / setting off): YouTube often paints a
+ * ~422px player into a shorter viewport so the bottom is clipped. Cap the player
+ * shell only — never touch the <video> inline styles YouTube owns.
+ */
+html.mode-watch-landscape #player-container-id,
+html.mode-watch-landscape .player-container,
+html.mode-watch-landscape #movie_player,
+html.mode-watch-landscape .html5-video-player,
+html.mode-watch-landscape ytm-player {
+  max-height: calc(100dvh - 56px) !important;
+  max-height: calc(100vh - 56px) !important;
+}
+
+/* Immersive FS: drop landscape-watch caps; let YouTube size the video itself. */
+html.mode-fs #player-container-id,
+html.mode-fs .player-container,
+html.mode-fs #movie_player,
+html.mode-fs .html5-video-player {
+  max-height: none !important;
+}
+
+/*
+ * PiP: paint only the video into the GeckoView surface (MATCH_PARENT window).
+ * Fixed video fill — not native scale/translation on a portrait fitBase page.
+ * Keep the player shell fixed too so YT chrome cannot leave a white band.
+ */
+html.mode-pip,
+html.mode-pip body {
+  background: #000 !important;
+  overflow: hidden !important;
+}
+html.mode-pip ytm-mobile-topbar-renderer,
+html.mode-pip #header-bar,
+html.mode-pip #header,
+html.mode-pip ytm-pivot-bar-renderer,
+html.mode-pip ytm-browse,
+html.mode-pip ytm-single-column-watch-next-results-renderer,
+html.mode-pip ytm-item-section-renderer,
+html.mode-pip ytm-engagement-panel-section-list-renderer,
+html.mode-pip #related,
+html.mode-pip #comments,
+html.mode-pip #below,
+html.mode-pip .watch-below-the-player {
+  display: none !important;
+}
+html.mode-pip #player-container-id,
+html.mode-pip .player-container,
+html.mode-pip #movie_player,
+html.mode-pip .html5-video-player,
+html.mode-pip ytm-player {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  background: #000 !important;
+  z-index: 2147483000 !important;
+}
+html.mode-pip video,
+html.mode-pip video.html5-main-video {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  object-fit: contain !important;
+  background: #000 !important;
+  z-index: 2147483001 !important;
 }

@@ -25,6 +25,7 @@
     <string name="notification_playing">قيد التشغيل</string>
     <string name="action_play">تشغيل</string>
     <string name="action_pause">إيقاف مؤقت</string>
+    <string name="action_previous">السابق</string>
     <string name="action_next">التالي</string>
     <string name="blocked_navigation">التنقل مقتصر على YouTube</string>
     <string name="signin_hint">سجّل الدخول باستخدام Google لعرض اشتراكاتك.</string>

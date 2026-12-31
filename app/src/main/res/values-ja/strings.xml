@@ -25,6 +25,7 @@
     <string name="notification_playing">再生中</string>
     <string name="action_play">再生</string>
     <string name="action_pause">一時停止</string>
+    <string name="action_previous">前へ</string>
     <string name="action_next">次へ</string>
     <string name="blocked_navigation">YouTube 内のみ移動できます</string>
     <string name="signin_hint">登録チャンネルを表示するには Google でログインしてください。</string>

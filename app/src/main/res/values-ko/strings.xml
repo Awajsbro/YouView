@@ -25,6 +25,7 @@
     <string name="notification_playing">재생 중</string>
     <string name="action_play">재생</string>
     <string name="action_pause">일시중지</string>
+    <string name="action_previous">이전</string>
     <string name="action_next">다음</string>
     <string name="blocked_navigation">YouTube로만 이동할 수 있습니다</string>
     <string name="signin_hint">구독을 보려면 Google로 로그인하세요.</string>

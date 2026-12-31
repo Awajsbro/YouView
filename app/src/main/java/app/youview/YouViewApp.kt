@@ -67,11 +67,14 @@ class YouViewApp : Application() {
      */
     private fun writeGeckoAutoplayConfig(): File {
         val file = File(filesDir, "geckoview-config.yaml")
+        // full-screen-api.allow-trusted-requests-only=false lets the helper enter
+        // YouTube's real fullscreen without a tap (sensor landscape / queue advance).
         val yaml = """
             |prefs:
             |  media.autoplay.default: 0
             |  media.autoplay.blocking_policy: 0
             |  media.block-autoplay-until-in-foreground: false
+            |  full-screen-api.allow-trusted-requests-only: false
             |""".trimMargin()
         try {
             file.writeText(yaml)

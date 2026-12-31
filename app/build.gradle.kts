@@ -28,7 +28,7 @@ android {
         versionName = appVersionName
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${updateManifestUrl.replace("\"", "\\\"")}\"")
         // Test APKs only (names like 1.0.0-pr6 / *-test*). Production VERSION_NAME
-        // from scripts/ci-release-version.sh is plain semver (e.g. 1.0.0) and must
+        // from scripts/ci-release-version.sh is 1.0.<versionCode> and must
         // never enable DEBUG_SEEK_NEAR_END / DEBUG_QUEUE.
         val enableTestHooks =
             appVersionName.contains("-pr", ignoreCase = true) ||

@@ -25,6 +25,7 @@
     <string name="notification_playing">चल रहा है</string>
     <string name="action_play">चलाएँ</string>
     <string name="action_pause">रोकें</string>
+    <string name="action_previous">पिछला</string>
     <string name="action_next">अगला</string>
     <string name="blocked_navigation">नेविगेशन केवल YouTube तक सीमित</string>
     <string name="signin_hint">अपनी सदस्यताएँ देखने के लिए Google से साइन इन करें।</string>

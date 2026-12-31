@@ -25,6 +25,7 @@
     <string name="notification_playing">Sedang diputar</string>
     <string name="action_play">Putar</string>
     <string name="action_pause">Jeda</string>
+    <string name="action_previous">Sebelumnya</string>
     <string name="action_next">Berikutnya</string>
     <string name="blocked_navigation">Navigasi terbatas ke YouTube</string>
     <string name="signin_hint">Masuk dengan Google untuk melihat subscription Anda.</string>

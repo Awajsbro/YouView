@@ -25,6 +25,7 @@
     <string name="notification_playing">Wird wiedergegeben</string>
     <string name="action_play">Wiedergeben</string>
     <string name="action_pause">Pause</string>
+    <string name="action_previous">Zurück</string>
     <string name="action_next">Weiter</string>
     <string name="blocked_navigation">Navigation auf YouTube beschränkt</string>
     <string name="signin_hint">Melde dich mit Google an, um deine Abos zu sehen.</string>

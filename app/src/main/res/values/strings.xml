@@ -25,6 +25,7 @@
     <string name="notification_playing">Playing</string>
     <string name="action_play">Play</string>
     <string name="action_pause">Pause</string>
+    <string name="action_previous">Previous</string>
     <string name="action_next">Next</string>
     <string name="blocked_navigation">Navigation limited to YouTube</string>
     <string name="signin_hint">Sign in with Google to see your subscriptions.</string>

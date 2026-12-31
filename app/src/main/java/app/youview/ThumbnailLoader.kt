@@ -38,6 +38,39 @@ object ThumbnailLoader {
         diskDir = dir
     }
 
+    /** Memory/disk hit only — used for notification artwork without a wait. */
+    fun cachedBitmap(videoId: String): Bitmap? {
+        if (videoId.isBlank()) return null
+        val url = UrlPolicy.thumbnailUrl(videoId)
+        memory.get(url)?.let { return it }
+        return readDisk(url)?.also { memory.put(url, it) }
+    }
+
+    /** Async load for media-notification artwork (hq when possible). */
+    fun loadBitmap(videoId: String, onResult: (Bitmap?) -> Unit) {
+        if (videoId.isBlank()) {
+            main.post { onResult(null) }
+            return
+        }
+        cachedBitmap(videoId)?.let { cached ->
+            main.post { onResult(cached) }
+            return
+        }
+        val url = UrlPolicy.thumbnailUrl(videoId)
+        executor.execute {
+            val started = System.nanoTime()
+            val bitmap = loadBitmap(url, videoId, started, "mediaArt")
+                ?: loadBitmap(
+                    url.replace("/mqdefault.jpg", "/hqdefault.jpg"),
+                    videoId,
+                    started,
+                    "mediaArtHq",
+                )
+            if (bitmap != null) memory.put(url, bitmap)
+            main.post { onResult(bitmap) }
+        }
+    }
+
     /** Warm cache as soon as a video enters the queue. */
     fun prefetch(videoIds: Collection<String>) {
         videoIds.forEach { id ->

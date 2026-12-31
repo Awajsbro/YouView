@@ -50,7 +50,7 @@ Le script refuse de produire un APK release sans ces variables. L’empreinte SH
 
 L’APK signé est produit dans `app/build/outputs/apk/arm64/release/app-arm64-release.apk`.
 
-En local, `version.properties` fournit `VERSION_CODE`. En CI, le workflow de release calcule un `versionCode` croissant à partir de l’historique git, donc un commit de correctif n’exige pas de bump manuel. `./scripts/bump-version.sh` reste disponible pour un build local.
+En local, `version.properties` fournit `VERSION_CODE`. En CI, le workflow de release calcule un `versionCode` croissant à partir de l’historique git et fixe `versionName` à `1.0.<versionCode>` (visible dans Paramètres → À propos), donc un commit de correctif n’exige pas de bump manuel. `./scripts/bump-version.sh` reste disponible pour un build local.
 
 ## Construire un APK de test (émulateur / hooks)
 

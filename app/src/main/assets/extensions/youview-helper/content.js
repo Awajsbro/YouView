@@ -34,6 +34,19 @@
   let armPlayUntil = 0;
   let lastArmLogKey = "";
   let lastArmLogAt = 0;
+  /** When true, watchdog / playVideo must not resume after a user pause. */
+  let userPausedLocked = false;
+  let lastUserPauseAt = 0;
+  let lastForcePlayAt = 0;
+  /** Last real touch/click on the player or its controls (ms). */
+  let lastTrustedInputAt = 0;
+  /** Remaining YouTube-FS enter attempts for the current native generation. */
+  let fullscreenEnterBudget = 0;
+  /** Ignore transient pauses right after cold-load confirmation. */
+  let ignoreUserPauseUntil = 0;
+  /** Throttle media-session position/channel ticks from timeupdate. */
+  let lastPlaybackTickAt = 0;
+  let lastReportedChannel = "";
   /** Same-document queue advance uses plainlink only (native loadUri fallback). */
   const NAV_METHOD = "plainlink";
   let watchdogTimer = null;
@@ -131,6 +144,40 @@
     return text;
   }
 
+  function currentChannel() {
+    // Player API author is available before the owner link paints in the DOM.
+    try {
+      const { data } = playerState();
+      const author = String(
+        (data && (data.author || data.ownerChannelName || data.channelTitle)) || "",
+      )
+        .trim()
+        .replace(/\s+/g, " ");
+      if (author && !/^youtube$/i.test(author)) return author.slice(0, 120);
+    } catch (_) {}
+    const sels = [
+      "ytm-slim-owner-renderer a",
+      "ytm-slim-owner-renderer .yt-core-attributed-string",
+      "ytm-channel-name-renderer a",
+      ".slim-owner-channel-name",
+      "ytm-video-owner-renderer a",
+      "#channel-name a",
+      "ytd-channel-name a",
+      "a[href*='/@']",
+      "a[href*='/channel/']",
+    ];
+    for (const sel of sels) {
+      try {
+        const node = document.querySelector(sel);
+        const text = ((node && (node.getAttribute("aria-label") || node.textContent)) || "")
+          .trim()
+          .replace(/\s+/g, " ");
+        if (text && !/^youtube$/i.test(text) && text.length < 80) return text.slice(0, 120);
+      } catch (_) {}
+    }
+    return "";
+  }
+
   function videoEl() {
     return $(selectors && selectors.video) || document.querySelector("video");
   }
@@ -170,16 +217,43 @@
   function reportState(extra) {
     const video = videoEl();
     const diag = videoDiag(video);
+    const channel = currentChannel();
+    if (channel) lastReportedChannel = channel;
     send({
       type: extra && extra.type ? extra.type : "videoState",
       videoId: videoIdFromLocation(),
       title: currentTitle(),
+      channel: channel || lastReportedChannel,
       url: location.href,
       playing: !!(video && !video.paused && !video.ended),
       ended: !!(video && video.ended),
       currentTime: video ? video.currentTime : 0,
       duration: video ? video.duration : 0,
       diag,
+    });
+  }
+
+  /** ~1 Hz while playing so native media session position/channel stay fresh. */
+  function maybeReportPlaybackTick(video) {
+    const now = Date.now();
+    if (now - lastPlaybackTickAt < 1000) return;
+    lastPlaybackTickAt = now;
+    const channel = currentChannel();
+    if (channel && channel !== lastReportedChannel) {
+      lastReportedChannel = channel;
+    }
+    send({
+      type: "videoState",
+      videoId: videoIdFromLocation(),
+      title: currentTitle(),
+      channel: channel || lastReportedChannel,
+      url: location.href,
+      playing: !!(video && !video.paused && !video.ended),
+      ended: !!(video && video.ended),
+      currentTime: video ? video.currentTime : 0,
+      duration: video ? video.duration : 0,
+      tick: true,
+      diag: videoDiag(video),
     });
   }
 
@@ -255,6 +329,36 @@
     return null;
   }
 
+  function startSecondsFromHref(href) {
+    if (!href) return 0;
+    try {
+      const url = new URL(href, location.href);
+      const raw = url.searchParams.get("t") || url.searchParams.get("start") || "";
+      if (!raw) return 0;
+      if (/^\d+$/.test(raw)) return parseInt(raw, 10) || 0;
+      if (/^\d+s$/i.test(raw)) return parseInt(raw, 10) || 0;
+      let total = 0;
+      const re = /(\d+)(h|m|s)/gi;
+      let match;
+      while ((match = re.exec(raw))) {
+        const n = parseInt(match[1], 10) || 0;
+        if (match[2].toLowerCase() === "h") total += n * 3600;
+        else if (match[2].toLowerCase() === "m") total += n * 60;
+        else total += n;
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function watchUrlForId(id, startSeconds) {
+    let url = "https://m.youtube.com/watch?v=" + id;
+    const start = Math.floor(Number(startSeconds) || 0);
+    if (start > 0) url += "&t=" + start + "s";
+    return url;
+  }
+
   function videoInfoFromCard(card) {
     if (!card) return null;
     const link = card.querySelector("a[href*='/watch'], a[href*='/shorts/']");
@@ -268,7 +372,7 @@
     return {
       videoId: id,
       title,
-      url: "https://m.youtube.com/watch?v=" + id,
+      url: watchUrlForId(id, startSecondsFromHref(href)),
     };
   }
 
@@ -287,12 +391,30 @@
     send({ type: "collapse" });
   }
 
+  function markTrustedInput(reason) {
+    lastTrustedInputAt = Date.now();
+    send({
+      type: "userInput",
+      reason: reason || "touch",
+      videoId: videoIdFromLocation(),
+    });
+  }
+
+  function recentTrustedInput(windowMs) {
+    const window = windowMs || 1000;
+    return lastTrustedInputAt > 0 && Date.now() - lastTrustedInputAt < window;
+  }
+
   function onTouchStart(event) {
     const touch = event.touches && event.touches[0];
     if (!touch) return;
 
     clearTimeout(longPressTimer);
     longPressTimer = null;
+
+    if (inPlayerArea(event.target) || videoIdFromLocation()) {
+      markTrustedInput("touch");
+    }
 
     const card = cardFromNode(event.target);
     if (card && !inPlayerArea(event.target) && !videoIdFromLocation()) {
@@ -312,11 +434,13 @@
       location.pathname.indexOf("/watch") >= 0 ||
       uiMode === "expanded" ||
       uiMode === "fullscreen";
+    // Never arm pull-to-mini while immersive FS — Back/exit must not collapse.
     pullArmed =
       inPlayerArea(event.target) &&
       onWatchPage &&
       uiMode !== "mini" &&
-      uiMode !== "pip";
+      uiMode !== "pip" &&
+      uiMode !== "fullscreen";
     pullMoved = false;
     pullStartY = touch.clientY;
     pullStartX = touch.clientX;
@@ -362,6 +486,9 @@
   document.addEventListener("touchcancel", onTouchEnd, { passive: true, capture: true });
 
   document.addEventListener("click", (event) => {
+    if (inPlayerArea(event.target) || videoIdFromLocation()) {
+      markTrustedInput("click");
+    }
     const btn = event.target && event.target.closest && event.target.closest(
       (selectors && selectors.menuButton) || "button[aria-label*=\"Menu\"], button[aria-label*=\"Autres\"]",
     );
@@ -885,10 +1012,24 @@
           if (name === "seeked") {
             maybeEmitNearEnd(video, SEEK_END_SECONDS);
             maybeAdvanceFromUpNext();
+            // Deliberate scrub back to the start must clear local resume backup.
+            try {
+              const t = video.currentTime;
+              if (isFinite(t) && t < 3) {
+                send({
+                  type: "clearLocalResume",
+                  videoId: id,
+                  currentTime: t,
+                  reason: "seek-near-start",
+                });
+              }
+            } catch (_) {}
           }
           if (name === "timeupdate") {
             maybeEmitNearEnd(video);
             maybeAdvanceFromUpNext();
+            // Throttled position/channel ticks so the media session stays accurate.
+            maybeReportPlaybackTick(video);
           }
           if (name === "canplay" || name === "loadeddata" || name === "loadedmetadata") {
             if (armPlayExpected) {
@@ -901,12 +1042,77 @@
             // Paused at/near the end is another path YouTube uses instead of ended.
             maybeEmitNearEnd(video, SEEK_END_SECONDS);
             maybeAdvanceFromUpNext();
+            // Treat in-player pause as user intent once media has actually started.
+            // A real touch/click within ~1s always sticks (even during force-play grace).
+            // Otherwise skip cold load / queue advance / near-end churn.
+            const hadProgress = isFinite(video.currentTime) && video.currentTime > 0.4;
+            const inGrace = Date.now() < ignoreUserPauseUntil;
+            const duration = video.duration;
+            const nearEnd =
+              isFinite(duration) &&
+              duration > 5 &&
+              isFinite(video.currentTime) &&
+              video.currentTime >= duration - SEEK_END_SECONDS;
+            const endedOrEnding = !!video.ended || nearEnd;
+            const advanceArmed =
+              !!armPlayExpected && id && armPlayExpected !== id;
+            const userTouched = recentTrustedInput(1000);
+            if (hadProgress && !document.hidden && !endedOrEnding && userTouched) {
+              lockUserPause("user-touch-pause");
+            } else if (
+              hadProgress &&
+              !document.hidden &&
+              !armPlayExpected &&
+              !inGrace &&
+              !endedOrEnding &&
+              !advanceArmed
+            ) {
+              lockUserPause("video-pause");
+            } else if (
+              lastForcePlayAt > 0 &&
+              Date.now() - lastForcePlayAt < 1500 &&
+              hadProgress &&
+              !endedOrEnding &&
+              !userTouched
+            ) {
+              send({
+                type: "pauseUndone",
+                videoId: id,
+                detail: "pause-soon-after-forcePlay",
+                msSinceForcePlay: Date.now() - lastForcePlayAt,
+              });
+            }
             send({
               type: "pauseDiag",
               videoId: id,
               uiMode,
+              userPaused: userPausedLocked,
               diag: videoDiag(video),
             });
+          }
+          if (name === "play") {
+            if (userPausedLocked) {
+              // Only fight resumes that our own force-play just triggered.
+              if (
+                lastForcePlayAt >= lastUserPauseAt &&
+                Date.now() - lastForcePlayAt < 1200
+              ) {
+                send({
+                  type: "pauseUndone",
+                  videoId: id,
+                  detail: "forcePlay-after-user-pause",
+                  msSincePause: Date.now() - lastUserPauseAt,
+                });
+                try { video.pause(); } catch (_) {}
+                return;
+              }
+              userPausedLocked = false;
+              send({
+                type: "userPlay",
+                reason: "video-play",
+                videoId: id,
+              });
+            }
           }
           if (name !== "timeupdate") reportState();
         });
@@ -936,27 +1142,16 @@
       pullHandleHost.setAttribute("aria-label", t("reduce_player"));
       pullHandleShadow = pullHandleHost.attachShadow({ mode: "closed" });
       const style = document.createElement("style");
+      // No visible grip/gradient. pointer-events:none so YT top controls stay
+      // tappable; collapse still comes from video pull-down + native handle.
       style.textContent =
-        ":host{display:flex;align-items:center;justify-content:center;height:28px;" +
-        "background:linear-gradient(to bottom,rgba(0,0,0,0.45),transparent);}" +
-        ".grip{width:42px;height:4px;border-radius:2px;background:rgba(255,255,255,0.7);}";
+        ":host{display:block;height:28px;background:transparent;opacity:0;" +
+        "pointer-events:none;}" +
+        ".grip{display:none;}";
       const grip = document.createElement("div");
       grip.className = "grip";
       pullHandleShadow.appendChild(style);
       pullHandleShadow.appendChild(grip);
-      pullHandleHost.addEventListener("touchstart", (event) => {
-        const touch = event.touches && event.touches[0];
-        if (!touch) return;
-        pullArmed = true;
-        pullMoved = false;
-        pullStartY = touch.clientY;
-        pullStartX = touch.clientX;
-      }, { passive: true });
-      pullHandleHost.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        emitCollapse();
-      });
     }
     const host = player.style ? player : player.parentElement;
     if (!host) return;
@@ -1653,10 +1848,71 @@
     send({ type: "accountAvatar", url: url, signedIn: signedIn });
   }
 
+  function findFullscreenEnterButton() {
+    const sel = (selectors && selectors.fullscreenButton) || "";
+    const candidates = [];
+    try {
+      if (sel) {
+        document.querySelectorAll(sel).forEach((n) => candidates.push(n));
+      }
+    } catch (_) {}
+    try {
+      document.querySelectorAll(
+        ".fullscreen-icon, button.fullscreen-icon, ytm-custom-control button, " +
+          "ytm-player-control-button, .player-controls-bottom button, " +
+          ".ytm-player-control-button",
+      ).forEach((n) => candidates.push(n));
+    } catch (_) {}
+    for (let i = 0; i < candidates.length; i++) {
+      const btn = candidates[i];
+      if (!btn || !isVisibleRect(btn)) continue;
+      const label = String(
+        btn.getAttribute("aria-label") ||
+          btn.getAttribute("title") ||
+          btn.getAttribute("aria-keyshortcuts") ||
+          btn.className ||
+          "",
+      ).toLowerCase();
+      if (
+        label.indexOf("exit") >= 0 ||
+        label.indexOf("quitter") >= 0 ||
+        label.indexOf("minimize") >= 0
+      ) {
+        continue;
+      }
+      if (
+        label.indexOf("full") >= 0 ||
+        label.indexOf("plein") >= 0 ||
+        (btn.classList && (
+          btn.classList.contains("fullscreen-icon") ||
+          btn.classList.contains("ytp-fullscreen-button") ||
+          btn.classList.contains("ytp-fullerscreen-button")
+        ))
+      ) {
+        return btn;
+      }
+    }
+    return firstMatch(selectors && selectors.fullscreenButton);
+  }
+
+  function isVisibleRect(node) {
+    try {
+      const r = node.getBoundingClientRect();
+      return !!(r && r.width >= 2 && r.height >= 2);
+    } catch (_) {
+      return false;
+    }
+  }
+
   function clickFullscreenButton() {
-    const btn = firstMatch(selectors && selectors.fullscreenButton);
+    const btn = findFullscreenEnterButton();
     if (!btn) return false;
     try {
+      const raw = unwrap(btn);
+      if (raw && typeof raw.click === "function") {
+        raw.click();
+        return true;
+      }
       btn.click();
       return true;
     } catch (_) {
@@ -1664,37 +1920,672 @@
     }
   }
 
-  function isYoutubeFullscreen() {
-    if (document.fullscreenElement) return true;
-    const player = firstMatch(selectors && selectors.player);
-    if (!player) return false;
+  function playerRootEl() {
+    return (
+      firstMatch(selectors && selectors.player) ||
+      document.querySelector("#movie_player") ||
+      document.querySelector(".html5-video-player") ||
+      document.querySelector("ytm-player") ||
+      null
+    );
+  }
+
+  function playerContainerEl() {
+    return (
+      document.getElementById("player-container-id") ||
+      document.querySelector("#player-container-id") ||
+      document.querySelector(".player-container#player-container-id") ||
+      document.querySelector("#player-container-id, ytm-player .player-container, #player .player-container") ||
+      null
+    );
+  }
+
+  function fullscreenElementId() {
     try {
-      if (player.classList && (
-        player.classList.contains("ytp-fullscreen") ||
-        player.classList.contains("ytp-fullscreen-window")
-      )) return true;
+      const el = document.fullscreenElement;
+      if (!el) return "";
+      return String(el.id || el.className || el.tagName || "");
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function exitFullscreenIconVisible() {
+    try {
+      const exitBtn = document.querySelector(
+        ".ytp-fullscreen-button[title*='Exit'], " +
+          ".ytp-fullscreen-button[aria-label*='Exit'], " +
+          ".ytp-fullscreen-button[aria-label*='Quitter'], " +
+          ".ytp-fullscreen-button[title*='Quitter'], " +
+          "button[aria-label*='Exit full'], " +
+          "button[aria-label*='Quitter le plein'], " +
+          "button[aria-label*='Exit Full'], " +
+          ".fullscreen-icon[aria-label*='Exit'], " +
+          ".fullscreen-icon[aria-label*='Quitter']",
+      );
+      return !!(exitBtn && isVisibleRect(exitBtn));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * Real m.youtube.com fullscreen: fsEl=player-container-id, or exit icon with
+   * an active DOM fullscreen element. Never trust bare #movie_player.
+   */
+  function isYoutubeFullscreen() {
+    const id = fullscreenElementId();
+    if (id === "player-container-id" || id.indexOf("player-container") >= 0) {
+      return true;
+    }
+    try {
+      if (document.fullscreenElement && exitFullscreenIconVisible()) return true;
     } catch (_) {}
     return false;
   }
 
-  function requestPlayerFullscreen() {
-    if (isYoutubeFullscreen()) return true;
+  function videoRectInfo(el) {
+    if (!el) return null;
+    try {
+      const r = el.getBoundingClientRect();
+      return {
+        left: Math.round(r.left),
+        top: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * Self-check: video must be non-zero and geometrically inside both the player
+   * and the viewport (top:-414 must fail). PiP compares against the live
+   * GeckoView/window size after MATCH_PARENT — not a leftover landscape FS page.
+   * Optional surfaceW/H from native: fail if CSS viewport is still the old FS size.
+   */
+  function visualViewportSize() {
+    try {
+      if (window.visualViewport) {
+        return {
+          w: Math.round(window.visualViewport.width || 0),
+          h: Math.round(window.visualViewport.height || 0),
+        };
+      }
+    } catch (_) {}
+    return { w: 0, h: 0 };
+  }
+
+  function runVideoSizeCheck(reason, surfaceW, surfaceH) {
+    const player = playerRootEl();
     const video = videoEl();
-    const player = firstMatch(selectors && selectors.player);
-    const targets = [player, video].filter(Boolean);
-    for (const target of targets) {
-      const req = target.requestFullscreen || target.webkitRequestFullscreen || target.mozRequestFullScreen;
-      if (!req) continue;
+    const playerRect = videoRectInfo(player);
+    const videoRect = videoRectInfo(video);
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    const vv = visualViewportSize();
+    const surfW = Number(surfaceW) || 0;
+    const surfH = Number(surfaceH) || 0;
+    let ok = false;
+    let detail = "missing-el";
+    if (videoRect && playerRect) {
+      const vBottom = videoRect.top + videoRect.height;
+      const vRight = videoRect.left + videoRect.width;
+      const pBottom = playerRect.top + playerRect.height;
+      const pRight = playerRect.left + playerRect.width;
+      if (videoRect.height < 2 || videoRect.width < 2) {
+        detail = "video-zero";
+      } else if (uiMode === "pip" && surfW >= 40 && vw > surfW * 1.35) {
+        // Page still laid out for landscape FS (e.g. 2400) while PiP is ~229.
+        detail = "pip-stale-viewport";
+      } else if (
+        videoRect.top < playerRect.top - 8 ||
+        videoRect.left < playerRect.left - 8 ||
+        vBottom > pBottom + 8 ||
+        vRight > pRight + 8
+      ) {
+        detail = "outside-player";
+      } else if (
+        videoRect.top < -8 ||
+        videoRect.left < -8 ||
+        vBottom > vh + 8 ||
+        vRight > vw + 8
+      ) {
+        detail = "outside-viewport";
+      } else if (uiMode === "pip") {
+        // Fixed inset video must own the PiP window (reject left:92 FS leftovers).
+        if (videoRect.left > 16 || videoRect.top > 16) {
+          detail = "pip-offset";
+        } else if (vw >= 40 && vh >= 40) {
+          const fillW = videoRect.width / vw;
+          const fillH = videoRect.height / vh;
+          if (fillW < 0.92 && fillH < 0.92) {
+            detail = "undersized";
+          } else if (Math.max(fillW, fillH) < 0.92) {
+            detail = "undersized";
+          } else {
+            ok = true;
+            detail = "fit";
+          }
+        } else {
+          ok = true;
+          detail = "fit";
+        }
+      } else if (
+        playerRect.width >= 80 &&
+        videoRect.width < playerRect.width * 0.85 &&
+        videoRect.height < playerRect.height * 0.85
+      ) {
+        // Letterbox/pillarbox fills one axis; reject only when neither does.
+        detail = "undersized";
+      } else if (
+        vw >= 80 &&
+        uiMode !== "mini" &&
+        playerRect.left > 24 &&
+        playerRect.width < vw * 0.92
+      ) {
+        // Shifted player shell after PiP (e.g. 362×204 at left 52 in a 414 viewport),
+        // not letterboxing inside a full-width player.
+        detail = "undersized-viewport";
+      } else {
+        ok = true;
+        detail = "fit";
+      }
+    }
+    send({
+      type: "videoSizeCheck",
+      reason: reason || "",
+      ok: !!ok,
+      detail: detail,
+      playerRect: playerRect,
+      videoRect: videoRect,
+      innerWidth: vw,
+      innerHeight: vh,
+      visualViewportW: vv.w,
+      visualViewportH: vv.h,
+      devicePixelRatio: Number(window.devicePixelRatio) || 1,
+      surfaceWidth: surfW || 0,
+      surfaceHeight: surfH || 0,
+      uiMode: uiMode,
+    });
+    return ok;
+  }
+
+  function dumpPlayerLayoutState(reason) {
+    const player = playerRootEl();
+    const container = playerContainerEl();
+    const video = videoEl();
+    const vv = visualViewportSize();
+    const root = document.documentElement;
+    send({
+      type: "playerLayoutDump",
+      reason: reason || "",
+      innerWidth: window.innerWidth || 0,
+      innerHeight: window.innerHeight || 0,
+      visualViewportW: vv.w,
+      visualViewportH: vv.h,
+      devicePixelRatio: Number(window.devicePixelRatio) || 1,
+      playerRect: videoRectInfo(player),
+      videoRect: videoRectInfo(video),
+      containerRect: videoRectInfo(container),
+      playerClasses: player ? String(player.className || "").slice(0, 200) : "",
+      htmlClass: root ? String(root.className || "").slice(0, 200) : "",
+      containerStyle: container ? String(container.getAttribute("style") || "").slice(0, 200) : "",
+      videoStyle: video ? String(video.getAttribute("style") || "").slice(0, 200) : "",
+      uiMode: uiMode,
+    });
+  }
+
+  /**
+   * After a failed portrait repair: ask YT to resize to the container, or soft-
+   * reload the watch URL at the current time (keep pause + queue on the native side).
+   */
+  function recoverPlayerLayout(reason) {
+    if (uiMode === "pip") {
+      send({
+        type: "layoutRecover",
+        method: "skip-pip",
+        reason: reason || "",
+        detail: "no-seek-in-pip",
+      });
+      return;
+    }
+    dumpPlayerLayoutState("before-recover:" + (reason || ""));
+    const container = playerContainerEl() || playerRootEl();
+    const rect = container ? container.getBoundingClientRect() : null;
+    const w = Math.max(2, Math.round((rect && rect.width) || window.innerWidth || 0));
+    const h = Math.max(2, Math.round((rect && rect.height) || w * 9 / 16));
+    const player = moviePlayerEl();
+    try {
+      if (player && typeof player.setSize === "function") {
+        player.setSize(w, h);
+        resetPageLayout(reason || "setSize", true);
+        send({
+          type: "layoutRecover",
+          method: "setSize",
+          reason: reason || "",
+          detail: w + "x" + h,
+        });
+        setTimeout(() => runVideoSizeCheck("recover-setSize"), 200);
+        return;
+      }
+    } catch (e) {
+      send({
+        type: "layoutRecover",
+        method: "setSize-error",
+        reason: reason || "",
+        detail: String((e && e.message) || e || ""),
+      });
+    }
+    // Last resort: soft reload at current time without losing the queue (native).
+    try {
+      const id = videoIdFromLocation();
+      if (!id) {
+        send({
+          type: "layoutRecover",
+          method: "softReload-skip",
+          reason: reason || "",
+          detail: "no-id",
+        });
+        return;
+      }
+      const video = videoEl();
+      let t = 0;
+      let paused = false;
       try {
-        const result = req.call(target);
-        if (result && typeof result.catch === "function") result.catch(() => {});
-        return true;
+        if (video) {
+          t = Math.max(0, Math.floor(video.currentTime || 0));
+          paused = !!video.paused;
+        }
+      } catch (_) {}
+      const url =
+        "https://m.youtube.com/watch?v=" +
+        encodeURIComponent(id) +
+        (t > 0 ? "&t=" + t + "s" : "");
+      send({
+        type: "layoutRecover",
+        method: "softReload",
+        reason: reason || "",
+        detail: url,
+        t: t,
+        paused: paused,
+      });
+      if (paused) userPausedLocked = true;
+      else {
+        userPausedLocked = false;
+        armPlay(id, 15000);
+      }
+      location.replace(url);
+    } catch (e) {
+      send({
+        type: "layoutRecover",
+        method: "softReload-error",
+        reason: reason || "",
+        detail: String((e && e.message) || e || ""),
+      });
+    }
+  }
+
+  /**
+   * Clear horizontal scroll / leftover transforms that leave the watch page
+   * shifted after landscape FS → portrait (e.g. player left 52 in a 414 viewport).
+   * With forceRelayout, also fire orientationchange + briefly toggle the landscape
+   * watch class so YT recomputes player geometry without a reload.
+   */
+  function resetPageLayout(reason, forceRelayout) {
+    try {
+      const y = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+      window.scrollTo(0, y);
+      if (document.documentElement) document.documentElement.scrollLeft = 0;
+      if (document.body) document.body.scrollLeft = 0;
+      const root = document.documentElement;
+      if (root && root.style) {
+        if (root.style.transform) root.style.transform = "";
+        if (root.style.left) root.style.left = "";
+      }
+      const player = playerRootEl();
+      if (player && player.style) {
+        if (player.style.transform) player.style.transform = "";
+        if (player.style.left) player.style.left = "";
+      }
+      const video = videoEl();
+      if (video && video.style && video.style.transform) {
+        video.style.transform = "";
+      }
+    } catch (_) {}
+    if (forceRelayout) {
+      try {
+        window.dispatchEvent(new Event("orientationchange"));
+      } catch (_) {}
+      try {
+        const root = document.documentElement;
+        if (root) {
+          const had = root.classList.contains("mode-watch-landscape");
+          if (had) root.classList.remove("mode-watch-landscape");
+          else root.classList.add("mode-watch-landscape");
+          // Force a style flush, then restore the correct class for this viewport.
+          void root.offsetWidth;
+          applyLandscapeWatchFit();
+        }
       } catch (_) {}
     }
-    return clickFullscreenButton();
+    dispatchPlayerResize(reason || "resetPageLayout");
+  }
+
+  /** After real FS only: ask the page to reflow — never strip YT inline styles. */
+  function dispatchPlayerResize(reason) {
+    try {
+      window.dispatchEvent(new Event("resize"));
+    } catch (_) {}
+    try {
+      if (window.visualViewport) {
+        window.dispatchEvent(new Event("scroll"));
+      }
+    } catch (_) {}
+    if (reason) {
+      send({
+        type: "strategyLog",
+        strategy: "ytResize",
+        step: reason || "",
+        detail: "",
+      });
+    }
+    setTimeout(() => runVideoSizeCheck(reason || "resize"), 120);
+  }
+
+  function applyLandscapeWatchFit() {
+    const landscape = window.innerWidth > window.innerHeight;
+    const onWatch = !!videoIdFromLocation();
+    const root = document.documentElement;
+    if (!root) return;
+    if (landscape && onWatch && uiMode !== "fullscreen" && uiMode !== "mini" && uiMode !== "pip") {
+      root.classList.add("mode-watch-landscape");
+    } else {
+      root.classList.remove("mode-watch-landscape");
+    }
+  }
+
+  /** Drop the false-positive movie_player DOM FS from player.toggleFullscreen. */
+  function exitBarePlayerApiFullscreen() {
+    try {
+      const el = document.fullscreenElement;
+      if (!el) return false;
+      const id = String(el.id || "");
+      const isBare =
+        id === "movie_player" ||
+        (el.classList && el.classList.contains("html5-video-player"));
+      if (!isBare) return false;
+      if (document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function dumpFullscreenState(reason) {
+    const player = playerRootEl();
+    const video = videoEl();
+    let playerRect = null;
+    let videoRect = null;
+    let classes = "";
+    let apiFs = null;
+    let fsEl = "";
+    try {
+      if (player) {
+        const r = player.getBoundingClientRect();
+        playerRect = {
+          left: Math.round(r.left),
+          top: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        };
+        classes = String(player.className || "");
+        try {
+          const p = unwrap(player);
+          if (p && typeof p.isFullscreen === "function") apiFs = !!p.isFullscreen();
+        } catch (_) {}
+      }
+    } catch (_) {}
+    try {
+      if (video) {
+        const r = video.getBoundingClientRect();
+        videoRect = {
+          left: Math.round(r.left),
+          top: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        };
+      }
+    } catch (_) {}
+    fsEl = fullscreenElementId();
+    const btn = fullscreenButtonRect();
+    const youtubeFs = isYoutubeFullscreen();
+    const payload = {
+      type: "fullscreenDump",
+      reason: reason || "",
+      youtubeFs: youtubeFs,
+      domFs: !!document.fullscreenElement,
+      fullscreenElement: String(fsEl).slice(0, 120),
+      exitIcon: exitFullscreenIconVisible(),
+      apiFs: apiFs,
+      playerClasses: String(classes).slice(0, 200),
+      playerRect: playerRect,
+      videoRect: videoRect,
+      button: btn,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      uiMode: uiMode,
+    };
+    send(payload);
+    reportFullscreenPath("dump", youtubeFs, reason || "");
+    return payload;
+  }
+
+  function reportFullscreenPath(path, ok, detail) {
+    send({
+      type: "fullscreenPath",
+      path: path || "",
+      ok: !!ok,
+      detail: detail || "",
+      youtubeFs: isYoutubeFullscreen(),
+      domFs: !!document.fullscreenElement,
+    });
+  }
+
+  function fullscreenButtonRect() {
+    const btn = findFullscreenEnterButton();
+    if (!btn) return null;
+    try {
+      const r = btn.getBoundingClientRect();
+      if (!r || r.width < 2 || r.height < 2) return null;
+      return {
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        w: r.width,
+        h: r.height,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function tryPlayerContainerFullscreen() {
+    const el = playerContainerEl();
+    if (!el) return false;
+    try {
+      const raw = unwrap(el) || el;
+      if (typeof raw.requestFullscreen === "function") {
+        const result = raw.requestFullscreen();
+        if (result && typeof result.catch === "function") {
+          result.catch(() => {});
+        }
+        return true;
+      }
+      if (typeof raw.mozRequestFullScreen === "function") {
+        raw.mozRequestFullScreen();
+        return true;
+      }
+    } catch (_) {}
+    try {
+      if (typeof el.requestFullscreen === "function") {
+        el.requestFullscreen().catch(() => {});
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /** Show controls without toggling playback. */
+  function revealPlayerControls() {
+    const player = playerRootEl();
+    const video = videoEl();
+    try {
+      const raw = unwrap(player) || player;
+      if (raw) {
+        if (typeof raw.showControls === "function") raw.showControls();
+        if (typeof raw.wakeUpControls === "function") raw.wakeUpControls();
+        if (typeof raw.updateControls === "function") raw.updateControls();
+      }
+    } catch (_) {}
+    try {
+      if (player && player.classList) {
+        player.classList.remove("ytp-autohide", "autohide", "ytm-autohide");
+      }
+      const root = document.documentElement;
+      if (root && root.classList) {
+        root.classList.remove("ytm-autohide");
+      }
+    } catch (_) {}
+    const target = video || player;
+    if (!target) return;
+    try {
+      const r = target.getBoundingClientRect();
+      const x = r.left + Math.min(48, Math.max(12, r.width * 0.15));
+      const y = r.top + Math.min(48, Math.max(12, r.height * 0.2));
+      ["pointermove", "mousemove", "mouseover"].forEach((type) => {
+        try {
+          target.dispatchEvent(new MouseEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            clientX: x,
+            clientY: y,
+            view: window,
+          }));
+        } catch (_) {}
+      });
+    } catch (_) {}
+  }
+
+  function consumeFullscreenBudget(reason) {
+    if (fullscreenEnterBudget <= 0) {
+      reportFullscreenPath("budget-exhausted", false, reason || "");
+      return false;
+    }
+    fullscreenEnterBudget -= 1;
+    return true;
+  }
+
+  function verifyYoutubeFullscreenSoon(path, onFail) {
+    setTimeout(() => {
+      if (!isYoutubeFullscreen()) exitBarePlayerApiFullscreen();
+      const ok = isYoutubeFullscreen();
+      const detail =
+        "fsEl=" + fullscreenElementId() +
+        " exitIcon=" + exitFullscreenIconVisible();
+      reportFullscreenPath(path, ok, detail);
+      dumpFullscreenState(path);
+      if (ok) {
+        // Crop fix: resize only — never strip YouTube inline styles.
+        dispatchPlayerResize("verify-ok:" + path);
+      }
+      if (!ok && typeof onFail === "function") onFail();
+    }, 500);
+  }
+
+  /**
+   * d9d62f0 path: reveal → click ytm FS button → else requestFullscreen on
+   * #player-container-id. No native/trusted taps.
+   */
+  function requestPlayerFullscreen(opts) {
+    const options = opts || {};
+    if (isYoutubeFullscreen()) {
+      reportFullscreenPath("already", true, "fsEl=" + fullscreenElementId());
+      dumpFullscreenState("already");
+      dispatchPlayerResize("already-fs");
+      return true;
+    }
+    if (!consumeFullscreenBudget(options.reason || "enter")) {
+      return false;
+    }
+    exitBarePlayerApiFullscreen();
+    document.documentElement.classList.remove("mode-watch-landscape");
+    dumpFullscreenState("before-enter:" + (options.reason || ""));
+    revealPlayerControls();
+
+    const finishWithVerify = (path) => {
+      reportFullscreenPath(path, false, "pending-verify");
+      verifyYoutubeFullscreenSoon(path + "-verify", () => {
+        if (!isYoutubeFullscreen()) exitBarePlayerApiFullscreen();
+        if (fullscreenEnterBudget <= 0) return;
+        requestPlayerFullscreen({ reason: path + "-miss" });
+      });
+    };
+
+    if (clickFullscreenButton()) {
+      finishWithVerify("youtube-button");
+      return false;
+    }
+
+    setTimeout(() => {
+      if (isYoutubeFullscreen()) return;
+      revealPlayerControls();
+      if (clickFullscreenButton()) {
+        finishWithVerify("youtube-button-delayed");
+        return;
+      }
+      if (tryPlayerContainerFullscreen()) {
+        finishWithVerify("player-container");
+        return;
+      }
+      reportFullscreenPath(
+        "no-button-give-up",
+        false,
+        "fsEl=" + fullscreenElementId() + " reason=" + (options.reason || ""),
+      );
+      dumpFullscreenState("no-button-give-up");
+    }, 180);
+    return false;
+  }
+
+  function clickExitFullscreenButton() {
+    try {
+      const exitBtn = document.querySelector(
+        ".ytp-fullscreen-button[title*='Exit'], " +
+          ".ytp-fullscreen-button[aria-label*='Exit'], " +
+          ".ytp-fullscreen-button[aria-label*='Quitter'], " +
+          ".ytp-fullscreen-button[title*='Quitter'], " +
+          "button[aria-label*='Exit full'], " +
+          "button[aria-label*='Quitter le plein'], " +
+          ".fullscreen-icon[aria-label*='Exit'], " +
+          ".fullscreen-icon[aria-label*='Quitter']",
+      );
+      if (!exitBtn || !isVisibleRect(exitBtn)) return false;
+      const raw = unwrap(exitBtn);
+      if (raw && typeof raw.click === "function") {
+        raw.click();
+        return true;
+      }
+      exitBtn.click();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function exitPlayerFullscreen() {
+    if (clickExitFullscreenButton()) return;
     try {
       if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => {});
@@ -1702,38 +2593,211 @@
     } catch (_) {}
   }
 
+  /**
+   * Drop every PiP-only class/layout effect and force YT to reflow against the
+   * live viewport. Must run on PiP exit before portrait repair / landscape FS.
+   */
+  function clearPipPageChrome(reason) {
+    document.documentElement.classList.remove("mode-pip");
+    // Only clear class + reflow — do not clobber a newly assigned uiMode.
+    resetPageLayout(reason || "clearPip", false);
+    dispatchPlayerResize(reason || "clearPip");
+    send({ type: "pipChromeCleared", reason: reason || "" });
+  }
+
+  let pipViewportObserver = null;
+  let pipViewportWaitGen = 0;
+
+  function stopPipViewportWait() {
+    pipViewportWaitGen += 1;
+    if (pipViewportObserver) {
+      try {
+        pipViewportObserver.disconnect();
+      } catch (_) {}
+      pipViewportObserver = null;
+    }
+  }
+
+  /**
+   * Deterministic page chrome reset: exit YT FS, drop every mode-* class,
+   * clear leftover transforms/scroll, optionally apply target mode. Native
+   * calls this on PiP enter/exit, rotation, and Back-from-FS.
+   */
+  function resetPlaybackChrome(targetMode, reason) {
+    stopPipViewportWait();
+    exitPlayerFullscreen();
+    exitBarePlayerApiFullscreen();
+    const root = document.documentElement;
+    if (root) {
+      root.classList.remove(
+        "mode-pip",
+        "mode-fs",
+        "mode-mini",
+        "mode-watch",
+        "mode-watch-landscape",
+      );
+    }
+    // Clear transforms without the landscape-class toggle (that fights PiP).
+    resetPageLayout(reason || "resetPlaybackChrome", false);
+    const next = targetMode || "expanded";
+    uiMode = next;
+    if (next === "pip") {
+      if (root) root.classList.add("mode-pip");
+    } else if (next === "fullscreen") {
+      if (root) root.classList.add("mode-fs");
+    } else if (next === "mini") {
+      if (root) root.classList.add("mode-mini");
+    } else {
+      applyLandscapeWatchFit();
+    }
+    dispatchPlayerResize(reason || "resetPlaybackChrome");
+    dumpPlayerLayoutState("reset:" + (reason || next));
+    send({
+      type: "playbackChromeReset",
+      reason: reason || "",
+      targetMode: next,
+      innerWidth: window.innerWidth || 0,
+      innerHeight: window.innerHeight || 0,
+    });
+  }
+
+  /** Legacy name kept for native messages still using prepareForPip. */
+  function prepareForPip(reason) {
+    resetPlaybackChrome("pip", reason || "prepareForPip");
+    send({ type: "pipPrepared", reason: reason || "" });
+  }
+
+  /**
+   * After the PiP surface size is known: apply mode-pip fill and wait until
+   * window.innerWidth tracks the surface (not a leftover 2400×1080 FS viewport).
+   * Driven by ResizeObserver — not fixed delays.
+   */
+  function pipSurfaceReady(surfaceW, surfaceH, reason) {
+    stopPipViewportWait();
+    const surfW = Math.max(0, Math.round(Number(surfaceW) || 0));
+    const surfH = Math.max(0, Math.round(Number(surfaceH) || 0));
+    if (uiMode !== "pip") {
+      document.documentElement.classList.add("mode-pip");
+      uiMode = "pip";
+    }
+    // Ask YT to size the player to the real PiP surface when possible.
+    try {
+      const player = moviePlayerEl();
+      if (player && typeof player.setSize === "function" && surfW >= 40 && surfH >= 40) {
+        player.setSize(surfW, surfH);
+      }
+    } catch (_) {}
+    resetPageLayout(reason || "pipSurface", false);
+    dispatchPlayerResize(reason || "pipSurface");
+    dumpPlayerLayoutState(reason || "pipSurface");
+
+    const gen = ++pipViewportWaitGen;
+    const finish = (how) => {
+      if (gen !== pipViewportWaitGen) return;
+      stopPipViewportWait();
+      runVideoSizeCheck(reason || "pip", surfW, surfH);
+      send({
+        type: "pipViewportSettled",
+        reason: reason || "",
+        how: how || "",
+        innerWidth: window.innerWidth || 0,
+        innerHeight: window.innerHeight || 0,
+        surfaceWidth: surfW,
+        surfaceHeight: surfH,
+      });
+    };
+
+    const viewportOk = () => {
+      const vw = window.innerWidth || 0;
+      if (surfW < 40) return true;
+      // Accept when the page viewport is no longer the huge landscape FS size.
+      return vw > 0 && vw <= surfW * 1.35;
+    };
+
+    if (viewportOk()) {
+      finish("already");
+      return;
+    }
+
+    try {
+      pipViewportObserver = new ResizeObserver(() => {
+        if (gen !== pipViewportWaitGen) return;
+        if (viewportOk()) finish("resizeObserver");
+      });
+      pipViewportObserver.observe(document.documentElement);
+    } catch (_) {
+      // ResizeObserver missing — fall through to visualViewport / timeout.
+    }
+    try {
+      if (window.visualViewport) {
+        const onVv = () => {
+          if (gen !== pipViewportWaitGen) return;
+          if (viewportOk()) {
+            window.visualViewport.removeEventListener("resize", onVv);
+            finish("visualViewport");
+          }
+        };
+        window.visualViewport.addEventListener("resize", onVv);
+      }
+    } catch (_) {}
+    // Absolute safety only — not the primary layout trigger.
+    setTimeout(() => {
+      if (gen !== pipViewportWaitGen) return;
+      finish("timeout");
+    }, 800);
+  }
+
   function setUiMode(mode, opts) {
-    // Native may broadcast to every tab. Never restyle the browse page.
-    // Mini is a native clip/scale — do not add fill CSS that blacks the surface.
-    // Fullscreen: ask YouTube to paint FS; only hide our pull-handle via class.
     const options = opts || {};
+    const next = mode || "expanded";
+    const leavingPip = uiMode === "pip" && next !== "pip";
+    // Keep mode-pip attached when refreshing PiP so prepareForPip fill is not
+    // briefly cleared by a later setUiMode("pip") from native.
     document.documentElement.classList.remove(
       "mode-mini",
-      "mode-pip",
       "mode-fs",
       "mode-watch",
+      "mode-watch-landscape",
     );
+    if (next !== "pip") {
+      document.documentElement.classList.remove("mode-pip");
+    }
     if (!videoIdFromLocation()) {
       uiMode = "expanded";
       ensurePullHandle();
       ensureWatchQueueButton();
       return;
     }
-    uiMode = mode || "expanded";
+    uiMode = next;
+    if (leavingPip) {
+      // Undo fixed/inset fill before any expanded / FS layout work.
+      clearPipPageChrome("leave-" + uiMode);
+    }
     if (uiMode === "fullscreen") {
       document.documentElement.classList.add("mode-fs");
-      const already = options.alreadyFullscreen || isYoutubeFullscreen();
+      const already = isYoutubeFullscreen();
       if (options.requestYoutube !== false && !already) {
-        requestPlayerFullscreen();
+        requestPlayerFullscreen({
+          reason: options.reason || "enterFullscreen",
+        });
+      } else if (already) {
+        dumpFullscreenState("setUiMode-already");
+        dispatchPlayerResize("already-fs");
       }
     } else if (uiMode === "pip") {
       document.documentElement.classList.add("mode-pip");
       if (document.fullscreenElement) exitPlayerFullscreen();
+      exitBarePlayerApiFullscreen();
+      // Fill is applied from pipSurfaceReady once the native surface size is known.
+      resetPageLayout("pip-enter", false);
+      dispatchPlayerResize("pip-enter");
     } else if (uiMode === "mini") {
       document.documentElement.classList.add("mode-mini");
       if (document.fullscreenElement) exitPlayerFullscreen();
     } else {
       if (document.fullscreenElement) exitPlayerFullscreen();
+      applyLandscapeWatchFit();
+      setTimeout(() => runVideoSizeCheck("expanded"), 200);
     }
     ensurePullHandle();
     ensureWatchQueueButton();
@@ -1876,8 +2940,10 @@
     };
   }
 
-  function tryPlainLink(videoId) {
-    const href = "/watch?v=" + videoId;
+  function tryPlainLink(videoId, startSeconds) {
+    let href = "/watch?v=" + videoId;
+    const start = Math.floor(Number(startSeconds) || 0);
+    if (start > 0) href += "&t=" + start + "s";
     const app = document.querySelector("ytm-app") || document.querySelector("ytd-app") || document.body;
     if (!app) return { ok: false, method: "plainlink", error: "no-app" };
     try {
@@ -1932,9 +2998,9 @@
     });
   }
 
-  async function navigateViaPlainLink(videoId) {
-    logStrategy("try:plainlink", videoId);
-    const fired = tryPlainLink(videoId);
+  async function navigateViaPlainLink(videoId, startSeconds) {
+    logStrategy("try:plainlink", videoId + (startSeconds ? "@" + startSeconds : ""));
+    const fired = tryPlainLink(videoId, startSeconds);
     logStrategy(fired.ok ? "ok:plainlink" : "fail:plainlink", fired.error || "");
     if (!fired.ok) {
       return {
@@ -1973,6 +3039,10 @@
   }
 
   function playVideoIfNeeded(expectedId) {
+    // Never fight an explicit user / native pause while armed.
+    if (userPausedLocked) {
+      return { ok: true, skipped: true, state: 2, videoId: "", error: "user-paused" };
+    }
     const { player, state, data } = playerState();
     if (!player || typeof player.playVideo !== "function") {
       return { ok: false, error: "no-playVideo", state, videoId: data.video_id || "" };
@@ -1988,7 +3058,23 @@
       return { ok: false, error: "bad-state:" + state, state, videoId: data.video_id || "" };
     }
     try {
+      const before = (() => {
+        try {
+          const video = videoEl();
+          return video ? video.currentTime : 0;
+        } catch (_) {
+          return 0;
+        }
+      })();
+      lastForcePlayAt = Date.now();
       player.playVideo();
+      send({
+        type: "forcePlayApplied",
+        reason: "playVideoIfNeeded",
+        videoId: data.video_id || expectedId || "",
+        currentTime: before,
+        playerState: state,
+      });
       return { ok: true, state, videoId: data.video_id || "" };
     } catch (err) {
       return {
@@ -1997,6 +3083,67 @@
         state,
         videoId: data.video_id || "",
       };
+    }
+  }
+
+  function seekVideoTo(seconds, caller) {
+    const target = Number(seconds);
+    const from = caller || "seekVideoTo";
+    const before = (() => {
+      try {
+        const v = videoEl();
+        return v && isFinite(v.currentTime) ? v.currentTime : -1;
+      } catch (_) {
+        return -1;
+      }
+    })();
+    // 0 is a valid seek (clear local resume / scrubber to start).
+    if (!isFinite(target) || target < 0) {
+      return { ok: false, error: "bad-seconds" };
+    }
+    // Block helper/resume seeks in PiP — stale near-zero samples were seeking
+    // backwards. Notification scrub still uses geckoMedia.seekTo on native.
+    if (uiMode === "pip") {
+      send({
+        type: "seekTrace",
+        caller: from,
+        blocked: true,
+        reason: "blocked-in-pip",
+        from: before,
+        to: target,
+        uiMode: uiMode,
+      });
+      return { ok: false, error: "blocked-in-pip", currentTime: target };
+    }
+    const video = videoEl();
+    const { player } = playerState();
+    try {
+      send({
+        type: "seekTrace",
+        caller: from,
+        blocked: false,
+        from: before,
+        to: target,
+        uiMode: uiMode,
+      });
+      if (player && typeof player.seekTo === "function") {
+        player.seekTo(target, true);
+      } else if (video) {
+        video.currentTime = target;
+      } else {
+        return { ok: false, error: "no-media" };
+      }
+      if (target < 1) {
+        send({
+          type: "clearLocalResume",
+          videoId: videoIdFromLocation(),
+          reason: "seek-to-start",
+          currentTime: target,
+        });
+      }
+      return { ok: true, currentTime: target };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message ? err.message : err) };
     }
   }
 
@@ -2012,8 +3159,14 @@
       if (op === "playVideo") {
         return Promise.resolve(playVideoIfNeeded((args && args.expectedId) || ""));
       }
+      if (op === "seekTo") {
+        return Promise.resolve(seekVideoTo(args && args.seconds, "callPage.seekTo"));
+      }
       if (op === "navigate") {
-        return navigateViaPlainLink((args && args.videoId) || "");
+        return navigateViaPlainLink(
+          (args && args.videoId) || "",
+          args && args.startSeconds,
+        );
       }
       return Promise.resolve({ ok: false, error: "unknown-op:" + op });
     } catch (err) {
@@ -2030,9 +3183,13 @@
   }
 
   function armPlay(expectedId, windowMs) {
+    userPausedLocked = false;
     armPlayExpected = expectedId || videoIdFromLocation() || "";
     armPlayUntil = Date.now() + (windowMs || 12000);
     armBaselineTime = -1;
+    // Cover ending-video pause + cold-load pauses through the arm window.
+    ignoreUserPauseUntil = Math.max(ignoreUserPauseUntil, Date.now() + 4000);
+    lastReportedChannel = "";
     try {
       sessionStorage.setItem("apId", armPlayExpected);
       sessionStorage.setItem("apUntil", String(armPlayUntil));
@@ -2064,10 +3221,25 @@
       clearInterval(watchdogTimer);
       watchdogTimer = null;
     }
+    // YouTube often emits a transient pause ~100ms after loadedmetadata confirm.
+    if (String(reason || "").indexOf("confirmed") >= 0) {
+      ignoreUserPauseUntil = Date.now() + 2500;
+    }
     try {
       sessionStorage.removeItem("apId");
       sessionStorage.removeItem("apUntil");
     } catch (_) {}
+  }
+
+  function lockUserPause(reason) {
+    userPausedLocked = true;
+    lastUserPauseAt = Date.now();
+    clearArmPlay("user-pause:" + (reason || "pause"));
+    send({
+      type: "userPause",
+      reason: reason || "pause",
+      videoId: videoIdFromLocation(),
+    });
   }
 
   function maybeConfirmPlayback(snap, reason) {
@@ -2134,9 +3306,9 @@
     watchdogTimer = setInterval(tickOnce, 1000);
   }
 
-  function navigateWatch(nextId) {
+  function navigateWatch(nextId, startSeconds) {
     return ensurePageBridge().then(() =>
-      callPage("navigate", { videoId: nextId }, 10000),
+      callPage("navigate", { videoId: nextId, startSeconds: startSeconds || 0 }, 10000),
     ).then((result) => {
       send({
         type: "navOutcome",
@@ -2146,6 +3318,7 @@
         detail: result.detail || "",
         skipNav: !!result.skipNav,
         videoId: nextId,
+        startSeconds: Math.floor(Number(startSeconds) || 0),
         currentId: videoIdFromLocation(),
         strategy: NAV_METHOD,
         snapshot: result.snapshot || null,
@@ -2160,18 +3333,77 @@
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
+    if (message.type === "resetPlaybackChrome") {
+      resetPlaybackChrome(message.targetMode || "expanded", message.reason || "native");
+    }
+    if (message.type === "prepareForPip") {
+      prepareForPip(message.reason || "native");
+    }
+    if (message.type === "clearPipChrome") {
+      clearPipPageChrome(message.reason || "native");
+    }
+    if (message.type === "pipSurfaceReady") {
+      pipSurfaceReady(
+        message.surfaceWidth,
+        message.surfaceHeight,
+        message.reason || "pipSurface",
+      );
+    }
     if (message.type === "enterFullscreen") {
+      if (message.resetBudget) {
+        const budget = Number(message.attemptBudget);
+        fullscreenEnterBudget = isFinite(budget) && budget > 0 ? budget : 3;
+      }
       setUiMode("fullscreen", {
         requestYoutube: message.requestYoutube !== false,
         alreadyFullscreen: !!message.alreadyFullscreen,
+        reason: message.reason || "",
       });
     }
-    if (message.type === "exitFullscreen") setUiMode("expanded");
+    if (message.type === "checkVideoSize") {
+      runVideoSizeCheck(
+        message.reason || "native",
+        message.surfaceWidth,
+        message.surfaceHeight,
+      );
+    }
+    if (message.type === "dispatchPlayerResize") {
+      dispatchPlayerResize(message.reason || "native");
+    }
+    if (message.type === "resetPageLayout") {
+      resetPageLayout(message.reason || "native", !!message.forceRelayout);
+    }
+    if (message.type === "dumpPlayerLayout") {
+      dumpPlayerLayoutState(message.reason || "native");
+    }
+    if (message.type === "recoverPlayerLayout") {
+      recoverPlayerLayout(message.reason || "native");
+    }
+    if (message.type === "queryFullscreen" || message.type === "dumpFullscreen") {
+      const dump = dumpFullscreenState(message.reason || message.type || "query");
+      reportFullscreenPath(
+        message.type === "dumpFullscreen" ? "dump" : "query",
+        !!dump.youtubeFs,
+      );
+      if (dump && dump.youtubeFs) {
+        runVideoSizeCheck(message.reason || message.type || "query");
+      }
+    }
+    if (message.type === "exitFullscreen") {
+      clearPipPageChrome("exitFullscreen");
+      setUiMode("expanded");
+      resetPageLayout("exitFullscreen", true);
+      setTimeout(() => resetPageLayout("exitFullscreen", true), 250);
+    }
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
     }
     if (message.type === "clearArmPlay") {
       clearArmPlay(message.reason || "native");
+      if (String(message.reason || "").indexOf("user") >= 0 || message.userPaused) {
+        userPausedLocked = true;
+        lastUserPauseAt = Date.now();
+      }
     }
     if (message.type === "armPlay") {
       const onWatch =
@@ -2179,7 +3411,12 @@
         location.pathname.indexOf("/watch") >= 0 ||
         /[?&]v=/.test(location.search);
       if (!onWatch) return;
+      // Advances must always re-arm even if an ending-video pause locked us.
+      if (userPausedLocked && !message.force) return;
       armPlay(message.expectedVideoId || "", message.windowMs || 12000);
+    }
+    if (message.type === "reportState") {
+      reportState({ type: "videoState" });
     }
     if (message.type === "navigateWatch") {
       const onWatch =
@@ -2190,10 +3427,27 @@
       const nextUrl = message.url || "";
       const nextId = message.videoId || videoIdFromHref(nextUrl);
       if (!nextUrl && !nextId) return;
+      const startSeconds =
+        Number(message.startSeconds) ||
+        startSecondsFromHref(nextUrl) ||
+        0;
       endedSentFor = "";
       lastVideoId = nextId || "";
+      // Clear sticky pause from the ending clip before navigating.
+      userPausedLocked = false;
+      ignoreUserPauseUntil = Date.now() + 8000;
       armPlay(nextId, message.windowMs || 12000);
-      navigateWatch(nextId);
+      navigateWatch(nextId, startSeconds);
+    }
+    if (message.type === "seekTo") {
+      const result = seekVideoTo(message.seconds, "message.seekTo");
+      send({
+        type: "seekApplied",
+        ok: !!result.ok,
+        seconds: Number(message.seconds) || 0,
+        error: result.error || "",
+        videoId: videoIdFromLocation(),
+      });
     }
     if (message.type === "debugSeekNearEnd") {
       const video = videoEl();
@@ -2230,6 +3484,15 @@
       }
     }
     if (message.type === "play") {
+      if (userPausedLocked && !message.force) {
+        send({
+          type: "forcePlayApplied",
+          reason: "skipped-user-paused",
+          videoId: videoIdFromLocation(),
+          detail: message.reason || "",
+        });
+        return;
+      }
       if (message.expectedVideoId) {
         armPlay(message.expectedVideoId, Math.max(1000, armPlayUntil - Date.now()));
       } else if (armPlayExpected) {
@@ -2237,6 +3500,7 @@
       }
     }
     if (message.type === "pause") {
+      lockUserPause(message.reason || "native-pause");
       const video = videoEl();
       if (video) video.pause();
     }
@@ -2295,6 +3559,7 @@
       lastVideoId = id;
       endedSentFor = "";
       reportState({ type: "videoChanged" });
+      setTimeout(() => runVideoSizeCheck("advance"), 400);
     }
   }
 
@@ -2420,7 +3685,7 @@
     } catch (_) {}
     send({
       type: "openWatch",
-      url: "https://m.youtube.com/watch?v=" + id,
+      url: watchUrlForId(id, startSecondsFromHref(href)),
       videoId: id,
       title: title,
       scrollY: savedBrowseScrollY,
@@ -2443,6 +3708,7 @@
     if (!document.hidden) restoreBrowseScroll(undefined, "visible");
   });
   window.addEventListener("resize", () => {
+    applyLandscapeWatchFit();
     if (videoIdFromLocation()) return;
     const y = window.scrollY || 0;
     if (y < 40 && savedBrowseScrollY > 40) {

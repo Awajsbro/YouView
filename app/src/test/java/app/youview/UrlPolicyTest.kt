@@ -48,6 +48,24 @@ class UrlPolicyTest {
     }
 
     @Test
+    fun canonicalWatchUrlKeepsStartDropsMix() {
+        assertEquals(
+            "https://m.youtube.com/watch?v=abc123&t=90s",
+            UrlPolicy.canonicalWatchUrl("https://m.youtube.com/watch?v=abc123&t=90&list=RDxyz&start_radio=1"),
+        )
+        assertEquals(
+            "https://m.youtube.com/watch?v=abc123&t=3723s",
+            UrlPolicy.canonicalWatchUrl("https://youtu.be/abc123?t=1h2m3s"),
+        )
+        assertEquals(
+            "https://m.youtube.com/watch?v=abc123",
+            UrlPolicy.canonicalWatchUrl("https://m.youtube.com/watch?v=abc123&list=RDxyz"),
+        )
+        assertEquals(90, UrlPolicy.startSeconds("https://m.youtube.com/watch?v=x&start=90"))
+        assertEquals(125, UrlPolicy.parseTimestampSeconds("2m5s"))
+    }
+
+    @Test
     fun thumbnailUrlUsesYtimg() {
         assertEquals(
             "https://i.ytimg.com/vi/abc123/mqdefault.jpg",
