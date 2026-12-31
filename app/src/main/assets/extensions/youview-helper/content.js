@@ -2620,11 +2620,15 @@
 
   /**
    * Deterministic page chrome reset: exit YT FS, drop every mode-* class,
-   * clear leftover transforms/scroll, optionally apply target mode. Native
-   * calls this on PiP enter/exit, rotation, and Back-from-FS.
+   * clear leftover transforms/scroll, optionally apply target mode.
+   * PiP enter uses a lighter path (no setSize / no heavy orientation churn).
    */
   function resetPlaybackChrome(targetMode, reason) {
     stopPipViewportWait();
+    const next = targetMode || "expanded";
+    const forPip = next === "pip";
+    // Exiting YT FS is needed so mode-pip can own the surface, but avoid the
+    // orientation-toggle reflow that flashes a rotated frame / spinner.
     exitPlayerFullscreen();
     exitBarePlayerApiFullscreen();
     const root = document.documentElement;
@@ -2637,9 +2641,7 @@
         "mode-watch-landscape",
       );
     }
-    // Clear transforms without the landscape-class toggle (that fights PiP).
     resetPageLayout(reason || "resetPlaybackChrome", false);
-    const next = targetMode || "expanded";
     uiMode = next;
     if (next === "pip") {
       if (root) root.classList.add("mode-pip");
@@ -2650,7 +2652,15 @@
     } else {
       applyLandscapeWatchFit();
     }
-    dispatchPlayerResize(reason || "resetPlaybackChrome");
+    // For PiP: a single resize event is enough. Extra orientation churn /
+    // movie_player.setSize rebuffers (spinner / logo flash).
+    if (forPip) {
+      try {
+        window.dispatchEvent(new Event("resize"));
+      } catch (_) {}
+    } else {
+      dispatchPlayerResize(reason || "resetPlaybackChrome");
+    }
     dumpPlayerLayoutState("reset:" + (reason || next));
     send({
       type: "playbackChromeReset",
@@ -2670,7 +2680,8 @@
   /**
    * After the PiP surface size is known: apply mode-pip fill and wait until
    * window.innerWidth tracks the surface (not a leftover 2400×1080 FS viewport).
-   * Driven by ResizeObserver — not fixed delays.
+   * Driven by ResizeObserver — not fixed delays. Never call movie_player.setSize
+   * here (that rebuffers and shows the YT spinner/logo in early PiP frames).
    */
   function pipSurfaceReady(surfaceW, surfaceH, reason) {
     stopPipViewportWait();
@@ -2680,15 +2691,10 @@
       document.documentElement.classList.add("mode-pip");
       uiMode = "pip";
     }
-    // Ask YT to size the player to the real PiP surface when possible.
-    try {
-      const player = moviePlayerEl();
-      if (player && typeof player.setSize === "function" && surfW >= 40 && surfH >= 40) {
-        player.setSize(surfW, surfH);
-      }
-    } catch (_) {}
     resetPageLayout(reason || "pipSurface", false);
-    dispatchPlayerResize(reason || "pipSurface");
+    try {
+      window.dispatchEvent(new Event("resize"));
+    } catch (_) {}
     dumpPlayerLayoutState(reason || "pipSurface");
 
     const gen = ++pipViewportWaitGen;

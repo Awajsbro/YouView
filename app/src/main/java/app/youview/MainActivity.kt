@@ -110,6 +110,11 @@ class MainActivity : AppCompatActivity() {
     private var lastSizeLayoutH = -1
     /** Block local-resume seeks briefly after PiP exit (stale near-zero samples). */
     private var suppressLocalResumeUntilElapsed = 0L
+    /**
+     * After PiP exit, mediaSession often emits a transient pause while chrome
+     * resets. Resume instead of sticky-pausing until this elapsed time.
+     */
+    private var ignorePipExitPauseUntilElapsed = 0L
     /** True only while GeckoSession reports DOM/content fullscreen. */
     private var geckoFullscreen = false
     /** True after this fullscreen session has been in landscape at least once. */
@@ -839,17 +844,23 @@ class MainActivity : AppCompatActivity() {
                     msSinceTrustedInput = msSinceTouch,
                 )
                 val inPip = appInPip || isInPictureInPictureMode
+                val pipExitGrace = now < ignorePipExitPauseUntilElapsed
                 Log.i(
                     TAG,
-                    "mediaSession pause mini=$miniPlayer pip=$inPip " +
+                    "mediaSession pause mini=$miniPlayer pip=$inPip pipExitGrace=$pipExitGrace " +
                         "forcePlayArmed=$forcePlayArmed userPaused=$userPausedPlayback " +
                         "forcePlay=${now < forcePlayUntilElapsed} userTouch=$userTouch " +
                         "msSinceTouch=$msSinceTouch diag=$lastVideoDiag",
                 )
-                // Home / system gestures while PiP must not sticky-pause playback.
+                // Home / system gestures while PiP (and the chrome-reset blip right
+                // after PiP exit) must not sticky-pause playback.
                 // Prefer appInPip — Activity.isInPictureInPictureMode can lag.
-                if (inPip || forcePlayArmed) {
-                    Log.i(TAG, "forcePlay resume after mediaSession pause reason=mediaPauseResume")
+                if (inPip || forcePlayArmed || pipExitGrace) {
+                    Log.i(
+                        TAG,
+                        "forcePlay resume after mediaSession pause reason=" +
+                            if (pipExitGrace && !inPip) "pipExitPauseResume" else "mediaPauseResume",
+                    )
                     playing = true
                     userPausedPlayback = false
                     try {
@@ -861,7 +872,7 @@ class MainActivity : AppCompatActivity() {
                         JSONObject()
                             .put("type", "play")
                             .put("expectedVideoId", expectedVideoId ?: "")
-                            .put("reason", "mediaPauseResume")
+                            .put("reason", if (pipExitGrace && !inPip) "pipExitPauseResume" else "mediaPauseResume")
                             .put("force", true),
                     )
                     startPlaybackService(force = true)
@@ -1353,10 +1364,7 @@ class MainActivity : AppCompatActivity() {
                         "surface=${json.opt("surfaceWidth")}x${json.opt("surfaceHeight")} " +
                         "pv=${playerView.width}x${playerView.height}",
                 )
-                if (appInPip) {
-                    // Cover drops when videoSizeCheck reports ok; safety here too.
-                    playerHost.postDelayed({ hidePipCoverOverlay() }, 80L)
-                }
+                // Cover stays until videoSizeCheck ok — do not reveal spinner/logo.
             }
             "playerLayoutDump" -> {
                 if (fromBrowse) return
@@ -3322,6 +3330,14 @@ class MainActivity : AppCompatActivity() {
             focusPlayerSession()
             // Same sensor-rotation fullscreen routine (retries + fallback included).
             enterFullscreen(requestYoutube = true, fromGecko = false)
+            // One verify+retry when the first sensor enter misses real YT chrome.
+            playerHost.postDelayed({
+                if (layoutGen != pipExitLayoutGeneration || appInPip || !playerOpen) return@postDelayed
+                if (!isLandscape() || !fullscreen) return@postDelayed
+                if (youtubeFullscreenOk) return@postDelayed
+                Log.i(TAG, "pipExit land FS verify miss — one sensor retry")
+                enterFullscreen(requestYoutube = true, fromGecko = false)
+            }, 1_800L)
         }
     }
 
@@ -3357,6 +3373,8 @@ class MainActivity : AppCompatActivity() {
             armLayoutOnSizeChange("pipEnter", requireChange = requireChange) { w, h ->
                 applyPipLayoutForSurface(w, h, "pipEnter")
             }
+            // Keep black cover until videoSizeCheck ok (hides spinner/logo/rotated
+            // early frames). Absolute safety only — prefer ok path.
             playerHost.postDelayed({
                 if (appInPip && ::pipCover.isInitialized && pipCover.visibility == View.VISIBLE) {
                     val w = playerView.width
@@ -3364,7 +3382,7 @@ class MainActivity : AppCompatActivity() {
                     if (w >= 2 && h >= 2) applyPipLayoutForSurface(w, h, "pipEnter-safety")
                     hidePipCoverOverlay()
                 }
-            }, 1_200L)
+            }, 2_000L)
             playing = true
             userPausedPlayback = false
             ignoreUserPauseUntilElapsed =
@@ -3379,7 +3397,9 @@ class MainActivity : AppCompatActivity() {
             startPlaybackService(force = true)
             logPipGeometry("pipEnter")
         } else if (playerOpen) {
-            // Always clear the app latch first — Android's API can lag.
+            // Preserve play state across exit before clearing the latch — chrome
+            // reset often emits a mediaSession pause that would otherwise stick.
+            val keepPlaying = playing && !userPausedPlayback
             appInPip = false
             hidePipCoverOverlay()
             clearSizeLayoutArm()
@@ -3389,6 +3409,27 @@ class MainActivity : AppCompatActivity() {
                 android.os.SystemClock.elapsedRealtime() + 2_500L
             suppressLocalResumeUntilElapsed =
                 android.os.SystemClock.elapsedRealtime() + 5_000L
+            if (keepPlaying) {
+                playing = true
+                userPausedPlayback = false
+                ignorePipExitPauseUntilElapsed =
+                    android.os.SystemClock.elapsedRealtime() + 5_000L
+                ignoreUserPauseUntilElapsed =
+                    android.os.SystemClock.elapsedRealtime() + 5_000L
+                try {
+                    geckoMedia?.play()
+                } catch (_: Exception) {
+                }
+                sendHelper(
+                    playerSession,
+                    JSONObject()
+                        .put("type", "play")
+                        .put("expectedVideoId", expectedVideoId ?: "")
+                        .put("reason", "pipExitKeepPlaying")
+                        .put("force", true),
+                )
+                startPlaybackService(force = true)
+            }
             // Undo ALL PiP-only page CSS before any layout / FS logic.
             sendHelper(
                 playerSession,
