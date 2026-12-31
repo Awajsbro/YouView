@@ -1829,15 +1829,22 @@
     }
   }
 
-  /**
-   * Real YouTube player chrome (ytp-fullscreen / API). Bare document.fullscreenElement
-   * alone is NOT success — that path hides YT controls.
-   */
-  function isYoutubeFullscreen() {
-    const player =
+  function playerRootEl() {
+    return (
       firstMatch(selectors && selectors.player) ||
       document.querySelector("#movie_player") ||
-      document.querySelector(".html5-video-player");
+      document.querySelector(".html5-video-player") ||
+      document.querySelector("ytm-player") ||
+      null
+    );
+  }
+
+  /**
+   * Real YouTube player chrome only. Do NOT trust document.fullscreenElement or
+   * player.isFullscreen() alone — those succeed for bare DOM FS without controls.
+   */
+  function isYoutubeFullscreen() {
+    const player = playerRootEl();
     if (!player) return false;
     try {
       if (player.classList && (
@@ -1846,11 +1853,83 @@
         player.classList.contains("ytm-fullscreen")
       )) return true;
     } catch (_) {}
+    // Mobile / desktop: exit-fullscreen control means YT's own FS UI is up.
     try {
-      const p = unwrap(player);
-      if (p && typeof p.isFullscreen === "function" && p.isFullscreen()) return true;
+      const exitBtn = document.querySelector(
+        ".ytp-fullscreen-button[title*='Exit'], " +
+          ".ytp-fullscreen-button[aria-label*='Exit'], " +
+          ".ytp-fullscreen-button[aria-label*='Quitter'], " +
+          ".ytp-fullscreen-button[title*='Quitter'], " +
+          "button[aria-label*='Exit full'], " +
+          "button[aria-label*='Quitter le plein']",
+      );
+      if (exitBtn) {
+        const r = exitBtn.getBoundingClientRect();
+        if (r.width >= 2 && r.height >= 2) return true;
+      }
     } catch (_) {}
     return false;
+  }
+
+  function dumpFullscreenState(reason) {
+    const player = playerRootEl();
+    const video = videoEl();
+    let playerRect = null;
+    let videoRect = null;
+    let classes = "";
+    let apiFs = null;
+    let fsEl = "";
+    try {
+      if (player) {
+        const r = player.getBoundingClientRect();
+        playerRect = {
+          left: Math.round(r.left),
+          top: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        };
+        classes = String(player.className || "");
+        try {
+          const p = unwrap(player);
+          if (p && typeof p.isFullscreen === "function") apiFs = !!p.isFullscreen();
+        } catch (_) {}
+      }
+    } catch (_) {}
+    try {
+      if (video) {
+        const r = video.getBoundingClientRect();
+        videoRect = {
+          left: Math.round(r.left),
+          top: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        };
+      }
+    } catch (_) {}
+    try {
+      const el = document.fullscreenElement;
+      fsEl = el ? (el.id || el.className || el.tagName || "element") : "";
+    } catch (_) {}
+    const btn = fullscreenButtonRect();
+    const youtubeFs = isYoutubeFullscreen();
+    const payload = {
+      type: "fullscreenDump",
+      reason: reason || "",
+      youtubeFs: youtubeFs,
+      domFs: !!document.fullscreenElement,
+      fullscreenElement: String(fsEl).slice(0, 120),
+      apiFs: apiFs,
+      playerClasses: String(classes).slice(0, 200),
+      playerRect: playerRect,
+      videoRect: videoRect,
+      button: btn,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      uiMode: uiMode,
+    };
+    send(payload);
+    reportFullscreenPath("dump", youtubeFs, reason || "");
+    return payload;
   }
 
   function reportFullscreenPath(path, ok, detail) {
@@ -1944,31 +2023,51 @@
     );
   }
 
-  function requestPlayerFullscreen() {
+  function requestPlayerFullscreen(opts) {
+    const options = opts || {};
     if (isYoutubeFullscreen()) {
       reportFullscreenPath("already", true);
+      dumpFullscreenState("already");
       return true;
     }
-    // Drive YouTube's own handler — never bare element.requestFullscreen
-    // (that yields DOM FS without YT controls).
+    // Sensor / landscape: skip synthetic API/click (often yields DOM FS without
+    // YT chrome). Ask native for a real touchscreen MotionEvent on the control —
+    // identical to the manual tap path that works.
+    if (options.trustedTap) {
+      dumpFullscreenState("before-trusted-tap");
+      revealPlayerControls();
+      requestNativeFullscreenTap(options.reason || "trusted-primary");
+      return false;
+    }
+    // Portrait / non-sensor: try API then synthetic click, always verify chrome.
     if (tryPlayerApiFullscreen()) {
-      reportFullscreenPath("player-api", true);
+      reportFullscreenPath("player-api", false, "pending-verify");
       setTimeout(() => {
         const ok = isYoutubeFullscreen();
         reportFullscreenPath("player-api-verify", ok);
-        if (!ok) requestNativeFullscreenTap("api-miss");
+        dumpFullscreenState("player-api-verify");
+        if (!ok) {
+          // Bail out of bare DOM FS so a trusted tap can drive YT's handler.
+          try {
+            if (document.fullscreenElement && document.exitFullscreen) {
+              document.exitFullscreen().catch(() => {});
+            }
+          } catch (_) {}
+          requestNativeFullscreenTap("api-miss");
+        }
       }, 400);
-      return true;
+      return false;
     }
     revealPlayerControls();
     if (clickFullscreenButton()) {
-      reportFullscreenPath("youtube-button", true);
+      reportFullscreenPath("youtube-button", false, "pending-verify");
       setTimeout(() => {
         const ok = isYoutubeFullscreen();
         reportFullscreenPath("youtube-button-verify", ok);
+        dumpFullscreenState("youtube-button-verify");
         if (!ok) requestNativeFullscreenTap("button-miss");
       }, 450);
-      return true;
+      return false;
     }
     requestNativeFullscreenTap("no-button");
     return false;
@@ -2006,9 +2105,16 @@
     uiMode = mode || "expanded";
     if (uiMode === "fullscreen") {
       document.documentElement.classList.add("mode-fs");
-      const already = options.alreadyFullscreen || isYoutubeFullscreen();
+      const already = isYoutubeFullscreen();
+      // alreadyFullscreen from native only means "gecko DOM FS" — that is NOT
+      // enough to skip requesting real YT chrome.
       if (options.requestYoutube !== false && !already) {
-        requestPlayerFullscreen();
+        requestPlayerFullscreen({
+          trustedTap: !!options.trustedTap,
+          reason: options.reason || "enterFullscreen",
+        });
+      } else if (already) {
+        dumpFullscreenState("setUiMode-already");
       }
     } else if (uiMode === "pip") {
       document.documentElement.classList.add("mode-pip");
@@ -2517,13 +2623,27 @@
       setUiMode("fullscreen", {
         requestYoutube: message.requestYoutube !== false,
         alreadyFullscreen: !!message.alreadyFullscreen,
+        trustedTap: !!message.trustedTap,
+        reason: message.reason || "",
       });
     }
-    if (message.type === "queryFullscreen") {
-      reportFullscreenPath("native-tap-verify", isYoutubeFullscreen());
-      if (!isYoutubeFullscreen()) {
-        // One more attempt via API / button after the trusted tap.
-        requestPlayerFullscreen();
+    if (message.type === "queryFullscreen" || message.type === "dumpFullscreen") {
+      const dump = dumpFullscreenState(message.reason || message.type || "query");
+      reportFullscreenPath(
+        message.type === "dumpFullscreen" ? "dump" : "native-tap-verify",
+        !!dump.youtubeFs,
+      );
+      if (!dump.youtubeFs && message.type === "queryFullscreen") {
+        // Exit bare DOM FS if present, then retry with another trusted tap.
+        try {
+          if (document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(() => {});
+          }
+        } catch (_) {}
+        requestPlayerFullscreen({
+          trustedTap: true,
+          reason: "verify-retry",
+        });
       }
     }
     if (message.type === "exitFullscreen") setUiMode("expanded");
