@@ -148,18 +148,33 @@ class PlaybackService : Service() {
         }
         if (intent.hasExtra(EXTRA_POSITION_MS)) {
             val incoming = intent.getLongExtra(EXTRA_POSITION_MS, 0L).coerceAtLeast(0L)
+            val userSeek = intent.getBooleanExtra(EXTRA_USER_SEEK, false)
             val estimated = if (playing && positionAnchorElapsed > 0L) {
                 positionAnchorMs + (SystemClock.elapsedRealtime() - positionAnchorElapsed)
             } else {
                 positionMs
             }
-            // Ignore tiny backwards jumps from stale caches (e.g. debug hook);
-            // still accept seeks (≥5s delta) and any update while paused.
+            // Ignore backwards jumps from stale gecko/page samples while playing.
+            // Large rewinds used to be treated as seeks (≥5s) and jumped the media
+            // card ~15–35s on PiP enter — only EXTRA_USER_SEEK may rewind that far.
             val delta = incoming - estimated
-            if (!playing || delta >= -1500L || kotlin.math.abs(delta) >= 5_000L) {
+            if (!playing || delta >= -1500L || userSeek) {
+                if (delta <= -1500L) {
+                    Log.i(
+                        TAG,
+                        "position update rewind delta=${delta}ms incoming=$incoming " +
+                            "estimated=$estimated userSeek=$userSeek",
+                    )
+                }
                 positionMs = incoming
                 positionAnchorMs = positionMs
                 positionAnchorElapsed = SystemClock.elapsedRealtime()
+            } else {
+                Log.i(
+                    TAG,
+                    "skip rewind position delta=${delta}ms incoming=$incoming " +
+                        "estimated=$estimated",
+                )
             }
         }
         if (intent.hasExtra(EXTRA_DURATION_MS)) {
@@ -411,5 +426,7 @@ class PlaybackService : Service() {
         const val EXTRA_POSITION_MS = "positionMs"
         const val EXTRA_DURATION_MS = "durationMs"
         const val EXTRA_HAS_NEXT = "hasNext"
+        /** True when the position update comes from an intentional user scrub. */
+        const val EXTRA_USER_SEEK = "userSeek"
     }
 }

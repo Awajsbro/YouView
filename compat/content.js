@@ -3086,8 +3086,17 @@
     }
   }
 
-  function seekVideoTo(seconds) {
+  function seekVideoTo(seconds, caller) {
     const target = Number(seconds);
+    const from = caller || "seekVideoTo";
+    const before = (() => {
+      try {
+        const v = videoEl();
+        return v && isFinite(v.currentTime) ? v.currentTime : -1;
+      } catch (_) {
+        return -1;
+      }
+    })();
     // 0 is a valid seek (clear local resume / scrubber to start).
     if (!isFinite(target) || target < 0) {
       return { ok: false, error: "bad-seconds" };
@@ -3095,11 +3104,28 @@
     // Block helper/resume seeks in PiP — stale near-zero samples were seeking
     // backwards. Notification scrub still uses geckoMedia.seekTo on native.
     if (uiMode === "pip") {
+      send({
+        type: "seekTrace",
+        caller: from,
+        blocked: true,
+        reason: "blocked-in-pip",
+        from: before,
+        to: target,
+        uiMode: uiMode,
+      });
       return { ok: false, error: "blocked-in-pip", currentTime: target };
     }
     const video = videoEl();
     const { player } = playerState();
     try {
+      send({
+        type: "seekTrace",
+        caller: from,
+        blocked: false,
+        from: before,
+        to: target,
+        uiMode: uiMode,
+      });
       if (player && typeof player.seekTo === "function") {
         player.seekTo(target, true);
       } else if (video) {
@@ -3134,7 +3160,7 @@
         return Promise.resolve(playVideoIfNeeded((args && args.expectedId) || ""));
       }
       if (op === "seekTo") {
-        return Promise.resolve(seekVideoTo(args && args.seconds));
+        return Promise.resolve(seekVideoTo(args && args.seconds, "callPage.seekTo"));
       }
       if (op === "navigate") {
         return navigateViaPlainLink(
@@ -3414,7 +3440,7 @@
       navigateWatch(nextId, startSeconds);
     }
     if (message.type === "seekTo") {
-      const result = seekVideoTo(message.seconds);
+      const result = seekVideoTo(message.seconds, "message.seekTo");
       send({
         type: "seekApplied",
         ok: !!result.ok,

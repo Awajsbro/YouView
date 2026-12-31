@@ -1481,6 +1481,16 @@ class MainActivity : AppCompatActivity() {
                         "error=${json.optString("error")} id=${json.optString("videoId")}",
                 )
             }
+            "seekTrace" -> {
+                if (fromBrowse) return
+                Log.i(
+                    TAG,
+                    "seekTrace caller=${json.optString("caller")} blocked=${json.optBoolean("blocked")} " +
+                        "from=${json.opt("from")} to=${json.opt("to")} " +
+                        "reason=${json.optString("reason")} uiMode=${json.optString("uiMode")} " +
+                        "pip=$appInPip",
+                )
+            }
             "browseScroll" -> {
                 val y = json.optInt("y", -1)
                 val reason = json.optString("reason")
@@ -2739,13 +2749,16 @@ class MainActivity : AppCompatActivity() {
         } catch (error: Exception) {
             Log.w(TAG, "gecko seekTo failed: ${error.message}")
         }
-        sendHelper(
-            playerSession,
-            JSONObject()
-                .put("type", "seekTo")
-                .put("seconds", target),
-        )
-        startPlaybackService(force = true)
+        // Notification scrub is intentional — allow even while PiP blocks helper seeks.
+        if (!appInPip && !isInPictureInPictureMode) {
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "seekTo")
+                    .put("seconds", target),
+            )
+        }
+        startPlaybackService(force = true, userSeek = true)
     }
 
     /**
@@ -2817,7 +2830,11 @@ class MainActivity : AppCompatActivity() {
         playerHost.postDelayed(mediaPositionTicker, 1000L)
     }
 
-    private fun startPlaybackService(throttle: Boolean = false, force: Boolean = false) {
+    private fun startPlaybackService(
+        throttle: Boolean = false,
+        force: Boolean = false,
+        userSeek: Boolean = false,
+    ) {
         if (!playerOpen && !force) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (throttle && !force && now - lastMediaNotifyElapsed < 900L) return
@@ -2843,6 +2860,7 @@ class MainActivity : AppCompatActivity() {
                 (playbackDurationSec * 1000.0).toLong().coerceAtLeast(0L),
             )
             .putExtra(PlaybackService.EXTRA_HAS_NEXT, hasNext)
+            .putExtra(PlaybackService.EXTRA_USER_SEEK, userSeek)
         try {
             ContextCompat.startForegroundService(this, intent)
         } catch (error: Exception) {
@@ -2870,6 +2888,13 @@ class MainActivity : AppCompatActivity() {
             // setAutoEnterEnabled often wins the race before this hint runs.
             Log.i(TAG, "pipEnter path=autoEnterEnabled (already in PiP at leave-hint)")
             lastPipEnterPath = "autoEnterEnabled"
+            // Latch early so position/seek guards apply before chrome reset.
+            appInPip = true
+            userPausedPlayback = false
+            ignoreUserPauseUntilElapsed =
+                android.os.SystemClock.elapsedRealtime() + 4_000L
+            suppressLocalResumeUntilElapsed =
+                android.os.SystemClock.elapsedRealtime() + 5_000L
         }
     }
 
@@ -3217,41 +3242,87 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun waitForStableLandscapeLayout(layoutGen: Int, onReady: () -> Unit) {
+        val periodMs = 50L
+        val needStableMs = 300L
+        val attempt = object : Runnable {
+            var tries = 0
+            var lastW = 0
+            var lastH = 0
+            var stableMs = 0L
+            override fun run() {
+                if (layoutGen != pipExitLayoutGeneration) return
+                if (appInPip || !playerOpen) return
+                val w = playerView.width
+                val h = playerView.height
+                if (w > h && w > 0 && h > 0) {
+                    if (w == lastW && h == lastH) {
+                        stableMs += periodMs
+                        if (stableMs >= needStableMs) {
+                            Log.i(TAG, "pipExit land stable pv=${w}x$h tries=$tries")
+                            onReady()
+                            return
+                        }
+                    } else {
+                        stableMs = 0L
+                        lastW = w
+                        lastH = h
+                    }
+                } else {
+                    stableMs = 0L
+                    lastW = 0
+                    lastH = 0
+                }
+                if (tries++ < 40) {
+                    playerHost.postDelayed(this, periodMs)
+                } else {
+                    Log.w(TAG, "pipExit land stable timeout pv=${w}x$h — continue")
+                    onReady()
+                }
+            }
+        }
+        playerHost.post(attempt)
+    }
+
     /**
-     * Landscape PiP return: deterministic reset to plain layout, then one
-     * enterFullscreen when GeckoView size actually becomes landscape.
+     * Landscape PiP return mirrors the reliable portrait-return + rotate path:
+     * fully reset to plain (no FS) layout, wait for stable landscape GeckoView,
+     * then call the same [enterFullscreen] sensor routine (not a separate path).
      */
     private fun schedulePipExitLandscapeFullscreen() {
         val layoutGen = ++pipExitLayoutGeneration
         fullscreenAttemptGeneration += 1
+        cancelNativeVideoFit()
+        // Plain layout first — same as a clean portrait PiP exit before FS.
         youtubeFullscreenOk = false
         fullscreen = false
         fullscreenReachedLandscape = false
         holdPortraitFullscreen = false
-        resetPlaybackChrome("pipExit-land", "expanded")
+        if (geckoFullscreen) {
+            ignoreGeckoFsExitUntilElapsed =
+                android.os.SystemClock.elapsedRealtime() + 2_000L
+            clearGeckoFullscreen()
+        }
+        sendHelper(
+            playerSession,
+            JSONObject().put("type", "clearPipChrome").put("reason", "pipExit-land"),
+        )
+        sendHelper(playerSession, JSONObject().put("type", "exitFullscreen"))
+        resetPipAppliedViewChrome()
         applyPlayerLayout()
         pushUiModeFromAppState()
-        armLayoutOnSizeChange("pipExit-land", requireChange = true) { w, h ->
-            if (layoutGen != pipExitLayoutGeneration || appInPip || !playerOpen) return@armLayoutOnSizeChange
-            if (w <= h) {
-                // Still portrait-sized — re-arm once more for landscape.
-                armLayoutOnSizeChange("pipExit-land-retry", requireChange = true) { w2, h2 ->
-                    if (layoutGen != pipExitLayoutGeneration || appInPip || !playerOpen) return@armLayoutOnSizeChange
-                    finishPipExitLandscapeFullscreen(layoutGen, w2, h2)
-                }
-                return@armLayoutOnSizeChange
+        playerView.requestLayout()
+        playerHost.requestLayout()
+        waitForStableLandscapeLayout(layoutGen) {
+            if (layoutGen != pipExitLayoutGeneration || appInPip || !playerOpen) {
+                return@waitForStableLandscapeLayout
             }
-            finishPipExitLandscapeFullscreen(layoutGen, w, h)
+            resetPipAppliedViewChrome()
+            applyPlayerLayout()
+            focusPlayerSession()
+            // Same sensor-rotation fullscreen routine (retries + fallback included).
+            enterFullscreen(requestYoutube = true, fromGecko = false)
         }
-    }
-
-    private fun finishPipExitLandscapeFullscreen(layoutGen: Int, w: Int, h: Int) {
-        if (layoutGen != pipExitLayoutGeneration || appInPip || !playerOpen) return
-        Log.i(TAG, "pipExit land size-ready pv=${w}x$h — enterFullscreen")
-        resetPlaybackChrome("pipExit-land-ready", "expanded")
-        applyPlayerLayout()
-        focusPlayerSession()
-        enterFullscreen(requestYoutube = true, fromGecko = false)
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
@@ -3272,8 +3343,9 @@ class MainActivity : AppCompatActivity() {
             miniPlayer = false
             // Keep immersive host chrome while PiP; page fill waits for size.
             fullscreen = true
+            youtubeFullscreenOk = false
             showPipCoverOverlay()
-            // Deterministic reset NOW; mode-pip fill when surface size is known.
+            // PiP-only chrome reset + fill on real surface size (not rotation/FS path).
             resetPlaybackChrome(
                 reason = if (isLandscape()) "pipEnter-landFs" else "pipEnter-portrait",
                 targetMode = "pip",
@@ -3281,13 +3353,10 @@ class MainActivity : AppCompatActivity() {
             applyPlayerLayout()
             pushUiModeFromAppState()
             publishPipParams("pipEnter")
-            // Portrait PiP often keeps a similar view size — allow fire-now.
-            // Landscape FS→PiP always changes size — require the actual change.
             val requireChange = isLandscape()
             armLayoutOnSizeChange("pipEnter", requireChange = requireChange) { w, h ->
                 applyPipLayoutForSurface(w, h, "pipEnter")
             }
-            // Safety: never leave the black cover forever if size never moves.
             playerHost.postDelayed({
                 if (appInPip && ::pipCover.isInitialized && pipCover.visibility == View.VISIBLE) {
                     val w = playerView.width
@@ -3301,18 +3370,12 @@ class MainActivity : AppCompatActivity() {
             ignoreUserPauseUntilElapsed =
                 android.os.SystemClock.elapsedRealtime() + 4_000L
             lastPlayerUserTouchElapsed = 0L
+            // Keep playback going — do not force a helper play/seek that can
+            // jump to a stale URL t= / local resume position.
             try {
                 geckoMedia?.play()
             } catch (_: Exception) {
             }
-            sendHelper(
-                playerSession,
-                JSONObject()
-                    .put("type", "play")
-                    .put("expectedVideoId", expectedVideoId ?: "")
-                    .put("reason", "pipEnter")
-                    .put("force", true),
-            )
             startPlaybackService(force = true)
             logPipGeometry("pipEnter")
         } else if (playerOpen) {
@@ -3326,17 +3389,13 @@ class MainActivity : AppCompatActivity() {
                 android.os.SystemClock.elapsedRealtime() + 2_500L
             suppressLocalResumeUntilElapsed =
                 android.os.SystemClock.elapsedRealtime() + 5_000L
+            // Undo ALL PiP-only page CSS before any layout / FS logic.
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "clearPipChrome").put("reason", "pipExit"),
+            )
+            restorePipChromeBeforeLayout(pipSavedChrome)
             val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
-            // Restore saved expanded sizes after identity reset (never nativeFit).
-            val saved = pipSavedChrome
-            resetPlaybackChrome("pipExit", "expanded")
-            if (saved != null) {
-                fitBaseW = saved.fitBaseW
-                fitBaseH = saved.fitBaseH
-                expandedPlayerW = saved.expandedPlayerW
-                expandedPlayerH = saved.expandedPlayerH
-                pipSavedChrome = null
-            }
             Log.i(
                 TAG,
                 "pipExit landscape=$landscape fs=$fullscreen geckoFs=$geckoFullscreen " +
@@ -3344,29 +3403,38 @@ class MainActivity : AppCompatActivity() {
                     "scale=${playerView.scaleX} pv=${playerView.width}x${playerView.height} " +
                     "fitBase=${fitBaseW}x$fitBaseH path=$lastPipEnterPath",
             )
-            logPipGeometry("pipExit")
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "dumpPlayerLayout").put("reason", "pipExit"),
+            )
             if (!landscape) {
+                // c8b93f9 portrait exit: clear immersive + one repair cycle.
                 restoreBrowseFocusability()
                 showSystemBars()
-                fullscreen = false
-                youtubeFullscreenOk = false
-                resetPlaybackChrome("pipExit-portrait", "expanded")
-                applyPlayerLayout()
-                pushUiModeFromAppState()
-                armLayoutOnSizeChange("pipExit-portrait", requireChange = true) { _, _ ->
-                    if (appInPip) return@armLayoutOnSizeChange
-                    resetPlaybackChrome("pipExit-portrait-sized", "expanded")
-                    applyPlayerLayout()
-                    pushUiModeFromAppState()
+                playerHost.post {
+                    if (appInPip) return@post
+                    resetPipAppliedViewChrome()
                     sendHelper(
                         playerSession,
                         JSONObject()
-                            .put("type", "checkVideoSize")
+                            .put("type", "clearPipChrome")
                             .put("reason", "pipExit-portrait"),
                     )
+                    if (fullscreen || geckoFullscreen || youtubeFullscreenOk) {
+                        exitFullscreen()
+                    } else {
+                        resetPlayerViewLayout()
+                        applyPlayerLayout()
+                        pushUiModeFromAppState()
+                        schedulePostExitLayoutRepair("pipExit-portrait")
+                    }
                 }
             } else {
-                schedulePipExitLandscapeFullscreen()
+                // Plain reset first, then the normal sensor FS enter once stable.
+                playerHost.post {
+                    if (appInPip || !playerOpen) return@post
+                    schedulePipExitLandscapeFullscreen()
+                }
             }
         } else {
             appInPip = false
@@ -3380,28 +3448,14 @@ class MainActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         clearStalePipIfNeeded("config")
         if (appInPip || isInPictureInPictureMode) {
-            resetPlaybackChrome("config-pip", "pip")
+            // PiP-only: keep MATCH_PARENT + refill when the surface size moves.
+            cancelNativeVideoFit()
+            resetPlayerViewLayout()
             applyPlayerLayout()
             pushUiModeFromAppState()
             publishPipParams("config")
             armLayoutOnSizeChange("config-pip", requireChange = true) { w, h ->
                 applyPipLayoutForSurface(w, h, "config")
-            }
-        } else if (playerOpen && !miniPlayer) {
-            resetPlaybackChrome(
-                "config",
-                if (fullscreen) "fullscreen" else "expanded",
-            )
-            applyPlayerLayout()
-            armLayoutOnSizeChange("config", requireChange = true) { _, _ ->
-                applyPlayerLayout()
-                pushUiModeFromAppState()
-                sendHelper(
-                    playerSession,
-                    JSONObject()
-                        .put("type", "checkVideoSize")
-                        .put("reason", "config"),
-                )
             }
         }
         applyOrientation(newConfig)
@@ -3507,7 +3561,12 @@ class MainActivity : AppCompatActivity() {
             appInPip = false
             hidePipCoverOverlay()
             clearSizeLayoutArm()
-            resetPlaybackChrome("stalePip-$from", if (fullscreen) "fullscreen" else "expanded")
+            cancelNativeVideoFit()
+            // Failed / aborted Home→PiP can leave mode-pip + exited YT FS chrome.
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "clearPipChrome").put("reason", "stalePip-$from"),
+            )
             pushUiModeFromAppState()
         }
     }
@@ -3756,9 +3815,14 @@ class MainActivity : AppCompatActivity() {
                 "trustedOnlyPref=$fullscreenTrustedOnlyPref " +
                 "horizontal=${horizontalVideo()} diag=$lastVideoDiag",
         )
-        // Drop leftover mode-pip / transforms from a refused Home→PiP so YT
+        // Drop leftover mode-pip / plain-layout from a refused Home→PiP so YT
         // chrome (header hide) can enter cleanly on the next manual FS.
-        resetPlaybackChrome("enterFullscreen", "fullscreen")
+        // Do NOT call resetPlaybackChrome here — it exits YT FS and exhausts
+        // the fullscreen enter budget (regression in d93a9a6).
+        sendHelper(
+            playerSession,
+            JSONObject().put("type", "clearPipChrome").put("reason", "enterFullscreen"),
+        )
         fullscreen = true
         miniPlayer = false
         pendingSensorFullscreen = false
@@ -4132,7 +4196,7 @@ class MainActivity : AppCompatActivity() {
         showSystemBars()
         clearGeckoFullscreen()
         restoreBrowseFocusability()
-        resetPlaybackChrome("exitFullscreen", "expanded")
+        resetPlayerViewLayout()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
         if (wasFullscreen || playerOpen) {
@@ -4143,19 +4207,9 @@ class MainActivity : AppCompatActivity() {
                     .put("landscape", stillLandscape),
             )
         }
-        // One layout path when the view size actually settles (not fixed delays).
-        armLayoutOnSizeChange("exitFullscreen", requireChange = true) { _, _ ->
-            if (fullscreen || appInPip || miniPlayer) return@armLayoutOnSizeChange
-            resetPlaybackChrome("exitFullscreen-sized", "expanded")
-            applyPlayerLayout()
-            pushUiModeFromAppState()
-            sendHelper(
-                playerSession,
-                JSONObject()
-                    .put("type", "checkVideoSize")
-                    .put("reason", "exitFullscreen"),
-            )
-        }
+        // c8b93f9 deferred resize path — do not use resetPlaybackChrome / size-arm
+        // here (that broke rotation/manual FS and Back/exit-icon).
+        schedulePostExitLayoutRepair("exitFullscreen")
         // Re-enable sensor once upright (force-portrait path only).
         if (forcePortrait && !stillLandscape) {
             playerHost.postDelayed({
