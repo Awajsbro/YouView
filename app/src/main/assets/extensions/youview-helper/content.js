@@ -42,6 +42,12 @@
   let lastTrustedInputAt = 0;
   /** Remaining YouTube-FS enter attempts for the current native generation. */
   let fullscreenEnterBudget = 0;
+  /**
+   * Inline style properties *we* set on player/video nodes. Never strip YouTube's
+   * own sizing — clearing those left video height 0 (black FS with audio).
+   */
+  const ourStyleProps = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  const ourStyleNodes = [];
   /** Ignore transient pauses right after cold-load confirmation. */
   let ignoreUserPauseUntil = 0;
   /** Throttle media-session position/channel ticks from timeupdate. */
@@ -1989,45 +1995,194 @@
     return false;
   }
 
-  /** Drop leftover height/transform from expanded / nativeFit / portrait sizing. */
-  function clearStalePlayerSizing(reason) {
-    const nodes = [];
+  /** Record an inline style we own so clearOurStyles can remove only that. */
+  function setOurStyle(el, prop, value, important) {
+    if (!el || !el.style || !prop) return;
+    if (ourStyleProps) {
+      let set = ourStyleProps.get(el);
+      if (!set) {
+        set = new Set();
+        ourStyleProps.set(el, set);
+        ourStyleNodes.push(el);
+      }
+      set.add(prop);
+    }
     try {
-      const video = videoEl();
-      if (video) nodes.push(video);
+      el.style.setProperty(prop, value, important ? "important" : "");
+    } catch (_) {}
+  }
+
+  /** Remove only properties we previously set via setOurStyle — never YT's. */
+  function clearOurStyles(reason) {
+    for (let i = 0; i < ourStyleNodes.length; i++) {
+      const el = ourStyleNodes[i];
+      const set = ourStyleProps ? ourStyleProps.get(el) : null;
+      if (!el || !el.style || !set) continue;
+      set.forEach((prop) => {
+        try { el.style.removeProperty(prop); } catch (_) {}
+      });
+      try { ourStyleProps.delete(el); } catch (_) {}
+    }
+    ourStyleNodes.length = 0;
+    if (reason) {
+      send({ type: "strategyLog", strategy: "clearOurStyles", step: reason || "", detail: "" });
+    }
+  }
+
+  function videoRectInfo(el) {
+    if (!el) return null;
+    try {
+      const r = el.getBoundingClientRect();
+      return {
+        left: Math.round(r.left),
+        top: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** Ask YouTube to recompute video metrics without stripping inline styles. */
+  function requestYoutubePlayerResize(reason) {
+    try {
+      window.dispatchEvent(new Event("resize"));
+    } catch (_) {}
+    try {
+      if (typeof window.visualViewport !== "undefined" && window.visualViewport) {
+        window.visualViewport.dispatchEvent(new Event("resize"));
+      }
+    } catch (_) {}
+    const tryUpdate = (node) => {
+      if (!node) return;
+      try {
+        const raw = unwrap(node) || node;
+        if (!raw) return;
+        if (typeof raw.updateSize === "function") raw.updateSize();
+        if (typeof raw.updateVideoSize === "function") raw.updateVideoSize();
+        if (typeof raw.setSize === "function") {
+          const r = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+          if (r && r.width > 0 && r.height > 0) {
+            raw.setSize(Math.round(r.width), Math.round(r.height));
+          }
+        }
+      } catch (_) {}
+    };
+    tryUpdate(playerRootEl());
+    tryUpdate(playerContainerEl());
+    try {
+      tryUpdate(document.getElementById("movie_player"));
+    } catch (_) {}
+    try {
+      tryUpdate(document.querySelector(".html5-video-player"));
+    } catch (_) {}
+    if (reason) {
+      send({
+        type: "strategyLog",
+        strategy: "ytResize",
+        step: reason || "",
+        detail: "",
+      });
+    }
+  }
+
+  /**
+   * Self-check: video rect must be non-zero and fit inside the player.
+   * Logged as videoSizeCheck. On height 0, force a resize/relayout and re-check.
+   */
+  function runVideoSizeCheck(reason) {
+    const player = playerRootEl();
+    const video = videoEl();
+    const playerRect = videoRectInfo(player);
+    const videoRect = videoRectInfo(video);
+    let ok = false;
+    let detail = "missing-el";
+    if (videoRect && playerRect) {
+      if (videoRect.height < 2 || videoRect.width < 2) {
+        detail = "video-zero";
+      } else if (
+        videoRect.height > playerRect.height + 8 ||
+        videoRect.width > playerRect.width + 8
+      ) {
+        detail = "video-overflow";
+      } else {
+        ok = true;
+        detail = "fit";
+      }
+    }
+    send({
+      type: "videoSizeCheck",
+      reason: reason || "",
+      ok: !!ok,
+      detail: detail,
+      playerRect: playerRect,
+      videoRect: videoRect,
+      uiMode: uiMode,
+    });
+    if (!ok && (detail === "video-zero" || detail === "video-overflow")) {
+      requestYoutubePlayerResize(reason || "size-check");
+      setTimeout(() => {
+        const p2 = videoRectInfo(playerRootEl());
+        const v2 = videoRectInfo(videoEl());
+        let ok2 = false;
+        let detail2 = "missing-el";
+        if (v2 && p2) {
+          if (v2.height < 2 || v2.width < 2) detail2 = "video-zero";
+          else if (v2.height > p2.height + 8 || v2.width > p2.width + 8) {
+            detail2 = "video-overflow";
+          } else {
+            ok2 = true;
+            detail2 = "fit";
+          }
+        }
+        send({
+          type: "videoSizeCheck",
+          reason: (reason || "") + ":after-resize",
+          ok: !!ok2,
+          detail: detail2,
+          playerRect: p2,
+          videoRect: v2,
+          uiMode: uiMode,
+        });
+      }, 280);
+    }
+    return ok;
+  }
+
+  function ensureYoutubeVideoLayout(reason) {
+    clearOurStyles(reason);
+    requestYoutubePlayerResize(reason);
+    setTimeout(() => runVideoSizeCheck(reason || "ensure"), 120);
+    setTimeout(() => runVideoSizeCheck((reason || "ensure") + ":late"), 520);
+  }
+
+  function restorePortraitWatchLayout(reason) {
+    const root = document.documentElement;
+    if (root && root.classList) {
+      root.classList.remove(
+        "mode-watch-landscape",
+        "mode-fs",
+        "mode-pip",
+        "mode-mini",
+      );
+    }
+    clearOurStyles(reason || "portrait-restore");
+    try {
+      if (root && root.style) root.style.removeProperty("transform");
+      if (document.body && document.body.style) {
+        document.body.style.removeProperty("transform");
+        document.body.style.removeProperty("left");
+        document.body.style.removeProperty("right");
+      }
     } catch (_) {}
     try {
       const player = playerRootEl();
-      if (player) nodes.push(player);
-      const container = playerContainerEl();
-      if (container && container !== player) nodes.push(container);
-      const wrap = document.querySelector(".html5-video-container");
-      if (wrap) nodes.push(wrap);
+      if (player && typeof player.scrollIntoView === "function") {
+        player.scrollIntoView({ block: "start", inline: "nearest" });
+      }
     } catch (_) {}
-    nodes.forEach((el) => {
-      if (!el || !el.style) return;
-      try {
-        [
-          "height",
-          "width",
-          "max-height",
-          "min-height",
-          "max-width",
-          "min-width",
-          "transform",
-          "top",
-          "left",
-          "right",
-          "bottom",
-          "object-fit",
-        ].forEach((prop) => {
-          try { el.style.removeProperty(prop); } catch (_) {}
-        });
-      } catch (_) {}
-    });
-    if (reason) {
-      send({ type: "strategyLog", strategy: "clearSizing", step: reason || "", detail: "" });
-    }
+    ensureYoutubeVideoLayout(reason || "portrait-restore");
   }
 
   function applyLandscapeWatchFit() {
@@ -2037,7 +2192,10 @@
     if (!root) return;
     if (landscape && onWatch && uiMode !== "fullscreen" && uiMode !== "mini" && uiMode !== "pip") {
       root.classList.add("mode-watch-landscape");
-      clearStalePlayerSizing("landscape-watch");
+      // Do not strip YouTube video inline styles — only our tracked props.
+      clearOurStyles("landscape-watch");
+      requestYoutubePlayerResize("landscape-watch");
+      setTimeout(() => runVideoSizeCheck("landscape-watch"), 150);
     } else {
       root.classList.remove("mode-watch-landscape");
     }
@@ -2224,16 +2382,29 @@
   }
 
   function requestNativeFullscreenTap(reason) {
-    if (isYoutubeFullscreen()) return;
+    if (isYoutubeFullscreen()) {
+      reportFullscreenPath(
+        "native-tap-skip",
+        true,
+        (reason || "fallback") + ":already-fs",
+      );
+      return false;
+    }
     const button = fullscreenButtonRect();
     // Hard rule: never ask native to tap the video surface (seek/pause storm).
     if (!button) {
       reportFullscreenPath(
-        "native-tap-request",
+        "native-tap-skip",
         false,
         (reason || "fallback") + ":no-button",
       );
-      return;
+      send({
+        type: "strategyLog",
+        strategy: "nativeTap",
+        step: "skip",
+        detail: "no-button reason=" + (reason || ""),
+      });
+      return false;
     }
     send({
       type: "fullscreenTapRequest",
@@ -2246,6 +2417,7 @@
       false,
       (reason || "fallback") + ":button",
     );
+    return true;
   }
 
   function consumeFullscreenBudget(reason) {
@@ -2262,7 +2434,10 @@
       // Drop movie_player false-positives before judging success.
       if (!isYoutubeFullscreen()) exitBarePlayerApiFullscreen();
       const ok = isYoutubeFullscreen();
-      if (ok) clearStalePlayerSizing("verify-ok:" + path);
+      if (ok) {
+        // Never strip YT inline video styles — ask the player to resize instead.
+        ensureYoutubeVideoLayout("verify-ok:" + path);
+      }
       const detail =
         "fsEl=" + fullscreenElementId() +
         " exitIcon=" + exitFullscreenIconVisible();
@@ -2275,16 +2450,20 @@
   /**
    * Reproduce the mobile fullscreen button path:
    * 1) reveal controls (button only exists while overlay is shown)
-   * 2) .click() the real ytm fullscreen control in page context
-   * 3) else requestFullscreen on #player-container-id
+   * 2) when allowNativeTap is explicitly true: native tap on the visible FS
+   *    button first (user activation after focused-tab denial)
+   * 3) else .click() the ytm fullscreen control / requestFullscreen on
+   *    #player-container-id
    * Never call movie_player.toggleFullscreen — that yields fsEl=movie_player
    * without mobile exit/gear chrome.
    */
   function requestPlayerFullscreen(opts) {
     const options = opts || {};
+    const wantNativeTap = options.allowNativeTap === true;
     if (isYoutubeFullscreen()) {
       reportFullscreenPath("already", true, "fsEl=" + fullscreenElementId());
       dumpFullscreenState("already");
+      ensureYoutubeVideoLayout("already-fs");
       return true;
     }
     if (!consumeFullscreenBudget(options.reason || "enter")) {
@@ -2292,7 +2471,7 @@
     }
     exitBarePlayerApiFullscreen();
     document.documentElement.classList.remove("mode-watch-landscape");
-    clearStalePlayerSizing("before-fs:" + (options.reason || ""));
+    clearOurStyles("before-fs:" + (options.reason || ""));
     dumpFullscreenState("before-enter:" + (options.reason || ""));
     revealPlayerControls();
 
@@ -2301,13 +2480,52 @@
       verifyYoutubeFullscreenSoon(path + "-verify", () => {
         if (!isYoutubeFullscreen()) exitBarePlayerApiFullscreen();
         if (fullscreenEnterBudget <= 0) return;
-        // One bounded follow-up attempt from the remaining budget.
+        // Follow-ups keep the same native-tap intent; do not widen the budget
+        // into a click-only storm.
         requestPlayerFullscreen({
           reason: path + "-miss",
-          allowNativeTap: options.allowNativeTap !== false,
+          allowNativeTap: wantNativeTap,
         });
       });
     };
+
+    // After focused-tab denials, a real touch on the visible FS button is the
+    // activation path — .click() alone often succeeds as a DOM click but leaves
+    // Gecko denying requestFullscreen, so native taps never fired before.
+    if (wantNativeTap) {
+      setTimeout(() => {
+        if (isYoutubeFullscreen()) return;
+        revealPlayerControls();
+        if (requestNativeFullscreenTap(options.reason || "native-tap")) {
+          finishWithVerify("native-tap");
+          return;
+        }
+        // Button missing — one more reveal, then container / click fallback.
+        setTimeout(() => {
+          if (isYoutubeFullscreen()) return;
+          revealPlayerControls();
+          if (requestNativeFullscreenTap((options.reason || "native-tap") + "-retry")) {
+            finishWithVerify("native-tap-retry");
+            return;
+          }
+          if (clickFullscreenButton()) {
+            finishWithVerify("youtube-button-after-tap-miss");
+            return;
+          }
+          if (tryPlayerContainerFullscreen()) {
+            finishWithVerify("player-container-after-tap-miss");
+            return;
+          }
+          reportFullscreenPath(
+            "native-tap-give-up",
+            false,
+            "fsEl=" + fullscreenElementId() + " reason=" + (options.reason || ""),
+          );
+          dumpFullscreenState("native-tap-give-up");
+        }, 220);
+      }, 160);
+      return false;
+    }
 
     // Controls often paint a frame after reveal — try click now and again shortly.
     if (clickFullscreenButton()) {
@@ -2326,13 +2544,6 @@
       if (tryPlayerContainerFullscreen()) {
         finishWithVerify("player-container");
         return;
-      }
-      if (options.allowNativeTap !== false) {
-        const btn = fullscreenButtonRect();
-        if (btn) {
-          requestNativeFullscreenTap(options.reason || "no-button-yet");
-          return;
-        }
       }
       reportFullscreenPath(
         "no-button-give-up",
@@ -2399,28 +2610,37 @@
     uiMode = mode || "expanded";
     if (uiMode === "fullscreen") {
       document.documentElement.classList.add("mode-fs");
-      clearStalePlayerSizing("setUiMode-fs");
+      clearOurStyles("setUiMode-fs");
       const already = isYoutubeFullscreen();
       // alreadyFullscreen from native only means "gecko DOM FS" — that is NOT
       // enough to skip requesting real YT chrome.
       if (options.requestYoutube !== false && !already) {
         requestPlayerFullscreen({
           reason: options.reason || "enterFullscreen",
-          allowNativeTap: options.allowNativeTap !== false,
+          // Strict: only when native explicitly asks (focused-tab recovery).
+          allowNativeTap: options.allowNativeTap === true,
         });
       } else if (already) {
-        clearStalePlayerSizing("already-fs");
+        ensureYoutubeVideoLayout("already-fs");
         dumpFullscreenState("setUiMode-already");
       }
     } else if (uiMode === "pip") {
       document.documentElement.classList.add("mode-pip");
       if (document.fullscreenElement) exitPlayerFullscreen();
+      setTimeout(() => runVideoSizeCheck("pip"), 200);
     } else if (uiMode === "mini") {
       document.documentElement.classList.add("mode-mini");
       if (document.fullscreenElement) exitPlayerFullscreen();
+      setTimeout(() => runVideoSizeCheck("mini"), 200);
     } else {
       if (document.fullscreenElement) exitPlayerFullscreen();
-      applyLandscapeWatchFit();
+      const landscape = window.innerWidth > window.innerHeight;
+      if (landscape) {
+        applyLandscapeWatchFit();
+      } else {
+        restorePortraitWatchLayout("setUiMode-expanded");
+      }
+      setTimeout(() => runVideoSizeCheck("expanded"), 200);
     }
     ensurePullHandle();
     ensureWatchQueueButton();
@@ -2935,8 +3155,22 @@
         alreadyFullscreen: !!message.alreadyFullscreen,
         trustedTap: false,
         reason: message.reason || "",
-        allowNativeTap: message.allowNativeTap !== false,
+        allowNativeTap: message.allowNativeTap === true,
       });
+    }
+    if (message.type === "forceNativeFullscreenTap") {
+      revealPlayerControls();
+      const ok = requestNativeFullscreenTap(message.reason || "force-native-tap");
+      if (!ok) {
+        dumpFullscreenState("force-native-tap-miss");
+      }
+    }
+    if (message.type === "ensureVideoLayout" || message.type === "checkVideoSize") {
+      if (message.type === "ensureVideoLayout") {
+        ensureYoutubeVideoLayout(message.reason || "native");
+      } else {
+        runVideoSizeCheck(message.reason || "native");
+      }
     }
     if (message.type === "queryFullscreen" || message.type === "dumpFullscreen") {
       const dump = dumpFullscreenState(message.reason || message.type || "query");
@@ -2946,11 +3180,15 @@
       );
       // Never recursively re-enter the tap/API path from verify — that caused
       // the runaway native-tap storm. Native owns the bounded retry budget.
+      if (dump && dump.youtubeFs) {
+        runVideoSizeCheck(message.reason || message.type || "query");
+      }
     }
     if (message.type === "exitFullscreen") {
+      // setUiMode picks landscape-watch vs portrait restore from the viewport
+      // (native may already have forced USER_PORTRAIT after Back).
       setUiMode("expanded");
-      applyLandscapeWatchFit();
-      clearStalePlayerSizing("exitFullscreen");
+      setTimeout(() => runVideoSizeCheck("exitFullscreen"), 250);
     }
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");
@@ -3116,6 +3354,8 @@
       lastVideoId = id;
       endedSentFor = "";
       reportState({ type: "videoChanged" });
+      setTimeout(() => ensureYoutubeVideoLayout("advance"), 400);
+      setTimeout(() => runVideoSizeCheck("advance:late"), 900);
     }
   }
 

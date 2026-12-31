@@ -16,6 +16,7 @@ import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -96,9 +97,18 @@ class MainActivity : AppCompatActivity() {
     /**
      * After Back / YT exit while the device is still landscape, keep portrait
      * locked until the phone is actually upright so applyOrientation cannot
-     * re-enter fullscreen ~1s later.
+     * re-enter fullscreen ~1s later. Cleared only by [portraitUnlockListener]
+     * (physical upright) — never by a USER_PORTRAIT config flicker.
      */
     private var lockPortraitAfterFsExit = false
+    private var portraitUnlockListener: OrientationEventListener? = null
+    /** Last visible ytm FS button rect from helper dumps (css coords). */
+    private var lastFsButtonX = 0f
+    private var lastFsButtonY = 0f
+    private var lastFsButtonW = 0.0
+    private var lastFsButtonH = 0.0
+    private var lastFsButtonAtElapsed = 0L
+    private var lastNativeTapRequestAtElapsed = 0L
     /** Ignore transient video-pause → userPaused right after playbackConfirmed. */
     private var playbackConfirmedAtElapsed = 0L
     /** Extra grace during orientation / FS exit so YT's rotate-pause is not sticky. */
@@ -1172,6 +1182,18 @@ class MainActivity : AppCompatActivity() {
             }
             "fullscreenDump" -> {
                 if (fromBrowse) return
+                val button = json.optJSONObject("button")
+                if (button != null &&
+                    button.optDouble("w", 0.0) >= 2.0 &&
+                    button.optDouble("h", 0.0) >= 2.0
+                ) {
+                    lastFsButtonX = button.optDouble("x").toFloat()
+                    lastFsButtonY = button.optDouble("y").toFloat()
+                    lastFsButtonW = button.optDouble("w", 0.0)
+                    lastFsButtonH = button.optDouble("h", 0.0)
+                    lastFsButtonAtElapsed = android.os.SystemClock.elapsedRealtime()
+                }
+                val videoRect = json.optJSONObject("videoRect")
                 Log.i(
                     TAG,
                     "fullscreenDump reason=${json.optString("reason")} " +
@@ -1181,8 +1203,8 @@ class MainActivity : AppCompatActivity() {
                         "fsEl=${json.optString("fullscreenElement")} " +
                         "classes=${json.optString("playerClasses").take(120)} " +
                         "player=${json.optJSONObject("playerRect")} " +
-                        "video=${json.optJSONObject("videoRect")} " +
-                        "button=${json.optJSONObject("button")} " +
+                        "video=$videoRect " +
+                        "button=$button " +
                         "viewport=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
                         "uiMode=${json.optString("uiMode")} " +
                         "nativeFit=$nativeVideoFit geckoFs=$geckoFullscreen " +
@@ -1205,10 +1227,33 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     Log.i(TAG, "fullscreenDump ignore bare movie_player FS fsEl=$fsEl")
                 }
+                // Black FS / PiP: height 0 means YT sizing was stripped or stale.
+                if (videoRect != null && videoRect.optDouble("height", -1.0) < 2.0) {
+                    requestEnsureVideoLayout("dump-zero:${json.optString("reason")}")
+                }
             }
             "fullscreenTapRequest" -> {
                 if (fromBrowse) return
+                lastNativeTapRequestAtElapsed = android.os.SystemClock.elapsedRealtime()
                 handleFullscreenTapRequest(json)
+            }
+            "videoSizeCheck" -> {
+                if (fromBrowse) return
+                val ok = json.optBoolean("ok", false)
+                Log.i(
+                    TAG,
+                    "videoSizeCheck reason=${json.optString("reason")} ok=$ok " +
+                        "detail=${json.optString("detail")} " +
+                        "player=${json.optJSONObject("playerRect")} " +
+                        "video=${json.optJSONObject("videoRect")} " +
+                        "uiMode=${json.optString("uiMode")}",
+                )
+                if (!ok && json.optString("detail") == "video-zero") {
+                    // Helper already resized once; nudge again from native side.
+                    playerHost.postDelayed({
+                        requestEnsureVideoLayout("native-followup:${json.optString("reason")}")
+                    }, 350L)
+                }
             }
             "userPlay" -> {
                 if (fromBrowse) return
@@ -2698,6 +2743,7 @@ class MainActivity : AppCompatActivity() {
             showSystemBars()
             applyPlayerLayout()
             sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
+            requestEnsureVideoLayout("pipExit")
             applyOrientation(newConfig)
         }
     }
@@ -2711,18 +2757,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyOrientation(config: Configuration) {
         val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
-        // After deliberate FS exit while still holding the phone in landscape,
-        // stay portrait-locked until the device is upright — then re-enable sensor.
+        // After deliberate FS exit, USER_PORTRAIT can report a fake portrait while
+        // the phone is still landscape. Never clear the lock here — only the
+        // OrientationEventListener unlocks on physical upright.
         if (lockPortraitAfterFsExit) {
-            if (!landscape) {
-                lockPortraitAfterFsExit = false
-                if (!holdPortraitFullscreen && !fullscreen) {
-                    requestedOrientation = preferredSensorOrientation()
-                }
-            } else {
-                // Still landscape physically — do not re-enter.
-                return
-            }
+            Log.i(
+                TAG,
+                "applyOrientation skipped (lockPortraitAfterFsExit) " +
+                    "configLandscape=$landscape fs=$fullscreen",
+            )
+            return
         }
         if (fullscreen && landscape) {
             fullscreenReachedLandscape = true
@@ -3003,6 +3047,7 @@ class MainActivity : AppCompatActivity() {
         fullscreen = true
         miniPlayer = false
         lockPortraitAfterFsExit = false
+        clearPortraitUnlockListener()
         if (!already) {
             fullscreenNativeTapAttempts = 0
             realFullscreenRescueAttempts = 0
@@ -3090,6 +3135,73 @@ class MainActivity : AppCompatActivity() {
             "youtubeFullscreen confirmed source=$source clearedFit=$hadFit " +
                 "scale=${playerView.scaleX} player=${playerView.width}x${playerView.height}",
         )
+        // YT owns video inline styles — ask it to resize so height matches player.
+        requestEnsureVideoLayout("fsConfirmed:$source")
+    }
+
+    private fun requestEnsureVideoLayout(reason: String) {
+        if (!playerOpen) return
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "ensureVideoLayout")
+                .put("reason", reason),
+        )
+    }
+
+    /** Stop listening for physical upright after FS exit. */
+    private fun clearPortraitUnlockListener() {
+        try {
+            portraitUnlockListener?.disable()
+        } catch (_: Exception) {
+        }
+        portraitUnlockListener = null
+    }
+
+    /**
+     * Keep USER_PORTRAIT until the device is physically upright, then re-enable
+     * sensor. Avoids the Back→FS bounce caused by clearing lock on a fake
+     * portrait Configuration while the phone is still landscape.
+     */
+    private fun armPortraitUnlockAfterFsExit() {
+        clearPortraitUnlockListener()
+        lockPortraitAfterFsExit = true
+        val listener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (!lockPortraitAfterFsExit) {
+                    disable()
+                    return
+                }
+                if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return
+                val upright =
+                    orientation <= 30 ||
+                        orientation >= 330 ||
+                        (orientation in 150..210)
+                if (!upright) return
+                Log.i(TAG, "portrait unlock after FS exit orientation=$orientation")
+                lockPortraitAfterFsExit = false
+                clearPortraitUnlockListener()
+                if (!fullscreen && !holdPortraitFullscreen) {
+                    requestedOrientation = preferredSensorOrientation()
+                }
+            }
+        }
+        portraitUnlockListener = listener
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+        } else {
+            Log.w(TAG, "portrait unlock listener unavailable — using timed suppress only")
+            // Fallback: keep lock + long suppress; clear after a long delay only
+            // if config reports portrait without forcing USER_PORTRAIT bounce.
+            playerHost.postDelayed({
+                if (!lockPortraitAfterFsExit) return@postDelayed
+                if (isLandscape()) return@postDelayed
+                lockPortraitAfterFsExit = false
+                if (!fullscreen) {
+                    requestedOrientation = preferredSensorOrientation()
+                }
+            }, 8_000L)
+        }
     }
 
     /**
@@ -3220,8 +3332,71 @@ class MainActivity : AppCompatActivity() {
                     resetBudget = true,
                     allowNativeTap = nativeTap,
                 )
+                if (nativeTap) {
+                    // If the helper never asks for a tap (button miss / click path),
+                    // force the native-tap path and log why it was skipped.
+                    playerHost.postDelayed({
+                        maybeForceNativeFullscreenTap(
+                            reason = "retry-$delayMs-watchdog",
+                            gen = gen,
+                        )
+                    }, 450L)
+                }
             }, delayMs)
         }
+    }
+
+    /**
+     * Ensure the 1–2 native FS-button taps actually run after focus denials.
+     * Logs skip reasons when the button rect is missing.
+     */
+    private fun maybeForceNativeFullscreenTap(reason: String, gen: Int) {
+        if (gen != fullscreenAttemptGeneration) return
+        if (!canRunFullscreenHelpers()) return
+        if (!fullscreen || youtubeFullscreenOk) return
+        if (fullscreenNativeTapAttempts >= FullscreenEnterPolicy.MAX_NATIVE_TAPS) {
+            Log.i(TAG, "native tap watchdog skip reason=$reason budget-exhausted")
+            return
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastNativeTapRequestAtElapsed < 400L && fullscreenNativeTapAttempts > 0) {
+            Log.i(TAG, "native tap watchdog skip reason=$reason already-requested")
+            return
+        }
+        val buttonFresh = now - lastFsButtonAtElapsed < 6_000L &&
+            lastFsButtonW >= 2.0 &&
+            lastFsButtonH >= 2.0
+        if (buttonFresh) {
+            Log.w(
+                TAG,
+                "native tap watchdog forcing cached button reason=$reason " +
+                    "css=${lastFsButtonX}x$lastFsButtonY",
+            )
+            handleFullscreenTapRequest(
+                JSONObject()
+                    .put("reason", reason)
+                    .put(
+                        "button",
+                        JSONObject()
+                            .put("x", lastFsButtonX.toDouble())
+                            .put("y", lastFsButtonY.toDouble())
+                            .put("w", lastFsButtonW)
+                            .put("h", lastFsButtonH),
+                    ),
+            )
+            return
+        }
+        Log.w(
+            TAG,
+            "native tap watchdog: no cached button — asking helper reason=$reason " +
+                "lastBtnAge=${if (lastFsButtonAtElapsed == 0L) -1 else now - lastFsButtonAtElapsed}",
+        )
+        sendHelper(
+            playerSession,
+            JSONObject()
+                .put("type", "forceNativeFullscreenTap")
+                .put("reason", reason),
+        )
     }
 
     /**
@@ -3424,11 +3599,15 @@ class MainActivity : AppCompatActivity() {
         // Force portrait chrome when leaving FS so YT's exit button cannot leave us
         // stuck in landscape with immersive bars hidden.
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
-        // While the device is still landscape, keep portrait locked until upright
-        // so sensor policy cannot bounce us back into fullscreen.
-        lockPortraitAfterFsExit = stillLandscape
         val now = android.os.SystemClock.elapsedRealtime()
-        suppressFullscreenUntilElapsed = now + if (stillLandscape) 2500L else 1200L
+        // Long suppress while still landscape; lock stays until physical upright.
+        suppressFullscreenUntilElapsed = now + if (stillLandscape) 12_000L else 1200L
+        if (stillLandscape) {
+            armPortraitUnlockAfterFsExit()
+        } else {
+            lockPortraitAfterFsExit = false
+            clearPortraitUnlockListener()
+        }
         // Keep watch expanded if Back races a helper collapse.
         suppressCollapseUntilElapsed = now + 1000L
         showSystemBars()
@@ -3453,13 +3632,16 @@ class MainActivity : AppCompatActivity() {
                     .put("landscape", stillLandscape),
             )
         }
-        // Only re-enable sensor once upright (or immediately if already portrait).
+        // Portrait exit: restore clean expanded layout (no leftover landscape CSS).
         if (!stillLandscape) {
+            requestEnsureVideoLayout("exitFullscreen-portrait")
             playerHost.postDelayed({
                 if (!fullscreen && !lockPortraitAfterFsExit) {
                     requestedOrientation = preferredSensorOrientation()
                 }
             }, 400L)
+        } else {
+            requestEnsureVideoLayout("exitFullscreen-landscape")
         }
     }
 
@@ -3667,6 +3849,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        clearPortraitUnlockListener()
         debugHookReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}
             debugHookReceiver = null
