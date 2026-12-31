@@ -2072,8 +2072,10 @@
   /**
    * Clear horizontal scroll / leftover transforms that leave the watch page
    * shifted after landscape FS → portrait (e.g. player left 52 in a 414 viewport).
+   * With forceRelayout, also fire orientationchange + briefly toggle the landscape
+   * watch class so YT recomputes player geometry without a reload.
    */
-  function resetPageLayout(reason) {
+  function resetPageLayout(reason, forceRelayout) {
     try {
       const y = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
       window.scrollTo(0, y);
@@ -2094,6 +2096,22 @@
         video.style.transform = "";
       }
     } catch (_) {}
+    if (forceRelayout) {
+      try {
+        window.dispatchEvent(new Event("orientationchange"));
+      } catch (_) {}
+      try {
+        const root = document.documentElement;
+        if (root) {
+          const had = root.classList.contains("mode-watch-landscape");
+          if (had) root.classList.remove("mode-watch-landscape");
+          else root.classList.add("mode-watch-landscape");
+          // Force a style flush, then restore the correct class for this viewport.
+          void root.offsetWidth;
+          applyLandscapeWatchFit();
+        }
+      } catch (_) {}
+    }
     dispatchPlayerResize(reason || "resetPageLayout");
   }
 
@@ -2977,7 +2995,7 @@
       dispatchPlayerResize(message.reason || "native");
     }
     if (message.type === "resetPageLayout") {
-      resetPageLayout(message.reason || "native");
+      resetPageLayout(message.reason || "native", !!message.forceRelayout);
     }
     if (message.type === "queryFullscreen" || message.type === "dumpFullscreen") {
       const dump = dumpFullscreenState(message.reason || message.type || "query");
@@ -2991,7 +3009,7 @@
     }
     if (message.type === "exitFullscreen") {
       setUiMode("expanded");
-      setTimeout(() => resetPageLayout("exitFullscreen"), 250);
+      setTimeout(() => resetPageLayout("exitFullscreen", true), 250);
     }
     if (message.type === "restoreBrowseScroll") {
       restoreBrowseScroll(message.y, message.reason || "native");

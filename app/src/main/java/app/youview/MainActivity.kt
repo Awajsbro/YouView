@@ -82,6 +82,12 @@ class MainActivity : AppCompatActivity() {
     private var playerOpen = false
     private var miniPlayer = false
     private var fullscreen = false
+    /**
+     * App-owned PiP latch. Android's [isInPictureInPictureMode] can lag after
+     * return; we clear this in onPictureInPictureModeChanged(false) and whenever
+     * a safety net sees Android already out of PiP.
+     */
+    private var appInPip = false
     /** True only while GeckoSession reports DOM/content fullscreen. */
     private var geckoFullscreen = false
     /** True after this fullscreen session has been in landscape at least once. */
@@ -1244,13 +1250,11 @@ class MainActivity : AppCompatActivity() {
                         detail == "undersized-viewport"
                     )
                 ) {
-                    if (!fullscreen && !miniPlayer && !isInPictureInPictureMode) {
-                        // Start/restart spaced repairs only when none are in flight —
-                        // stacking on every check burned the budget in <250ms.
-                        if (!layoutRepairActive) {
-                            schedulePostExitLayoutRepair("size-check:$detail")
-                        }
-                    } else {
+                    // One-shot resize only — never self-rearm a full repair cycle
+                    // from size-check (that burned 65+ cycles and slowed the emulator).
+                    if (!fullscreen && !miniPlayer && !appInPip) {
+                        requestPlayerResize("size-check:$detail")
+                    } else if (fullscreen) {
                         requestPlayerResize("size-check:$detail")
                     }
                 } else if (ok && layoutRepairActive) {
@@ -2158,9 +2162,9 @@ class MainActivity : AppCompatActivity() {
         suppressFullscreenUntilElapsed = 0L
         queuePanel.visibility = View.GONE
         applyPlayerLayout()
-        sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
+        pushUiModeFromAppState()
         applyOrientation(resources.configuration)
-        if (!fullscreen && !isInPictureInPictureMode) {
+        if (!fullscreen && !appInPip) {
             schedulePostExitLayoutRepair("expanded")
         }
     }
@@ -2177,6 +2181,7 @@ class MainActivity : AppCompatActivity() {
         suppressFullscreenUntilElapsed = 0L
         suppressFullscreenUntilPortrait = false
         lockPortraitAfterFsExit = false
+        appInPip = false
         layoutRepairGeneration += 1
         layoutRepairActive = false
         requestedOrientation = preferredSensorOrientation()
@@ -2516,7 +2521,7 @@ class MainActivity : AppCompatActivity() {
         Log.i(
             TAG,
             "autoAdvance reason=$reason next=${next.videoId} " +
-                "mini=$miniPlayer fs=$fullscreen pip=${isInPictureInPictureMode} " +
+                "mini=$miniPlayer fs=$fullscreen pip=$appInPip " +
                 "remaining=${queueStore.snapshot().size}",
         )
         // Keep mini / immersive / PiP chrome; queue advance must not bounce UI.
@@ -2707,7 +2712,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun canRunFullscreenHelpers(): Boolean {
-        if (isInPictureInPictureMode) return false
+        if (effectivelyInPip()) return false
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
         if (!playerOpen || miniPlayer) return false
         return true
@@ -2734,14 +2739,22 @@ class MainActivity : AppCompatActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
+            appInPip = true
             cancelPendingFullscreenWork("pipEnter")
             pendingSensorFullscreen = false
             miniPlayer = false
             fullscreen = true
             youtubeFullscreenOk = false
             nativeVideoFit = true
+            // Drop DOM FS for the PiP surface — keeping it across PiP leaves a
+            // landscape inline player when we later exit to portrait.
+            if (geckoFullscreen) {
+                ignoreGeckoFsExitUntilElapsed =
+                    android.os.SystemClock.elapsedRealtime() + 2_000L
+                clearGeckoFullscreen()
+            }
             applyPlayerLayout()
-            sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "pip"))
+            pushUiModeFromAppState()
             playing = true
             userPausedPlayback = false
             geckoMedia?.play()
@@ -2749,22 +2762,55 @@ class MainActivity : AppCompatActivity() {
             startPlaybackService()
             scheduleVideoFitTransform()
         } else if (playerOpen) {
-            fullscreen = false
+            // Always clear the app latch first — Android's API can lag.
+            appInPip = false
             cancelNativeVideoFit()
-            fullscreenReachedLandscape = false
-            holdPortraitFullscreen = false
-            restoreBrowseFocusability()
-            showSystemBars()
-            resetPlayerViewLayout()
-            applyPlayerLayout()
-            sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
-            applyOrientation(newConfig)
-            schedulePostExitLayoutRepair("pipExit")
+            val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+            Log.i(
+                TAG,
+                "pipExit landscape=$landscape fs=$fullscreen geckoFs=$geckoFullscreen " +
+                    "youtubeOk=$youtubeFullscreenOk",
+            )
+            if (!landscape) {
+                // Portrait: leave immersive the same way a clean sensor portrait
+                // exit does (clears gecko/DOM FS + one repair cycle).
+                restoreBrowseFocusability()
+                showSystemBars()
+                if (fullscreen || geckoFullscreen || youtubeFullscreenOk) {
+                    exitFullscreen()
+                } else {
+                    resetPlayerViewLayout()
+                    applyPlayerLayout()
+                    pushUiModeFromAppState()
+                    schedulePostExitLayoutRepair("pipExit-portrait")
+                }
+            } else {
+                // Landscape: stay in real fullscreen (not nativeFit leftover).
+                fullscreenReachedLandscape = true
+                holdPortraitFullscreen = false
+                youtubeFullscreenOk = false
+                fullscreen = true
+                hideSystemBars()
+                resetPlayerViewLayout()
+                applyPlayerLayout()
+                findViewById<View>(R.id.root).requestApplyInsets()
+                focusPlayerSession()
+                if (geckoFullscreen) {
+                    ignoreGeckoFsExitUntilElapsed =
+                        android.os.SystemClock.elapsedRealtime() + 2_000L
+                    clearGeckoFullscreen()
+                }
+                pushUiModeFromAppState()
+                enterFullscreen(requestYoutube = true, fromGecko = false)
+            }
+        } else {
+            appInPip = false
         }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        clearStalePipIfNeeded("config")
         applyOrientation(newConfig)
     }
 
@@ -2852,13 +2898,38 @@ class MainActivity : AppCompatActivity() {
         }
         if (playerOpen && !fullscreen) {
             applyPlayerLayout()
-            if (!miniPlayer && !isInPictureInPictureMode) {
-                // Portrait after landscape PiP/FS often needs a fresh repair window.
-                schedulePostExitLayoutRepair(
-                    if (landscape) "orientation-landscape" else "orientation-portrait",
-                )
-            }
         }
+    }
+
+    /** Prefer the app latch so a sticky Activity PiP flag cannot block FS forever. */
+    private fun effectivelyInPip(): Boolean = appInPip
+
+    /**
+     * When Android already reports out of PiP, drop any stale app latch and
+     * push a fresh uiMode to the helper.
+     */
+    private fun clearStalePipIfNeeded(from: String) {
+        if (appInPip && !isInPictureInPictureMode) {
+            Log.i(TAG, "clear stale pip flag from=$from")
+            appInPip = false
+            cancelNativeVideoFit()
+            pushUiModeFromAppState()
+        }
+    }
+
+    /** Recompute helper uiMode from current app chrome (never leave mode=pip stuck). */
+    private fun pushUiModeFromAppState() {
+        if (!playerOpen) return
+        val mode = when {
+            appInPip -> "pip"
+            miniPlayer -> "mini"
+            fullscreen -> "fullscreen"
+            else -> "expanded"
+        }
+        sendHelper(
+            playerSession,
+            JSONObject().put("type", "setUiMode").put("mode", mode),
+        )
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -3064,7 +3135,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterFullscreen(requestYoutube: Boolean = true, fromGecko: Boolean = false) {
         if (!playerOpen) return
-        if (isInPictureInPictureMode) {
+        clearStalePipIfNeeded("enterFullscreen")
+        if (effectivelyInPip()) {
             Log.i(TAG, "enterFullscreen ignored (pip)")
             return
         }
@@ -3207,7 +3279,7 @@ class MainActivity : AppCompatActivity() {
         )
         playerHost.post {
             if (gen != layoutRepairGeneration) return@post
-            if (fullscreen || miniPlayer || isInPictureInPictureMode) {
+            if (fullscreen || miniPlayer || appInPip) {
                 layoutRepairActive = false
                 return@post
             }
@@ -3219,7 +3291,7 @@ class MainActivity : AppCompatActivity() {
         delays.forEachIndexed { index, delayMs ->
             playerHost.postDelayed({
                 if (gen != layoutRepairGeneration) return@postDelayed
-                if (fullscreen || miniPlayer || isInPictureInPictureMode) {
+                if (fullscreen || miniPlayer || appInPip) {
                     layoutRepairActive = false
                     return@postDelayed
                 }
@@ -3236,13 +3308,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun runLayoutRepairPass(reason: String, gen: Int) {
         if (gen != layoutRepairGeneration) return
-        if (!playerOpen || fullscreen || miniPlayer || isInPictureInPictureMode) return
+        if (!playerOpen || fullscreen || miniPlayer || appInPip) return
         resetPlayerViewLayout()
         sendHelper(
             playerSession,
             JSONObject()
                 .put("type", "resetPageLayout")
-                .put("reason", reason),
+                .put("reason", reason)
+                .put("forceRelayout", true),
         )
         requestPlayerResize(reason)
         sendHelper(
@@ -3615,6 +3688,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        clearStalePipIfNeeded("onResume")
         if (::prefs.isInitialized) {
             applyTabVisibility(selectFirstVisible = false)
             pushPrefsToHelper()
@@ -3634,6 +3708,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 refreshPlayerSurface()
             }
+            if (!appInPip) pushUiModeFromAppState()
         } else if (::browseView.isInitialized) {
             refreshBrowseSurface()
         }
