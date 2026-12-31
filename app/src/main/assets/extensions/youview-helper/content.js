@@ -2005,6 +2005,18 @@
    * GeckoView/window size after MATCH_PARENT — not a leftover landscape FS page.
    * Optional surfaceW/H from native: fail if CSS viewport is still the old FS size.
    */
+  function visualViewportSize() {
+    try {
+      if (window.visualViewport) {
+        return {
+          w: Math.round(window.visualViewport.width || 0),
+          h: Math.round(window.visualViewport.height || 0),
+        };
+      }
+    } catch (_) {}
+    return { w: 0, h: 0 };
+  }
+
   function runVideoSizeCheck(reason, surfaceW, surfaceH) {
     const player = playerRootEl();
     const video = videoEl();
@@ -2012,7 +2024,9 @@
     const videoRect = videoRectInfo(video);
     const vw = window.innerWidth || 0;
     const vh = window.innerHeight || 0;
+    const vv = visualViewportSize();
     const surfW = Number(surfaceW) || 0;
+    const surfH = Number(surfaceH) || 0;
     let ok = false;
     let detail = "missing-el";
     if (videoRect && playerRect) {
@@ -2088,8 +2102,11 @@
       videoRect: videoRect,
       innerWidth: vw,
       innerHeight: vh,
+      visualViewportW: vv.w,
+      visualViewportH: vv.h,
+      devicePixelRatio: Number(window.devicePixelRatio) || 1,
       surfaceWidth: surfW || 0,
-      surfaceHeight: Number(surfaceH) || 0,
+      surfaceHeight: surfH || 0,
       uiMode: uiMode,
     });
     return ok;
@@ -2099,15 +2116,21 @@
     const player = playerRootEl();
     const container = playerContainerEl();
     const video = videoEl();
+    const vv = visualViewportSize();
+    const root = document.documentElement;
     send({
       type: "playerLayoutDump",
       reason: reason || "",
       innerWidth: window.innerWidth || 0,
       innerHeight: window.innerHeight || 0,
+      visualViewportW: vv.w,
+      visualViewportH: vv.h,
+      devicePixelRatio: Number(window.devicePixelRatio) || 1,
       playerRect: videoRectInfo(player),
       videoRect: videoRectInfo(video),
       containerRect: videoRectInfo(container),
       playerClasses: player ? String(player.className || "").slice(0, 200) : "",
+      htmlClass: root ? String(root.className || "").slice(0, 200) : "",
       containerStyle: container ? String(container.getAttribute("style") || "").slice(0, 200) : "",
       videoStyle: video ? String(video.getAttribute("style") || "").slice(0, 200) : "",
       uiMode: uiMode,
@@ -2119,6 +2142,15 @@
    * reload the watch URL at the current time (keep pause + queue on the native side).
    */
   function recoverPlayerLayout(reason) {
+    if (uiMode === "pip") {
+      send({
+        type: "layoutRecover",
+        method: "skip-pip",
+        reason: reason || "",
+        detail: "no-seek-in-pip",
+      });
+      return;
+    }
     dumpPlayerLayoutState("before-recover:" + (reason || ""));
     const container = playerContainerEl() || playerRootEl();
     const rect = container ? container.getBoundingClientRect() : null;
@@ -2568,49 +2600,151 @@
   function clearPipPageChrome(reason) {
     document.documentElement.classList.remove("mode-pip");
     // Only clear class + reflow — do not clobber a newly assigned uiMode.
-    resetPageLayout(reason || "clearPip", true);
+    resetPageLayout(reason || "clearPip", false);
     dispatchPlayerResize(reason || "clearPip");
     send({ type: "pipChromeCleared", reason: reason || "" });
   }
 
-  /**
-   * Landscape FS leaves a large CSS viewport that PiP then crops badly. Exit
-   * YouTube FS / bare movie_player FS, reflow plain watch layout, then apply
-   * mode-pip fill. Called after native enterPictureInPictureMode succeeds
-   * (onPictureInPictureModeChanged) so Home PiP is never deferred past pause.
-   */
-  function prepareForPip(reason) {
-    exitPlayerFullscreen();
-    exitBarePlayerApiFullscreen();
-    document.documentElement.classList.remove(
-      "mode-pip",
-      "mode-fs",
-      "mode-watch-landscape",
-    );
-    uiMode = "expanded";
-    resetPageLayout("prepareForPip", true);
-    dispatchPlayerResize("prepareForPip");
-    document.documentElement.classList.add("mode-pip");
-    uiMode = "pip";
-    resetPageLayout("prepareForPip-fill", true);
-    dispatchPlayerResize("prepareForPip-fill");
-    send({ type: "pipPrepared", reason: reason || "" });
-    setTimeout(() => runVideoSizeCheck("pip-prepared"), 80);
+  let pipViewportObserver = null;
+  let pipViewportWaitGen = 0;
+
+  function stopPipViewportWait() {
+    pipViewportWaitGen += 1;
+    if (pipViewportObserver) {
+      try {
+        pipViewportObserver.disconnect();
+      } catch (_) {}
+      pipViewportObserver = null;
+    }
   }
 
   /**
-   * After the PiP surface size is known, force another reflow so innerWidth
-   * matches the small window (not a leftover 2400×1080 landscape FS viewport).
+   * Deterministic page chrome reset: exit YT FS, drop every mode-* class,
+   * clear leftover transforms/scroll, optionally apply target mode. Native
+   * calls this on PiP enter/exit, rotation, and Back-from-FS.
+   */
+  function resetPlaybackChrome(targetMode, reason) {
+    stopPipViewportWait();
+    exitPlayerFullscreen();
+    exitBarePlayerApiFullscreen();
+    const root = document.documentElement;
+    if (root) {
+      root.classList.remove(
+        "mode-pip",
+        "mode-fs",
+        "mode-mini",
+        "mode-watch",
+        "mode-watch-landscape",
+      );
+    }
+    // Clear transforms without the landscape-class toggle (that fights PiP).
+    resetPageLayout(reason || "resetPlaybackChrome", false);
+    const next = targetMode || "expanded";
+    uiMode = next;
+    if (next === "pip") {
+      if (root) root.classList.add("mode-pip");
+    } else if (next === "fullscreen") {
+      if (root) root.classList.add("mode-fs");
+    } else if (next === "mini") {
+      if (root) root.classList.add("mode-mini");
+    } else {
+      applyLandscapeWatchFit();
+    }
+    dispatchPlayerResize(reason || "resetPlaybackChrome");
+    dumpPlayerLayoutState("reset:" + (reason || next));
+    send({
+      type: "playbackChromeReset",
+      reason: reason || "",
+      targetMode: next,
+      innerWidth: window.innerWidth || 0,
+      innerHeight: window.innerHeight || 0,
+    });
+  }
+
+  /** Legacy name kept for native messages still using prepareForPip. */
+  function prepareForPip(reason) {
+    resetPlaybackChrome("pip", reason || "prepareForPip");
+    send({ type: "pipPrepared", reason: reason || "" });
+  }
+
+  /**
+   * After the PiP surface size is known: apply mode-pip fill and wait until
+   * window.innerWidth tracks the surface (not a leftover 2400×1080 FS viewport).
+   * Driven by ResizeObserver — not fixed delays.
    */
   function pipSurfaceReady(surfaceW, surfaceH, reason) {
+    stopPipViewportWait();
+    const surfW = Math.max(0, Math.round(Number(surfaceW) || 0));
+    const surfH = Math.max(0, Math.round(Number(surfaceH) || 0));
     if (uiMode !== "pip") {
       document.documentElement.classList.add("mode-pip");
       uiMode = "pip";
     }
-    resetPageLayout(reason || "pipSurface", true);
+    // Ask YT to size the player to the real PiP surface when possible.
+    try {
+      const player = moviePlayerEl();
+      if (player && typeof player.setSize === "function" && surfW >= 40 && surfH >= 40) {
+        player.setSize(surfW, surfH);
+      }
+    } catch (_) {}
+    resetPageLayout(reason || "pipSurface", false);
     dispatchPlayerResize(reason || "pipSurface");
-    setTimeout(() => runVideoSizeCheck("pip", surfaceW, surfaceH), 100);
-    setTimeout(() => runVideoSizeCheck("pip", surfaceW, surfaceH), 350);
+    dumpPlayerLayoutState(reason || "pipSurface");
+
+    const gen = ++pipViewportWaitGen;
+    const finish = (how) => {
+      if (gen !== pipViewportWaitGen) return;
+      stopPipViewportWait();
+      runVideoSizeCheck(reason || "pip", surfW, surfH);
+      send({
+        type: "pipViewportSettled",
+        reason: reason || "",
+        how: how || "",
+        innerWidth: window.innerWidth || 0,
+        innerHeight: window.innerHeight || 0,
+        surfaceWidth: surfW,
+        surfaceHeight: surfH,
+      });
+    };
+
+    const viewportOk = () => {
+      const vw = window.innerWidth || 0;
+      if (surfW < 40) return true;
+      // Accept when the page viewport is no longer the huge landscape FS size.
+      return vw > 0 && vw <= surfW * 1.35;
+    };
+
+    if (viewportOk()) {
+      finish("already");
+      return;
+    }
+
+    try {
+      pipViewportObserver = new ResizeObserver(() => {
+        if (gen !== pipViewportWaitGen) return;
+        if (viewportOk()) finish("resizeObserver");
+      });
+      pipViewportObserver.observe(document.documentElement);
+    } catch (_) {
+      // ResizeObserver missing — fall through to visualViewport / timeout.
+    }
+    try {
+      if (window.visualViewport) {
+        const onVv = () => {
+          if (gen !== pipViewportWaitGen) return;
+          if (viewportOk()) {
+            window.visualViewport.removeEventListener("resize", onVv);
+            finish("visualViewport");
+          }
+        };
+        window.visualViewport.addEventListener("resize", onVv);
+      }
+    } catch (_) {}
+    // Absolute safety only — not the primary layout trigger.
+    setTimeout(() => {
+      if (gen !== pipViewportWaitGen) return;
+      finish("timeout");
+    }, 800);
   }
 
   function setUiMode(mode, opts) {
@@ -2654,12 +2788,9 @@
       document.documentElement.classList.add("mode-pip");
       if (document.fullscreenElement) exitPlayerFullscreen();
       exitBarePlayerApiFullscreen();
-      // Drop leftover FS transforms so fixed video fill owns the PiP surface.
-      resetPageLayout("pip-enter", true);
+      // Fill is applied from pipSurfaceReady once the native surface size is known.
+      resetPageLayout("pip-enter", false);
       dispatchPlayerResize("pip-enter");
-      setTimeout(() => runVideoSizeCheck("pip"), 120);
-      setTimeout(() => runVideoSizeCheck("pip"), 400);
-      setTimeout(() => runVideoSizeCheck("pip"), 900);
     } else if (uiMode === "mini") {
       document.documentElement.classList.add("mode-mini");
       if (document.fullscreenElement) exitPlayerFullscreen();
@@ -2961,6 +3092,11 @@
     if (!isFinite(target) || target < 0) {
       return { ok: false, error: "bad-seconds" };
     }
+    // Block helper/resume seeks in PiP — stale near-zero samples were seeking
+    // backwards. Notification scrub still uses geckoMedia.seekTo on native.
+    if (uiMode === "pip") {
+      return { ok: false, error: "blocked-in-pip", currentTime: target };
+    }
     const video = videoEl();
     const { player } = playerState();
     try {
@@ -3171,6 +3307,9 @@
   function handleMessage(message) {
     if (!message || !message.type) return;
     if (message.type === "setUiMode") setUiMode(message.mode);
+    if (message.type === "resetPlaybackChrome") {
+      resetPlaybackChrome(message.targetMode || "expanded", message.reason || "native");
+    }
     if (message.type === "prepareForPip") {
       prepareForPip(message.reason || "native");
     }
