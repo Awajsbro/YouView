@@ -107,7 +107,8 @@ class MainActivity : AppCompatActivity() {
     private var suppressFullscreenUntilPortrait = false
     /** Bumped to cancel in-flight post-exit / post-PiP layout repair retries. */
     private var layoutRepairGeneration = 0
-    private var layoutRepairAttempts = 0
+    /** True while a spaced repair schedule is outstanding (ok cancels it). */
+    private var layoutRepairActive = false
     /** Sensor FS requested before the media element is ready — retry when playing. */
     private var pendingSensorFullscreen = false
     /** True when the current sensor FS enter was deferred until media ready. */
@@ -1244,12 +1245,18 @@ class MainActivity : AppCompatActivity() {
                     )
                 ) {
                     if (!fullscreen && !miniPlayer && !isInPictureInPictureMode) {
-                        scheduleLayoutRepairRetry("size-check:$detail")
+                        // Start/restart spaced repairs only when none are in flight —
+                        // stacking on every check burned the budget in <250ms.
+                        if (!layoutRepairActive) {
+                            schedulePostExitLayoutRepair("size-check:$detail")
+                        }
                     } else {
                         requestPlayerResize("size-check:$detail")
                     }
-                } else if (ok) {
-                    layoutRepairAttempts = LAYOUT_REPAIR_MAX
+                } else if (ok && layoutRepairActive) {
+                    Log.i(TAG, "layout repair ok — cancel pending retries")
+                    layoutRepairGeneration += 1
+                    layoutRepairActive = false
                 }
             }
             "userPlay" -> {
@@ -2153,6 +2160,9 @@ class MainActivity : AppCompatActivity() {
         applyPlayerLayout()
         sendHelper(playerSession, JSONObject().put("type", "setUiMode").put("mode", "expanded"))
         applyOrientation(resources.configuration)
+        if (!fullscreen && !isInPictureInPictureMode) {
+            schedulePostExitLayoutRepair("expanded")
+        }
     }
 
     private fun closePlayer() {
@@ -2168,6 +2178,7 @@ class MainActivity : AppCompatActivity() {
         suppressFullscreenUntilPortrait = false
         lockPortraitAfterFsExit = false
         layoutRepairGeneration += 1
+        layoutRepairActive = false
         requestedOrientation = preferredSensorOrientation()
         showSystemBars()
         playerSession.loadUri("about:blank")
@@ -2841,6 +2852,12 @@ class MainActivity : AppCompatActivity() {
         }
         if (playerOpen && !fullscreen) {
             applyPlayerLayout()
+            if (!miniPlayer && !isInPictureInPictureMode) {
+                // Portrait after landscape PiP/FS often needs a fresh repair window.
+                schedulePostExitLayoutRepair(
+                    if (landscape) "orientation-landscape" else "orientation-portrait",
+                )
+            }
         }
     }
 
@@ -3176,24 +3193,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * After PiP / FS exit: wait for the final window size, reset native + page
-     * offsets, then ask YT to relayout and re-check size.
+     * After PiP / FS exit / orientation / expand: spaced resize + page-offset
+     * resets over ~2.5s so the window can settle (burst retries exhausted too fast).
      */
     private fun schedulePostExitLayoutRepair(reason: String) {
         val gen = ++layoutRepairGeneration
-        layoutRepairAttempts = 0
+        layoutRepairActive = true
+        val delays = LAYOUT_REPAIR_DELAYS_MS
+        Log.i(
+            TAG,
+            "layout repair armed reason=$reason passes=${delays.size} " +
+                "delays=${delays.joinToString(",")}",
+        )
         playerHost.post {
             if (gen != layoutRepairGeneration) return@post
-            if (fullscreen || miniPlayer || isInPictureInPictureMode) return@post
+            if (fullscreen || miniPlayer || isInPictureInPictureMode) {
+                layoutRepairActive = false
+                return@post
+            }
             resetPlayerViewLayout()
             applyPlayerLayout()
             playerView.requestLayout()
             playerHost.requestLayout()
+        }
+        delays.forEachIndexed { index, delayMs ->
             playerHost.postDelayed({
                 if (gen != layoutRepairGeneration) return@postDelayed
-                if (fullscreen || miniPlayer || isInPictureInPictureMode) return@postDelayed
-                runLayoutRepairPass(reason, gen)
-            }, 280L)
+                if (fullscreen || miniPlayer || isInPictureInPictureMode) {
+                    layoutRepairActive = false
+                    return@postDelayed
+                }
+                val pass = index + 1
+                Log.i(TAG, "layout repair pass=$pass/${delays.size} reason=$reason delay=${delayMs}ms")
+                runLayoutRepairPass("$reason#$pass", gen)
+                if (pass == delays.size) {
+                    layoutRepairActive = false
+                    Log.i(TAG, "layout repair schedule complete reason=$reason")
+                }
+            }, delayMs)
         }
     }
 
@@ -3212,22 +3249,6 @@ class MainActivity : AppCompatActivity() {
             playerSession,
             JSONObject().put("type", "checkVideoSize").put("reason", reason),
         )
-    }
-
-    /** Bounded retry when videoSizeCheck reports a shifted/undersized layout. */
-    private fun scheduleLayoutRepairRetry(reason: String) {
-        if (layoutRepairAttempts >= LAYOUT_REPAIR_MAX) {
-            Log.i(TAG, "layout repair exhausted reason=$reason")
-            return
-        }
-        val gen = layoutRepairGeneration
-        layoutRepairAttempts += 1
-        val attempt = layoutRepairAttempts
-        Log.i(TAG, "layout repair retry=$attempt/$LAYOUT_REPAIR_MAX reason=$reason")
-        playerHost.postDelayed({
-            if (gen != layoutRepairGeneration) return@postDelayed
-            runLayoutRepairPass("retry-$attempt:$reason", gen)
-        }, 220L)
     }
 
     /**
@@ -3687,7 +3708,8 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_BROWSE_URL = "browse_url"
         private const val STATE_PLAYER_ID = "player_id"
         private const val EXTERNAL_OPEN_DEBOUNCE_MS = 800L
-        private const val LAYOUT_REPAIR_MAX = 4
+        /** Spaced over ~2.5s so portrait-after-PiP can settle before giving up. */
+        private val LAYOUT_REPAIR_DELAYS_MS = longArrayOf(150L, 400L, 800L, 1_500L, 2_500L)
         const val ACTION_DEBUG_SEEK_NEAR_END = "app.youview.DEBUG_SEEK_NEAR_END"
         const val ACTION_DEBUG_QUEUE = "app.youview.DEBUG_QUEUE"
         const val ACTION_DEBUG_OPEN_SETTINGS = "app.youview.DEBUG_OPEN_SETTINGS"
