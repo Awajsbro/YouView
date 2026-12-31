@@ -2069,6 +2069,106 @@
     return ok;
   }
 
+  function dumpPlayerLayoutState(reason) {
+    const player = playerRootEl();
+    const container = playerContainerEl();
+    const video = videoEl();
+    send({
+      type: "playerLayoutDump",
+      reason: reason || "",
+      innerWidth: window.innerWidth || 0,
+      innerHeight: window.innerHeight || 0,
+      playerRect: videoRectInfo(player),
+      videoRect: videoRectInfo(video),
+      containerRect: videoRectInfo(container),
+      playerClasses: player ? String(player.className || "").slice(0, 200) : "",
+      containerStyle: container ? String(container.getAttribute("style") || "").slice(0, 200) : "",
+      videoStyle: video ? String(video.getAttribute("style") || "").slice(0, 200) : "",
+      uiMode: uiMode,
+    });
+  }
+
+  /**
+   * After a failed portrait repair: ask YT to resize to the container, or soft-
+   * reload the watch URL at the current time (keep pause + queue on the native side).
+   */
+  function recoverPlayerLayout(reason) {
+    dumpPlayerLayoutState("before-recover:" + (reason || ""));
+    const container = playerContainerEl() || playerRootEl();
+    const rect = container ? container.getBoundingClientRect() : null;
+    const w = Math.max(2, Math.round((rect && rect.width) || window.innerWidth || 0));
+    const h = Math.max(2, Math.round((rect && rect.height) || w * 9 / 16));
+    const player = moviePlayerEl();
+    try {
+      if (player && typeof player.setSize === "function") {
+        player.setSize(w, h);
+        resetPageLayout(reason || "setSize", true);
+        send({
+          type: "layoutRecover",
+          method: "setSize",
+          reason: reason || "",
+          detail: w + "x" + h,
+        });
+        setTimeout(() => runVideoSizeCheck("recover-setSize"), 200);
+        return;
+      }
+    } catch (e) {
+      send({
+        type: "layoutRecover",
+        method: "setSize-error",
+        reason: reason || "",
+        detail: String((e && e.message) || e || ""),
+      });
+    }
+    // Last resort: soft reload at current time without losing the queue (native).
+    try {
+      const id = videoIdFromLocation();
+      if (!id) {
+        send({
+          type: "layoutRecover",
+          method: "softReload-skip",
+          reason: reason || "",
+          detail: "no-id",
+        });
+        return;
+      }
+      const video = videoEl();
+      let t = 0;
+      let paused = false;
+      try {
+        if (video) {
+          t = Math.max(0, Math.floor(video.currentTime || 0));
+          paused = !!video.paused;
+        }
+      } catch (_) {}
+      const url =
+        "https://m.youtube.com/watch?v=" +
+        encodeURIComponent(id) +
+        (t > 0 ? "&t=" + t + "s" : "");
+      send({
+        type: "layoutRecover",
+        method: "softReload",
+        reason: reason || "",
+        detail: url,
+        t: t,
+        paused: paused,
+      });
+      if (paused) userPausedLocked = true;
+      else {
+        userPausedLocked = false;
+        armPlay(id, 15000);
+      }
+      location.replace(url);
+    } catch (e) {
+      send({
+        type: "layoutRecover",
+        method: "softReload-error",
+        reason: reason || "",
+        detail: String((e && e.message) || e || ""),
+      });
+    }
+  }
+
   /**
    * Clear horizontal scroll / leftover transforms that leave the watch page
    * shifted after landscape FS → portrait (e.g. player left 52 in a 414 viewport).
@@ -2996,6 +3096,12 @@
     }
     if (message.type === "resetPageLayout") {
       resetPageLayout(message.reason || "native", !!message.forceRelayout);
+    }
+    if (message.type === "dumpPlayerLayout") {
+      dumpPlayerLayoutState(message.reason || "native");
+    }
+    if (message.type === "recoverPlayerLayout") {
+      recoverPlayerLayout(message.reason || "native");
     }
     if (message.type === "queryFullscreen" || message.type === "dumpFullscreen") {
       const dump = dumpFullscreenState(message.reason || message.type || "query");

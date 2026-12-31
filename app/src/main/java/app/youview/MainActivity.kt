@@ -88,6 +88,8 @@ class MainActivity : AppCompatActivity() {
      * a safety net sees Android already out of PiP.
      */
     private var appInPip = false
+    /** Skip TextureView rebind briefly after PiP (releaseSession can ANR on focus). */
+    private var suppressSurfaceRebindUntilElapsed = 0L
     /** True only while GeckoSession reports DOM/content fullscreen. */
     private var geckoFullscreen = false
     /** True after this fullscreen session has been in landscape at least once. */
@@ -115,6 +117,10 @@ class MainActivity : AppCompatActivity() {
     private var layoutRepairGeneration = 0
     /** True while a spaced repair schedule is outstanding (ok cancels it). */
     private var layoutRepairActive = false
+    /** Armed reason prefix; only matching videoSizeCheck ok cancels the cycle. */
+    private var layoutRepairArmedReason = ""
+    /** True until a matching ok arrives; triggers recover after the cycle ends. */
+    private var layoutRepairAwaitingOk = false
     /** Sensor FS requested before the media element is ready — retry when playing. */
     private var pendingSensorFullscreen = false
     /** True when the current sensor FS enter was deferred until media ready. */
@@ -1258,10 +1264,50 @@ class MainActivity : AppCompatActivity() {
                         requestPlayerResize("size-check:$detail")
                     }
                 } else if (ok && layoutRepairActive) {
-                    Log.i(TAG, "layout repair ok — cancel pending retries")
-                    layoutRepairGeneration += 1
-                    layoutRepairActive = false
+                    val checkReason = json.optString("reason")
+                    // Only stop when THIS cycle's check passes — a stale ok from
+                    // an earlier expanded/pip check used to cancel within 20ms.
+                    if (layoutRepairArmedReason.isNotEmpty() &&
+                        (checkReason == layoutRepairArmedReason ||
+                            checkReason.startsWith("$layoutRepairArmedReason#"))
+                    ) {
+                        Log.i(
+                            TAG,
+                            "layout repair ok — cancel pending retries reason=$checkReason",
+                        )
+                        layoutRepairGeneration += 1
+                        layoutRepairActive = false
+                        layoutRepairAwaitingOk = false
+                    }
                 }
+            }
+            "layoutRecover" -> {
+                if (fromBrowse) return
+                Log.i(
+                    TAG,
+                    "layoutRecover method=${json.optString("method")} " +
+                        "reason=${json.optString("reason")} " +
+                        "detail=${json.optString("detail")} " +
+                        "t=${json.opt("t")} paused=${json.opt("paused")}",
+                )
+            }
+            "playerLayoutDump" -> {
+                if (fromBrowse) return
+                Log.i(
+                    TAG,
+                    "playerLayoutDump reason=${json.optString("reason")} " +
+                        "inner=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
+                        "player=${json.optJSONObject("playerRect")} " +
+                        "video=${json.optJSONObject("videoRect")} " +
+                        "container=${json.optJSONObject("containerRect")} " +
+                        "classes=${json.optString("playerClasses").take(160)} " +
+                        "uiMode=${json.optString("uiMode")} " +
+                        "scale=${playerView.scaleX} " +
+                        "pv=${playerView.width}x${playerView.height} " +
+                        "host=${playerHost.width}x${playerHost.height} " +
+                        "tx=${playerView.translationX},${playerView.translationY} " +
+                        "fitBase=${fitBaseW}x$fitBaseH nativeFit=$nativeVideoFit",
+                )
             }
             "userPlay" -> {
                 if (fromBrowse) return
@@ -2184,6 +2230,8 @@ class MainActivity : AppCompatActivity() {
         appInPip = false
         layoutRepairGeneration += 1
         layoutRepairActive = false
+        layoutRepairAwaitingOk = false
+        layoutRepairArmedReason = ""
         requestedOrientation = preferredSensorOrientation()
         showSystemBars()
         playerSession.loadUri("about:blank")
@@ -2745,9 +2793,12 @@ class MainActivity : AppCompatActivity() {
             miniPlayer = false
             fullscreen = true
             youtubeFullscreenOk = false
-            nativeVideoFit = true
-            // Drop DOM FS for the PiP surface — keeping it across PiP leaves a
-            // landscape inline player when we later exit to portrait.
+            // Do NOT nativeVideoFit in PiP: locking GeckoView to portrait fitBase
+            // while the PiP window is landscape poisons YT's viewport (persistent
+            // 362×204 / left 52) and leaves scale/translation that shrink the app
+            // into a corner after exit. MATCH_PARENT keeps page size = surface size.
+            cancelNativeVideoFit()
+            resetPlayerViewLayout()
             if (geckoFullscreen) {
                 ignoreGeckoFsExitUntilElapsed =
                     android.os.SystemClock.elapsedRealtime() + 2_000L
@@ -2760,48 +2811,68 @@ class MainActivity : AppCompatActivity() {
             geckoMedia?.play()
             sendHelper(playerSession, JSONObject().put("type", "play"))
             startPlaybackService()
-            scheduleVideoFitTransform()
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "dumpPlayerLayout").put("reason", "pipEnter"),
+            )
         } else if (playerOpen) {
             // Always clear the app latch first — Android's API can lag.
             appInPip = false
+            suppressSurfaceRebindUntilElapsed =
+                android.os.SystemClock.elapsedRealtime() + 2_500L
             cancelNativeVideoFit()
+            resetPlayerViewLayout()
             val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
             Log.i(
                 TAG,
                 "pipExit landscape=$landscape fs=$fullscreen geckoFs=$geckoFullscreen " +
-                    "youtubeOk=$youtubeFullscreenOk",
+                    "youtubeOk=$youtubeFullscreenOk " +
+                    "scale=${playerView.scaleX} pv=${playerView.width}x${playerView.height}",
+            )
+            sendHelper(
+                playerSession,
+                JSONObject().put("type", "dumpPlayerLayout").put("reason", "pipExit"),
             )
             if (!landscape) {
                 // Portrait: leave immersive the same way a clean sensor portrait
                 // exit does (clears gecko/DOM FS + one repair cycle).
                 restoreBrowseFocusability()
                 showSystemBars()
-                if (fullscreen || geckoFullscreen || youtubeFullscreenOk) {
-                    exitFullscreen()
-                } else {
-                    resetPlayerViewLayout()
-                    applyPlayerLayout()
-                    pushUiModeFromAppState()
-                    schedulePostExitLayoutRepair("pipExit-portrait")
+                // Defer so we don't block the PiP focus handoff (ANR risk).
+                playerHost.post {
+                    if (appInPip) return@post
+                    if (fullscreen || geckoFullscreen || youtubeFullscreenOk) {
+                        exitFullscreen()
+                    } else {
+                        resetPlayerViewLayout()
+                        applyPlayerLayout()
+                        pushUiModeFromAppState()
+                        schedulePostExitLayoutRepair("pipExit-portrait")
+                    }
                 }
             } else {
-                // Landscape: stay in real fullscreen (not nativeFit leftover).
+                // Landscape: stay in real fullscreen without nativeFit leftovers.
                 fullscreenReachedLandscape = true
                 holdPortraitFullscreen = false
                 youtubeFullscreenOk = false
                 fullscreen = true
                 hideSystemBars()
-                resetPlayerViewLayout()
                 applyPlayerLayout()
                 findViewById<View>(R.id.root).requestApplyInsets()
-                focusPlayerSession()
                 if (geckoFullscreen) {
                     ignoreGeckoFsExitUntilElapsed =
                         android.os.SystemClock.elapsedRealtime() + 2_000L
                     clearGeckoFullscreen()
                 }
-                pushUiModeFromAppState()
-                enterFullscreen(requestYoutube = true, fromGecko = false)
+                // Defer FS re-enter off the PiP callback / focus path.
+                playerHost.post {
+                    if (appInPip || !playerOpen) return@post
+                    resetPlayerViewLayout()
+                    applyPlayerLayout()
+                    focusPlayerSession()
+                    pushUiModeFromAppState()
+                    enterFullscreen(requestYoutube = true, fromGecko = false)
+                }
             }
         } else {
             appInPip = false
@@ -3271,6 +3342,8 @@ class MainActivity : AppCompatActivity() {
     private fun schedulePostExitLayoutRepair(reason: String) {
         val gen = ++layoutRepairGeneration
         layoutRepairActive = true
+        layoutRepairArmedReason = reason
+        layoutRepairAwaitingOk = true
         val delays = LAYOUT_REPAIR_DELAYS_MS
         Log.i(
             TAG,
@@ -3301,6 +3374,22 @@ class MainActivity : AppCompatActivity() {
                 if (pass == delays.size) {
                     layoutRepairActive = false
                     Log.i(TAG, "layout repair schedule complete reason=$reason")
+                    // After the full cycle, if no matching ok arrived, recover.
+                    playerHost.postDelayed({
+                        if (gen != layoutRepairGeneration) return@postDelayed
+                        if (!layoutRepairAwaitingOk) return@postDelayed
+                        if (fullscreen || miniPlayer || appInPip) return@postDelayed
+                        Log.w(TAG, "layout repair failed — recoverPlayerLayout reason=$reason")
+                        layoutRepairAwaitingOk = false
+                        resetPlayerViewLayout()
+                        applyPlayerLayout()
+                        sendHelper(
+                            playerSession,
+                            JSONObject()
+                                .put("type", "recoverPlayerLayout")
+                                .put("reason", "after-repair:$reason"),
+                        )
+                    }, 350L)
                 }
             }, delayMs)
         }
@@ -3695,21 +3784,24 @@ class MainActivity : AppCompatActivity() {
         }
         // Paused background → foreground often leaves TextureViews blank until
         // the next navigation; rebind browse/player surfaces when docked/expanded.
+        // Skip releaseSession rebind right after PiP — it has ANR'd on focus handoff.
+        val skipRebind =
+            android.os.SystemClock.elapsedRealtime() < suppressSurfaceRebindUntilElapsed
         if (playerOpen) {
             focusPlayerSession()
             if (miniPlayer) {
-                refreshBrowseSurface()
+                if (!skipRebind) refreshBrowseSurface()
                 restoreBrowseChrome()
                 applyPlayerLayout()
                 scheduleMiniTransform()
             } else if (!fullscreen) {
-                refreshPlayerSurface()
+                if (!skipRebind) refreshPlayerSurface()
                 applyPlayerLayout()
-            } else {
+            } else if (!skipRebind) {
                 refreshPlayerSurface()
             }
             if (!appInPip) pushUiModeFromAppState()
-        } else if (::browseView.isInitialized) {
+        } else if (::browseView.isInitialized && !skipRebind) {
             refreshBrowseSurface()
         }
     }
