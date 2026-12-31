@@ -90,6 +90,8 @@ class MainActivity : AppCompatActivity() {
     private var appInPip = false
     /** Skip TextureView rebind briefly after PiP (releaseSession can ANR on focus). */
     private var suppressSurfaceRebindUntilElapsed = 0L
+    /** Snapshot of GeckoView / fit chrome before PiP so exit can restore exactly. */
+    private var pipSavedChrome: PipSavedChrome? = null
     /** True only while GeckoSession reports DOM/content fullscreen. */
     private var geckoFullscreen = false
     /** True after this fullscreen session has been in landscape at least once. */
@@ -816,29 +818,20 @@ class MainActivity : AppCompatActivity() {
                     reason = "video-pause",
                     msSinceTrustedInput = msSinceTouch,
                 )
+                val inPip = appInPip || isInPictureInPictureMode
                 Log.i(
                     TAG,
-                    "mediaSession pause mini=$miniPlayer pip=${isInPictureInPictureMode} " +
+                    "mediaSession pause mini=$miniPlayer pip=$inPip " +
                         "forcePlayArmed=$forcePlayArmed userPaused=$userPausedPlayback " +
                         "forcePlay=${now < forcePlayUntilElapsed} userTouch=$userTouch " +
                         "msSinceTouch=$msSinceTouch diag=$lastVideoDiag",
                 )
-                // A user pause must always stick — never resume over it.
-                if (userPausedPlayback || userTouch) {
-                    userPausedPlayback = true
-                    playing = false
-                    disarmForcePlay("mediaSessionUserPause")
-                    updateMiniPlayButton()
-                    startPlaybackService(force = true)
-                    return
-                }
-                // Home→PiP often pauses the media session; keep playback going.
-                // Only fight cold-load pauses while forcePlay is still armed —
-                // once the new video is confirmed playing we disarm so a user
-                // pause sticks.
-                if (isInPictureInPictureMode || forcePlayArmed) {
+                // Home / system gestures while PiP must not sticky-pause playback.
+                // Prefer appInPip — Activity.isInPictureInPictureMode can lag.
+                if (inPip || forcePlayArmed) {
                     Log.i(TAG, "forcePlay resume after mediaSession pause reason=mediaPauseResume")
                     playing = true
+                    userPausedPlayback = false
                     try {
                         mediaSession.play()
                     } catch (_: Exception) {
@@ -848,8 +841,18 @@ class MainActivity : AppCompatActivity() {
                         JSONObject()
                             .put("type", "play")
                             .put("expectedVideoId", expectedVideoId ?: "")
-                            .put("reason", "mediaPauseResume"),
+                            .put("reason", "mediaPauseResume")
+                            .put("force", true),
                     )
+                    startPlaybackService(force = true)
+                    return
+                }
+                // A user pause must always stick — never resume over it.
+                if (userPausedPlayback || userTouch) {
+                    userPausedPlayback = true
+                    playing = false
+                    disarmForcePlay("mediaSessionUserPause")
+                    updateMiniPlayButton()
                     startPlaybackService(force = true)
                     return
                 }
@@ -1232,7 +1235,7 @@ class MainActivity : AppCompatActivity() {
                     videoRect.optDouble("height", -1.0) < 2.0 ||
                         videoRect.optDouble("top", 0.0) < -8.0
                     )
-                if (badSize && fullscreen) {
+                if (badSize && fullscreen && !appInPip) {
                     requestPlayerResize("dump-bad-size:${json.optString("reason")}")
                 }
             }
@@ -1256,11 +1259,9 @@ class MainActivity : AppCompatActivity() {
                         detail == "undersized-viewport"
                     )
                 ) {
-                    // One-shot resize only — never self-rearm a full repair cycle
-                    // from size-check (that burned 65+ cycles and slowed the emulator).
-                    if (!fullscreen && !miniPlayer && !appInPip) {
-                        requestPlayerResize("size-check:$detail")
-                    } else if (fullscreen) {
+                    // Never resize during PiP — MATCH_PARENT churn pauses playback
+                    // and fights nativeVideoFit cover. Outside PiP: one-shot only.
+                    if (!appInPip && !miniPlayer) {
                         requestPlayerResize("size-check:$detail")
                     }
                 } else if (ok && layoutRepairActive) {
@@ -1332,12 +1333,36 @@ class MainActivity : AppCompatActivity() {
             }
             "userInput" -> {
                 if (fromBrowse) return
+                // Home / system gestures while PiP must not look like an in-player
+                // pause tap after we return.
+                if (appInPip || isInPictureInPictureMode) return
                 lastPlayerUserTouchElapsed = android.os.SystemClock.elapsedRealtime()
             }
             "userPause" -> {
                 if (fromBrowse) return
                 val reason = json.optString("reason")
                 val pauseId = json.optString("videoId")
+                // PiP entry / visibility churn often emits video-pause; keep playing.
+                if (appInPip || isInPictureInPictureMode) {
+                    if (reason != "notification") {
+                        Log.i(TAG, "userPause ignored (pip) reason=$reason id=$pauseId")
+                        playing = true
+                        userPausedPlayback = false
+                        try {
+                            geckoMedia?.play()
+                        } catch (_: Exception) {
+                        }
+                        sendHelper(
+                            playerSession,
+                            JSONObject()
+                                .put("type", "play")
+                                .put("expectedVideoId", expectedVideoId ?: "")
+                                .put("reason", "pipPauseResume")
+                                .put("force", true),
+                        )
+                        return
+                    }
+                }
                 // Ending-clip / load / advance pauses must not sticky-lock the
                 // successor — especially the race right after openPlayer.
                 // A pause that follows a real player touch always sticks.
@@ -2228,6 +2253,7 @@ class MainActivity : AppCompatActivity() {
         suppressFullscreenUntilPortrait = false
         lockPortraitAfterFsExit = false
         appInPip = false
+        pipSavedChrome = null
         layoutRepairGeneration += 1
         layoutRepairActive = false
         layoutRepairAwaitingOk = false
@@ -2528,7 +2554,7 @@ class MainActivity : AppCompatActivity() {
         val videoPxW = (cssW * (viewW / innerW)).coerceAtLeast(1f)
         val videoPxH = (cssH * (viewH / innerH)).coerceAtLeast(1f)
         // PiP: fill the window (cover). Sensor landscape: show the full video centered (contain).
-        val cover = isInPictureInPictureMode
+        val cover = appInPip || isInPictureInPictureMode
         val scale = if (cover) {
             maxOf(hostW / videoPxW, hostH / videoPxH)
         } else {
@@ -2744,6 +2770,13 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT < 26) return
         cancelPendingFullscreenWork("enterPip")
         pendingSensorFullscreen = false
+        // Latch early so mediaSession / helper pauses between Home and
+        // onPictureInPictureModeChanged do not sticky-stop playback.
+        appInPip = true
+        userPausedPlayback = false
+        lastPlayerUserTouchElapsed = 0L
+        ignoreUserPauseUntilElapsed =
+            android.os.SystemClock.elapsedRealtime() + 4_000L
         captureFitBaseFromPlayerView()
         val params = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
@@ -2784,21 +2817,68 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun capturePipChrome(): PipSavedChrome {
+        val pvLp = playerView.layoutParams as? FrameLayout.LayoutParams
+        return PipSavedChrome(
+            nativeVideoFit = nativeVideoFit,
+            youtubeFullscreenOk = youtubeFullscreenOk,
+            fullscreen = fullscreen,
+            fitBaseW = fitBaseW,
+            fitBaseH = fitBaseH,
+            expandedPlayerW = expandedPlayerW,
+            expandedPlayerH = expandedPlayerH,
+            playerViewW = pvLp?.width ?: ViewGroup.LayoutParams.MATCH_PARENT,
+            playerViewH = pvLp?.height ?: ViewGroup.LayoutParams.MATCH_PARENT,
+            scaleX = playerView.scaleX,
+            scaleY = playerView.scaleY,
+            translationX = playerView.translationX,
+            translationY = playerView.translationY,
+            pivotX = playerView.pivotX,
+            pivotY = playerView.pivotY,
+        )
+    }
+
+    /** Drop PiP cover scale/translation and unlock MATCH_PARENT on the GeckoView. */
+    private fun resetPipAppliedViewChrome() {
+        cancelNativeVideoFit()
+        resetPlayerViewLayout()
+    }
+
+    /**
+     * Undo every GeckoView transform PiP applied, then restore the exact pre-PiP
+     * fitBase / expanded sizes. Must run before exitFullscreen / enterFullscreen.
+     */
+    private fun restorePipChromeBeforeLayout(saved: PipSavedChrome?) {
+        resetPipAppliedViewChrome()
+        if (saved != null) {
+            // Clear then restore exact pre-PiP sizes (poisoned mid-PiP values go away).
+            fitBaseW = saved.fitBaseW
+            fitBaseH = saved.fitBaseH
+            expandedPlayerW = saved.expandedPlayerW
+            expandedPlayerH = saved.expandedPlayerH
+            // Restore fit flag; scale/translation/layout stay cleared — PiP leftovers.
+            // Portrait exit / landscape re-enter then own the chrome.
+            nativeVideoFit = saved.nativeVideoFit
+            pipSavedChrome = null
+        }
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
             appInPip = true
+            pipSavedChrome = capturePipChrome()
             cancelPendingFullscreenWork("pipEnter")
             pendingSensorFullscreen = false
             miniPlayer = false
             fullscreen = true
             youtubeFullscreenOk = false
-            // Do NOT nativeVideoFit in PiP: locking GeckoView to portrait fitBase
-            // while the PiP window is landscape poisons YT's viewport (persistent
-            // 362×204 / left 52) and leaves scale/translation that shrink the app
-            // into a corner after exit. MATCH_PARENT keeps page size = surface size.
-            cancelNativeVideoFit()
-            resetPlayerViewLayout()
+            // Cover-fill the PiP window from the watch-page crop (same as 97912f3).
+            // Exit restores [pipSavedChrome] so fitBase/scale cannot poison portrait.
+            captureFitBaseFromPlayerView()
+            nativeVideoFit = true
+            // Drop DOM FS for the PiP surface — keeping it across PiP leaves a
+            // landscape inline player when we later exit to portrait.
             if (geckoFullscreen) {
                 ignoreGeckoFsExitUntilElapsed =
                     android.os.SystemClock.elapsedRealtime() + 2_000L
@@ -2808,9 +2888,24 @@ class MainActivity : AppCompatActivity() {
             pushUiModeFromAppState()
             playing = true
             userPausedPlayback = false
-            geckoMedia?.play()
-            sendHelper(playerSession, JSONObject().put("type", "play"))
-            startPlaybackService()
+            // Home / visibility often pause right as PiP starts — ignore sticky.
+            ignoreUserPauseUntilElapsed =
+                android.os.SystemClock.elapsedRealtime() + 4_000L
+            lastPlayerUserTouchElapsed = 0L
+            try {
+                geckoMedia?.play()
+            } catch (_: Exception) {
+            }
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "play")
+                    .put("expectedVideoId", expectedVideoId ?: "")
+                    .put("reason", "pipEnter")
+                    .put("force", true),
+            )
+            startPlaybackService(force = true)
+            scheduleVideoFitTransform()
             sendHelper(
                 playerSession,
                 JSONObject().put("type", "dumpPlayerLayout").put("reason", "pipEnter"),
@@ -2820,14 +2915,15 @@ class MainActivity : AppCompatActivity() {
             appInPip = false
             suppressSurfaceRebindUntilElapsed =
                 android.os.SystemClock.elapsedRealtime() + 2_500L
-            cancelNativeVideoFit()
-            resetPlayerViewLayout()
+            // Fully undo PiP GeckoView chrome BEFORE any layout / FS logic.
+            restorePipChromeBeforeLayout(pipSavedChrome)
             val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
             Log.i(
                 TAG,
                 "pipExit landscape=$landscape fs=$fullscreen geckoFs=$geckoFullscreen " +
                     "youtubeOk=$youtubeFullscreenOk " +
-                    "scale=${playerView.scaleX} pv=${playerView.width}x${playerView.height}",
+                    "scale=${playerView.scaleX} pv=${playerView.width}x${playerView.height} " +
+                    "fitBase=${fitBaseW}x$fitBaseH",
             )
             sendHelper(
                 playerSession,
@@ -2841,6 +2937,8 @@ class MainActivity : AppCompatActivity() {
                 // Defer so we don't block the PiP focus handoff (ANR risk).
                 playerHost.post {
                     if (appInPip) return@post
+                    // Reset again in case a deferred fit transform raced the exit.
+                    resetPipAppliedViewChrome()
                     if (fullscreen || geckoFullscreen || youtubeFullscreenOk) {
                         exitFullscreen()
                     } else {
@@ -2857,7 +2955,6 @@ class MainActivity : AppCompatActivity() {
                 youtubeFullscreenOk = false
                 fullscreen = true
                 hideSystemBars()
-                applyPlayerLayout()
                 findViewById<View>(R.id.root).requestApplyInsets()
                 if (geckoFullscreen) {
                     ignoreGeckoFsExitUntilElapsed =
@@ -2867,7 +2964,7 @@ class MainActivity : AppCompatActivity() {
                 // Defer FS re-enter off the PiP callback / focus path.
                 playerHost.post {
                     if (appInPip || !playerOpen) return@post
-                    resetPlayerViewLayout()
+                    resetPipAppliedViewChrome()
                     applyPlayerLayout()
                     focusPlayerSession()
                     pushUiModeFromAppState()
@@ -2876,6 +2973,7 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             appInPip = false
+            pipSavedChrome = null
         }
     }
 
@@ -3896,3 +3994,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
+
+/** Pre-PiP GeckoView / fit chrome restored exactly on exit (before layout/FS). */
+private data class PipSavedChrome(
+    val nativeVideoFit: Boolean,
+    val youtubeFullscreenOk: Boolean,
+    val fullscreen: Boolean,
+    val fitBaseW: Int,
+    val fitBaseH: Int,
+    val expandedPlayerW: Int,
+    val expandedPlayerH: Int,
+    val playerViewW: Int,
+    val playerViewH: Int,
+    val scaleX: Float,
+    val scaleY: Float,
+    val translationX: Float,
+    val translationY: Float,
+    val pivotX: Float,
+    val pivotY: Float,
+)
