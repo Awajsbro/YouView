@@ -2416,6 +2416,9 @@
       button: btn,
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
+      visualViewportW: visualViewportSize().w,
+      visualViewportH: visualViewportSize().h,
+      devicePixelRatio: Number(window.devicePixelRatio) || 1,
       uiMode: uiMode,
     };
     send(payload);
@@ -2555,6 +2558,31 @@
       dumpFullscreenState("already");
       dispatchPlayerResize("already-fs");
       return true;
+    }
+    const surfW = Math.max(0, Math.round(Number(options.surfaceWidth) || 0));
+    const surfH = Math.max(0, Math.round(Number(options.surfaceHeight) || 0));
+    // Cold-start / first landscape rotation: CSS viewport can lag the GeckoView
+    // size. Ask native to nudge/reattach before clicking the FS button.
+    if (
+      surfW >= 40 &&
+      surfH >= 40 &&
+      options.requestYoutube !== false &&
+      !pipCssMatchesGeckoSurface(surfW, surfH)
+    ) {
+      const vv = visualViewportSize();
+      send({
+        type: "cssViewportStaleBeforeFs",
+        reason: options.reason || "enterFullscreen",
+        innerWidth: window.innerWidth || 0,
+        innerHeight: window.innerHeight || 0,
+        visualViewportW: vv.w,
+        visualViewportH: vv.h,
+        devicePixelRatio: Number(window.devicePixelRatio) || 1,
+        surfaceWidth: surfW,
+        surfaceHeight: surfH,
+      });
+      dumpFullscreenState("stale-before-enter:" + (options.reason || ""));
+      return false;
     }
     if (!consumeFullscreenBudget(options.reason || "enter")) {
       return false;
@@ -2819,6 +2847,9 @@
       if (options.requestYoutube !== false && !already) {
         requestPlayerFullscreen({
           reason: options.reason || "enterFullscreen",
+          surfaceWidth: options.surfaceWidth,
+          surfaceHeight: options.surfaceHeight,
+          requestYoutube: options.requestYoutube,
         });
       } else if (already) {
         dumpFullscreenState("setUiMode-already");
@@ -3398,6 +3429,8 @@
         requestYoutube: message.requestYoutube !== false,
         alreadyFullscreen: !!message.alreadyFullscreen,
         reason: message.reason || "",
+        surfaceWidth: message.surfaceWidth,
+        surfaceHeight: message.surfaceHeight,
       });
     }
     if (message.type === "checkVideoSize") {
