@@ -2017,6 +2017,43 @@
     return { w: 0, h: 0 };
   }
 
+  /**
+   * Native sends GeckoView size in view pixels. CSS innerWidth is CSS px.
+   * Pick the interpretation closer to the CSS viewport we actually see.
+   */
+  function geckoSizeInCssPx(geckoPx, dpr, innerCss) {
+    const density = dpr > 0.5 ? dpr : 1;
+    const asCss = geckoPx / density;
+    if (!(innerCss > 0)) return asCss;
+    const distPx = Math.abs(innerCss - geckoPx);
+    const distCss = Math.abs(innerCss - asCss);
+    return distPx + 0.5 < distCss ? geckoPx : asCss;
+  }
+
+  function axisCloseToGecko(css, geckoCss) {
+    if (!(geckoCss >= 2)) return true;
+    const tol = Math.max(16, geckoCss * 0.2);
+    return Math.abs(css - geckoCss) <= tol;
+  }
+
+  /** True when CSS viewport matches the live PiP GeckoView / window size. */
+  function pipCssMatchesGeckoSurface(surfW, surfH) {
+    if (!(surfW >= 40) || !(surfH >= 40)) return true;
+    const dpr = Number(window.devicePixelRatio) || 1;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (!(vw >= 2) || !(vh >= 2)) return false;
+    const geckoCssW = geckoSizeInCssPx(surfW, dpr, vw);
+    const geckoCssH = geckoSizeInCssPx(surfH, dpr, vh);
+    if (!axisCloseToGecko(vw, geckoCssW) || !axisCloseToGecko(vh, geckoCssH)) {
+      return false;
+    }
+    const vv = visualViewportSize();
+    if (vv.w >= 2 && !axisCloseToGecko(vv.w, geckoCssW)) return false;
+    if (vv.h >= 2 && !axisCloseToGecko(vv.h, geckoCssH)) return false;
+    return true;
+  }
+
   function runVideoSizeCheck(reason, surfaceW, surfaceH) {
     const player = playerRootEl();
     const video = videoEl();
@@ -2039,6 +2076,9 @@
       } else if (uiMode === "pip" && surfW >= 40 && vw > surfW * 1.35) {
         // Page still laid out for landscape FS (e.g. 2400) while PiP is ~229.
         detail = "pip-stale-viewport";
+      } else if (uiMode === "pip" && !pipCssMatchesGeckoSurface(surfW, surfH)) {
+        // CSS can still look filled while the PiP GeckoView size disagrees.
+        detail = "pip-gecko-mismatch";
       } else if (
         videoRect.top < playerRect.top - 8 ||
         videoRect.left < playerRect.left - 8 ||
@@ -2708,10 +2748,10 @@
     };
 
     const viewportOk = () => {
-      const vw = window.innerWidth || 0;
       if (surfW < 40) return true;
-      // Accept when the page viewport is no longer the huge landscape FS size.
-      return vw > 0 && vw <= surfW * 1.35;
+      // Wait until CSS tracks the real PiP GeckoView size, not a leftover
+      // landscape-FS viewport. CSS-only "small enough" can still be wrong.
+      return pipCssMatchesGeckoSurface(surfW, surfH);
     };
 
     if (viewportOk()) {
