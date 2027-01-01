@@ -121,6 +121,29 @@ class MainActivity : AppCompatActivity() {
     /** Caps TextureView/GeckoDisplay surface recreates while stuck in PiP. */
     private var pipCompositorForceRetries = 0
     private var pipAfterForceFill: Runnable? = null
+    /**
+     * CSS viewport (window.innerWidth) can stay on landscape-FS size even when
+     * GeckoDisplay surfaceBounds already match the PiP View. Recovery tries
+     * public GeckoView 162 nudges in order and logs which one clears the stale
+     * viewport.
+     */
+    private var cssViewportFixGen = 0
+    private var cssViewportFixStep = -1
+    private var cssViewportFixReason = ""
+    private var cssViewportStaleSinceElapsed = 0L
+    private var cssViewportFixVerify: Runnable? = null
+    private var cssViewportFixArm: Runnable? = null
+    /** One landscape-FS nudge before nativeVideoFit fallback. */
+    private var nativeFitCssViewportNudgeDone = false
+    private val cssViewportFixMechanisms = listOf(
+        "view-size-nudge",
+        "vertical-clipping",
+        "dynamic-toolbar",
+        "requestNewSurface",
+        "setFocused-toggle",
+        "setActive-toggle",
+        "reattach",
+    )
     /** Block local-resume seeks briefly after PiP exit (stale near-zero samples). */
     private var suppressLocalResumeUntilElapsed = 0L
     /**
@@ -1301,33 +1324,61 @@ class MainActivity : AppCompatActivity() {
                         "scale=${playerView.scaleX} tx=${playerView.translationX} " +
                         "pv=${playerView.width}x${playerView.height}",
                 )
-                val pipGeckoMismatch = appInPip && !cssViewportMatchesPlayerView(json)
-                if (ok && appInPip && !pipGeckoMismatch) {
+                val pipCssStale = appInPip && (
+                    !cssViewportMatchesPlayerView(json) ||
+                        detail == "pip-stale-viewport" ||
+                        detail == "pip-gecko-mismatch"
+                    )
+                val fixReason = json.optString("reason")
+                if (ok && appInPip && !pipCssStale) {
                     hidePipCoverOverlay()
+                    if (fixReason.startsWith("cssViewportFix#") ||
+                        fixReason.startsWith("cssViewportArm:")
+                    ) {
+                        val mechanism = cssViewportFixMechanisms
+                            .getOrNull(cssViewportFixStep)
+                            ?: fixReason.substringAfterLast(':')
+                        Log.i(
+                            TAG,
+                            "pip css viewport FIXED by mechanism=$mechanism " +
+                                "step=$cssViewportFixStep reason=$fixReason " +
+                                "inner=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
+                                "pv=${playerView.width}x${playerView.height} " +
+                                "surfaceBounds=${pipSurfaceBoundsLog()}",
+                        )
+                    }
+                    clearCssViewportFixState(success = true)
                 }
-                if (pipGeckoMismatch) {
+                if (pipCssStale) {
                     Log.i(
                         TAG,
-                        "pip gecko mismatch inner=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
+                        "pip css viewport stale inner=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
                             "vv=${json.opt("visualViewportW")}x${json.opt("visualViewportH")} " +
                             "dpr=${json.opt("devicePixelRatio")} " +
                             "pv=${playerView.width}x${playerView.height} " +
                             "surfaceBounds=${pipSurfaceBoundsLog()} " +
-                            "retries=$pipGeckoMismatchRetries",
+                            "compositorMatch=${pipCompositorMatchesView()} " +
+                            "detail=$detail reason=$fixReason " +
+                            "fixStep=$cssViewportFixStep",
                     )
+                    // Surface can already match View (bd6d349 trials) while CSS
+                    // innerWidth stays landscape — recover the CSS viewport.
+                    if (fixReason.startsWith("cssViewportFix#")) {
+                        advanceCssViewportFix("still-stale:$fixReason")
+                    } else {
+                        notePipCssViewportStale("size-check:$detail")
+                    }
                     val w = playerView.width
                     val h = playerView.height
-                    if (w >= 2 && h >= 2 && pipGeckoMismatchRetries < 4) {
+                    if (w >= 2 && h >= 2 &&
+                        !pipCompositorMatchesView() &&
+                        pipGeckoMismatchRetries < 2
+                    ) {
                         pipGeckoMismatchRetries += 1
-                        // CSS refill cannot fix a compositor stuck on landscape FS.
-                        if (!forcePipGeckoCompositorSize("size-check-mismatch")) {
-                            applyPipLayoutForSurface(w, h, "size-check:pip-gecko-mismatch")
-                        }
+                        forcePipGeckoCompositorSize("size-check-surface")
                     }
                 } else if (!ok && appInPip && (
-                    detail == "pip-stale-viewport" ||
-                        detail == "pip-gecko-mismatch" ||
-                        detail == "pip-offset" ||
+                    detail == "pip-offset" ||
                         detail == "undersized" ||
                         detail == "outside-viewport"
                     )
@@ -1335,13 +1386,7 @@ class MainActivity : AppCompatActivity() {
                     val w = playerView.width
                     val h = playerView.height
                     if (w >= 2 && h >= 2) {
-                        if (detail == "pip-stale-viewport" || detail == "pip-gecko-mismatch") {
-                            if (!forcePipGeckoCompositorSize("size-check:$detail")) {
-                                applyPipLayoutForSurface(w, h, "size-check:$detail")
-                            }
-                        } else {
-                            applyPipLayoutForSurface(w, h, "size-check:$detail")
-                        }
+                        applyPipLayoutForSurface(w, h, "size-check:$detail")
                     }
                 } else if (!ok && (
                     detail == "video-zero" ||
@@ -1401,11 +1446,16 @@ class MainActivity : AppCompatActivity() {
                         "how=${json.optString("how")} " +
                         "inner=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
                         "surface=${json.opt("surfaceWidth")}x${json.opt("surfaceHeight")} " +
-                        "pv=${playerView.width}x${playerView.height}",
+                        "pv=${playerView.width}x${playerView.height} " +
+                        "surfaceBounds=${pipSurfaceBoundsLog()}",
                 )
                 if (appInPip) {
-                    // Cover drops when videoSizeCheck reports ok; safety here too.
-                    playerHost.postDelayed({ hidePipCoverOverlay() }, 80L)
+                    if (!cssViewportMatchesPlayerView(json)) {
+                        notePipCssViewportStale("pipViewportSettled")
+                    } else {
+                        // Cover drops when videoSizeCheck reports ok; safety here too.
+                        playerHost.postDelayed({ hidePipCoverOverlay() }, 80L)
+                    }
                 }
             }
             "playerLayoutDump" -> {
@@ -2336,6 +2386,7 @@ class MainActivity : AppCompatActivity() {
     private fun cancelNativeVideoFit() {
         videoFitGeneration += 1
         nativeVideoFit = false
+        nativeFitCssViewportNudgeDone = false
     }
 
     private fun restoreBrowseChrome() {
@@ -3206,9 +3257,10 @@ class MainActivity : AppCompatActivity() {
         scheduleStable: Boolean = true,
     ) {
         if (!appInPip && !isInPictureInPictureMode) return
-        // If GeckoDisplay still has the pre-PiP surface size, setSize/CSS cannot
-        // fix the capture — force TextureView to deliver surfaceChanged first.
+        // If GeckoDisplay still has the pre-PiP surface size, force that first.
+        // (CSS-viewport recovery is separate — surfaceBounds often already match.)
         if (!reason.startsWith("after-force:") &&
+            !reason.startsWith("after-css-fix:") &&
             !reason.startsWith("reattach:") &&
             !pipCompositorMatchesView()
         ) {
@@ -3261,11 +3313,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * PiP-only: TextureView often skips onSurfaceTextureSizeChanged while the
-     * activity is paused in Android PiP, so GeckoDisplay keeps the landscape-FS
-     * surface size (window.innerWidth stays ~920) even though the View is
-     * already ~598×336. CSS fill cannot fix that — recreate the surface so
-     * GeckoDisplay.surfaceChanged adopts the PiP size. No reload / no seek.
+     * Only when getSurfaceBounds disagrees with the View. bd6d349 showed most
+     * failures already have matching surfaceBounds — those need CSS recovery.
      */
     private fun forcePipGeckoCompositorSize(reason: String): Boolean {
         if (!appInPip && !isInPictureInPictureMode) return false
@@ -3293,18 +3342,7 @@ class MainActivity : AppCompatActivity() {
             playerSession.setActive(true)
         } catch (_: Exception) {
         }
-        var usedRequestNewSurface = false
-        try {
-            // Official GeckoView API: toggle TextureView visibility so a fresh
-            // surfaceChanged runs with the current (PiP) view size.
-            playerView.requestNewSurface()
-            usedRequestNewSurface = true
-        } catch (e: Exception) {
-            Log.w(TAG, "requestNewSurface failed: ${e.message}")
-        }
-        if (!usedRequestNewSurface) {
-            reattachPipPlayerSurface(reason)
-        }
+        applyCssViewportMechanism("requestNewSurface")
         pipAfterForceFill?.let { playerHost.removeCallbacks(it) }
         val gen = pipFillGeneration
         val run = Runnable {
@@ -3331,6 +3369,241 @@ class MainActivity : AppCompatActivity() {
         pipAfterForceFill = run
         playerHost.postDelayed(run, 220L)
         return true
+    }
+
+    private fun notePipCssViewportStale(reason: String) {
+        if (!appInPip) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (cssViewportStaleSinceElapsed <= 0L) {
+            cssViewportStaleSinceElapsed = now
+            Log.i(TAG, "pip css viewport stale armed reason=$reason")
+        }
+        if (cssViewportFixStep >= 0) return
+        val waited = now - cssViewportStaleSinceElapsed
+        if (waited < 500L) {
+            cssViewportFixArm?.let { playerHost.removeCallbacks(it) }
+            val gen = cssViewportFixGen
+            val run = Runnable {
+                if (gen != cssViewportFixGen || !appInPip) return@Runnable
+                if (cssViewportFixStep >= 0) return@Runnable
+                startCssViewportFix(reason)
+            }
+            cssViewportFixArm = run
+            playerHost.postDelayed(run, 500L - waited)
+            return
+        }
+        startCssViewportFix(reason)
+    }
+
+    private fun startCssViewportFix(reason: String) {
+        if (!appInPip && !isInPictureInPictureMode) return
+        if (cssViewportFixStep >= 0) return
+        cssViewportFixGen += 1
+        cssViewportFixStep = 0
+        cssViewportFixReason = reason
+        showPipCoverOverlay()
+        Log.i(
+            TAG,
+            "pip css viewport fix start reason=$reason gen=$cssViewportFixGen " +
+                "pv=${playerView.width}x${playerView.height} " +
+                "surfaceBounds=${pipSurfaceBoundsLog()}",
+        )
+        runCssViewportFixStep()
+    }
+
+    private fun advanceCssViewportFix(reason: String) {
+        if (cssViewportFixStep < 0) {
+            notePipCssViewportStale(reason)
+            return
+        }
+        val next = cssViewportFixStep + 1
+        if (next >= cssViewportFixMechanisms.size) {
+            Log.w(
+                TAG,
+                "pip css viewport fix exhausted reason=$reason " +
+                    "tried=${cssViewportFixMechanisms.joinToString()}",
+            )
+            clearCssViewportFixState(success = false)
+            val w = playerView.width
+            val h = playerView.height
+            if (w >= 2 && h >= 2) {
+                applyPipLayoutForSurface(w, h, "css-fix-exhausted")
+            }
+            return
+        }
+        cssViewportFixStep = next
+        Log.i(TAG, "pip css viewport fix advance reason=$reason step=$next")
+        runCssViewportFixStep()
+    }
+
+    private fun runCssViewportFixStep() {
+        if (!::playerView.isInitialized || !::playerSession.isInitialized) return
+        if (!appInPip && !isInPictureInPictureMode) return
+        val step = cssViewportFixStep
+        if (step < 0 || step >= cssViewportFixMechanisms.size) return
+        val mechanism = cssViewportFixMechanisms[step]
+        val gen = cssViewportFixGen
+        Log.i(
+            TAG,
+            "pip css viewport fix try mechanism=$mechanism step=$step " +
+                "reason=$cssViewportFixReason " +
+                "pv=${playerView.width}x${playerView.height} " +
+                "surfaceBounds=${pipSurfaceBoundsLog()}",
+        )
+        applyCssViewportMechanism(mechanism)
+        cssViewportFixVerify?.let { playerHost.removeCallbacks(it) }
+        val run = Runnable {
+            if (gen != cssViewportFixGen) return@Runnable
+            if (!appInPip && !isInPictureInPictureMode) return@Runnable
+            val w = playerView.width
+            val h = playerView.height
+            // Refill after the nudge, then ask the page if innerWidth moved.
+            if (w >= 2 && h >= 2) {
+                applyPipLayoutForSurface(
+                    w,
+                    h,
+                    "after-css-fix:$mechanism",
+                    scheduleStable = false,
+                )
+            }
+            try {
+                geckoMedia?.play()
+            } catch (_: Exception) {
+            }
+            sendHelper(
+                playerSession,
+                JSONObject()
+                    .put("type", "checkVideoSize")
+                    .put("reason", "cssViewportFix#$step:$mechanism")
+                    .put("surfaceWidth", w)
+                    .put("surfaceHeight", h),
+            )
+        }
+        cssViewportFixVerify = run
+        playerHost.postDelayed(run, 350L)
+    }
+
+    /**
+     * Public GeckoView 162 / View nudges that can force CSS viewport recompute
+     * when surfaceBounds already match. Prefer non-deactivating steps first.
+     */
+    private fun applyCssViewportMechanism(mechanism: String) {
+        if (!::playerView.isInitialized || !::playerSession.isInitialized) return
+        try {
+            playerSession.setActive(true)
+        } catch (_: Exception) {
+        }
+        when (mechanism) {
+            "view-size-nudge" -> nudgePlayerViewSizeForCssViewport()
+            "vertical-clipping" -> {
+                try {
+                    playerView.setVerticalClipping(1)
+                    playerHost.post {
+                        if (::playerView.isInitialized) playerView.setVerticalClipping(0)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setVerticalClipping: ${e.message}")
+                }
+            }
+            "dynamic-toolbar" -> {
+                try {
+                    playerView.setDynamicToolbarMaxHeight(1)
+                    playerHost.post {
+                        if (::playerView.isInitialized) {
+                            playerView.setDynamicToolbarMaxHeight(0)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setDynamicToolbarMaxHeight: ${e.message}")
+                }
+            }
+            "requestNewSurface" -> {
+                try {
+                    playerView.requestNewSurface()
+                } catch (e: Exception) {
+                    Log.w(TAG, "requestNewSurface: ${e.message}")
+                    reattachPipPlayerSurface("requestNewSurface-fallback")
+                }
+            }
+            "setFocused-toggle" -> {
+                try {
+                    playerSession.setFocused(false)
+                    playerHost.post {
+                        try {
+                            playerSession.setFocused(true)
+                        } catch (_: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setFocused toggle: ${e.message}")
+                }
+            }
+            "setActive-toggle" -> {
+                try {
+                    // Brief inactive can refresh screen metrics; restore ASAP.
+                    playerSession.setActive(false)
+                    playerHost.post {
+                        try {
+                            playerSession.setActive(true)
+                            geckoMedia?.play()
+                        } catch (_: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "setActive toggle: ${e.message}")
+                }
+            }
+            "reattach" -> reattachPipPlayerSurface("css-viewport")
+            else -> Log.w(TAG, "unknown css viewport mechanism=$mechanism")
+        }
+    }
+
+    /** Force TextureView sizeChanged by a 1px layout pulse, then restore. */
+    private fun nudgePlayerViewSizeForCssViewport() {
+        if (!::playerView.isInitialized) return
+        val w = playerView.width
+        val h = playerView.height
+        if (w < 3 || h < 2) return
+        val lp = playerView.layoutParams as? FrameLayout.LayoutParams ?: return
+        val prevW = lp.width
+        val prevH = lp.height
+        lp.width = w - 1
+        lp.height = h
+        playerView.layoutParams = lp
+        playerView.requestLayout()
+        Log.i(TAG, "pip view-size-nudge to ${w - 1}x$h (was lp=${prevW}x$prevH)")
+        playerHost.post {
+            if (!::playerView.isInitialized) return@post
+            val restore = playerView.layoutParams as? FrameLayout.LayoutParams ?: return@post
+            restore.width = prevW
+            restore.height = prevH
+            playerView.layoutParams = restore
+            playerView.requestLayout()
+            try {
+                playerSession.setActive(true)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun clearCssViewportFixState(success: Boolean) {
+        cssViewportFixArm?.let {
+            if (::playerHost.isInitialized) playerHost.removeCallbacks(it)
+        }
+        cssViewportFixArm = null
+        cssViewportFixVerify?.let {
+            if (::playerHost.isInitialized) playerHost.removeCallbacks(it)
+        }
+        cssViewportFixVerify = null
+        if (success || cssViewportFixStep >= 0) {
+            cssViewportFixGen += 1
+        }
+        cssViewportFixStep = -1
+        cssViewportFixReason = ""
+        if (success) {
+            cssViewportStaleSinceElapsed = 0L
+            pipGeckoMismatchRetries = 0
+        }
     }
 
     /** Fallback when requestNewSurface is unavailable: rebind display only. */
@@ -3407,13 +3680,13 @@ class MainActivity : AppCompatActivity() {
             Log.i(
                 TAG,
                 "pip fill stable recheck pv=${w}x$h surfaceBounds=${pipSurfaceBoundsLog()} " +
-                    "compositorMatch=${pipCompositorMatchesView()}",
+                    "compositorMatch=${pipCompositorMatchesView()} " +
+                    "cssFixStep=$cssViewportFixStep",
             )
-            // If GeckoDisplay never got the PiP size, CSS refill alone stays wrong
-            // (trial 8: inner=920 surface=598 for several seconds). Force first.
             if (!pipCompositorMatchesView()) {
-                if (forcePipGeckoCompositorSize("pip-stable-1s")) return@Runnable
+                forcePipGeckoCompositorSize("pip-stable-1s")
             }
+            // Always verify CSS viewport; arm recovery if still stale.
             applyPipLayoutForSurface(w, h, "pip-stable-1s", scheduleStable = false)
             sendHelper(
                 playerSession,
@@ -3423,6 +3696,9 @@ class MainActivity : AppCompatActivity() {
                     .put("surfaceWidth", w)
                     .put("surfaceHeight", h),
             )
+            if (cssViewportStaleSinceElapsed > 0L || cssViewportFixStep >= 0) {
+                notePipCssViewportStale("pip-stable-1s")
+            }
         }
         pipFillStableRecheck = run
         playerHost.postDelayed(run, 1_000L)
@@ -3438,6 +3714,8 @@ class MainActivity : AppCompatActivity() {
             if (::playerHost.isInitialized) playerHost.removeCallbacks(runnable)
         }
         pipAfterForceFill = null
+        clearCssViewportFixState(success = false)
+        cssViewportStaleSinceElapsed = 0L
         pipGeckoSizeListener?.let { listener ->
             if (::playerView.isInitialized) {
                 playerView.removeOnLayoutChangeListener(listener)
@@ -4475,6 +4753,24 @@ class MainActivity : AppCompatActivity() {
                 return@postDelayed
             }
             if (nativeVideoFit) return@postDelayed
+            // First landscape rotation can keep a stale CSS viewport (same class
+            // of bug as PiP). Nudge once before locking nativeVideoFit.
+            if (isLandscape() && !nativeFitCssViewportNudgeDone) {
+                nativeFitCssViewportNudgeDone = true
+                Log.i(
+                    TAG,
+                    "fullscreen fallback — CSS viewport nudge before nativeVideoFit " +
+                        "reason=$reason pv=${playerView.width}x${playerView.height}",
+                )
+                applyCssViewportMechanism("view-size-nudge")
+                playerHost.postDelayed({
+                    if (gen != fullscreenAttemptGeneration) return@postDelayed
+                    if (!canRunFullscreenHelpers()) return@postDelayed
+                    if (!fullscreen || youtubeFullscreenOk || nativeVideoFit) return@postDelayed
+                    scheduleNativeFitFallback(reason, 400L)
+                }, 400L)
+                return@postDelayed
+            }
             Log.w(TAG, "fullscreen fallback → nativeVideoFit reason=$reason")
             sendHelper(
                 playerSession,
