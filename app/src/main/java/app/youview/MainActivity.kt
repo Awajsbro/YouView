@@ -144,13 +144,6 @@ class MainActivity : AppCompatActivity() {
     /** Landscape FS enter: nudge once, then reattach if CSS viewport still stale. */
     private var fsCssViewportRecoveries = 0
     private var fsCssViewportPendingEnter: Runnable? = null
-    /**
-     * Cold-start / first landscape FS: GeckoView (or host) can lay out shorter
-     * than the display while CSS still "fits" that short view. Recover immersive
-     * + layout before accepting youtubeFullscreenOk.
-     */
-    private var fsDisplayCoverRecoveries = 0
-    private var fsDisplayCoverPending: Runnable? = null
     /** Block local-resume seeks briefly after PiP exit (stale near-zero samples). */
     private var suppressLocalResumeUntilElapsed = 0L
     /**
@@ -4581,10 +4574,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         hideSystemBars()
-        // Clear root system-bar padding synchronously. Waiting on the insets
-        // listener alone can leave the first landscape layout short of the
-        // display (black band under a "fit" YouTube FS page).
-        clearImmersiveRootPadding()
         resetPlayerViewLayout()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
@@ -4634,25 +4623,12 @@ class MainActivity : AppCompatActivity() {
     /** Drop nativeFit scale and mark real YouTube chrome as confirmed. */
     private fun onYoutubeFullscreenConfirmed(source: String) {
         if (!fullscreen) return
-        logFullscreenNativeGeometry("confirm:$source")
-        if (!appInPip && !geckoViewCoversDisplay()) {
-            Log.i(
-                TAG,
-                "youtubeFullscreen deferred — gecko short of display source=$source " +
-                    "detail=${geckoViewDisplayCoverageDetail()}",
-            )
-            recoverFullscreenDisplayCoverage("confirm:$source")
-            return
-        }
         val hadFit = nativeVideoFit || playerView.scaleX != 1f || playerView.scaleY != 1f
         youtubeFullscreenOk = true
         fullscreenAttemptGeneration += 1
         fsCssViewportRecoveries = 0
         fsCssViewportPendingEnter?.let { playerHost.removeCallbacks(it) }
         fsCssViewportPendingEnter = null
-        fsDisplayCoverRecoveries = 0
-        fsDisplayCoverPending?.let { playerHost.removeCallbacks(it) }
-        fsDisplayCoverPending = null
         cancelNativeVideoFit()
         resetPlayerViewLayout()
         applyPlayerLayout()
@@ -4662,140 +4638,6 @@ class MainActivity : AppCompatActivity() {
                 "scale=${playerView.scaleX} player=${playerView.width}x${playerView.height}",
         )
         requestPlayerResize("fsConfirmed:$source")
-    }
-
-    private fun displayBoundsPx(): Rect {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            windowManager.currentWindowMetrics.bounds
-        } else {
-            @Suppress("DEPRECATION")
-            val dm = android.util.DisplayMetrics()
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealMetrics(dm)
-            Rect(0, 0, dm.widthPixels, dm.heightPixels)
-        }
-    }
-
-    private fun clearImmersiveRootPadding() {
-        val root = findViewById<View>(R.id.root)
-        root.setPadding(0, 0, 0, 0)
-    }
-
-    private fun logFullscreenNativeGeometry(tag: String) {
-        if (!::playerView.isInitialized || !::playerHost.isInitialized) return
-        val gvLoc = IntArray(2)
-        val hostLoc = IntArray(2)
-        playerView.getLocationOnScreen(gvLoc)
-        playerHost.getLocationOnScreen(hostLoc)
-        val decor = window.decorView
-        val decorLoc = IntArray(2)
-        decor.getLocationOnScreen(decorLoc)
-        val bounds = displayBoundsPx()
-        val insets = ViewCompat.getRootWindowInsets(decor)
-        val bars = insets?.getInsets(WindowInsetsCompat.Type.systemBars())
-        val root = findViewById<View>(R.id.root)
-        Log.i(
-            TAG,
-            "fsNativeGeom tag=$tag " +
-                "gv=${gvLoc[0]},${gvLoc[1]} ${playerView.width}x${playerView.height} " +
-                "host=${hostLoc[0]},${hostLoc[1]} ${playerHost.width}x${playerHost.height} " +
-                "rootPad=${root.paddingLeft},${root.paddingTop},${root.paddingRight},${root.paddingBottom} " +
-                "root=${root.width}x${root.height} " +
-                "decor=${decorLoc[0]},${decorLoc[1]} ${decor.width}x${decor.height} " +
-                "display=${bounds.width()}x${bounds.height()} " +
-                "insets=l${bars?.left ?: -1},t${bars?.top ?: -1}," +
-                "r${bars?.right ?: -1},b${bars?.bottom ?: -1} " +
-                "cover=${geckoViewDisplayCoverageDetail()}",
-        )
-    }
-
-    private fun geckoViewDisplayCoverageDetail(): String {
-        if (!::playerView.isInitialized) return "view-zero"
-        val loc = IntArray(2)
-        playerView.getLocationOnScreen(loc)
-        val bounds = displayBoundsPx()
-        return FullscreenDisplayCoveragePolicy.detail(
-            viewLeftOnScreen = loc[0],
-            viewTopOnScreen = loc[1],
-            viewWidth = playerView.width,
-            viewHeight = playerView.height,
-            displayWidth = bounds.width(),
-            displayHeight = bounds.height(),
-        )
-    }
-
-    private fun geckoViewCoversDisplay(): Boolean =
-        geckoViewDisplayCoverageDetail() == "cover"
-
-    /**
-     * GeckoView shorter than the display → page "fits" a too-small view and a
-     * black band remains. Re-apply immersive + zero insets, force the host to
-     * display size, nudge, and re-verify YT FS.
-     */
-    private fun recoverFullscreenDisplayCoverage(reason: String) {
-        if (appInPip || !fullscreen || youtubeFullscreenOk) return
-        if (!::playerView.isInitialized || !::playerHost.isInitialized) return
-        fsDisplayCoverPending?.let { playerHost.removeCallbacks(it) }
-        if (fsDisplayCoverRecoveries >= 3) {
-            Log.w(TAG, "fs display cover recover budget exhausted reason=$reason")
-            return
-        }
-        fsDisplayCoverRecoveries += 1
-        logFullscreenNativeGeometry("recover-before:$reason")
-        Log.i(
-            TAG,
-            "fs display cover recover reason=$reason n=$fsDisplayCoverRecoveries " +
-                "detail=${geckoViewDisplayCoverageDetail()}",
-        )
-        hideSystemBars()
-        clearImmersiveRootPadding()
-        ViewCompat.requestApplyInsets(findViewById(R.id.root))
-        forceFullscreenContainerToDisplay("recover:$reason")
-        resetPlayerViewLayout()
-        applyPlayerLayout()
-        // applyPlayerLayout resets MATCH_CONSTRAINT; pin to display again after.
-        forceFullscreenContainerToDisplay("recover-pin:$reason")
-        playerView.requestLayout()
-        playerHost.requestLayout()
-        findViewById<View>(R.id.root).requestLayout()
-        nudgePlayerViewSizeForCssViewport()
-        requestPlayerResize("fs-display-cover:$reason")
-        val gen = fullscreenAttemptGeneration
-        val n = fsDisplayCoverRecoveries
-        val run = Runnable {
-            if (gen != fullscreenAttemptGeneration) return@Runnable
-            if (!fullscreen || youtubeFullscreenOk || appInPip) return@Runnable
-            logFullscreenNativeGeometry("recover-after:$reason#$n")
-            if (!geckoViewCoversDisplay() && fsDisplayCoverRecoveries < 3) {
-                recoverFullscreenDisplayCoverage("retry:$reason")
-                return@Runnable
-            }
-            scheduleYoutubeFullscreenEnter(
-                reason = "after-display-cover:$reason",
-                tryYoutube = true,
-                gen = gen,
-                resetBudget = true,
-            )
-        }
-        fsDisplayCoverPending = run
-        playerHost.postDelayed(run, 350L)
-    }
-
-    private fun forceFullscreenContainerToDisplay(reason: String) {
-        if (!::playerHost.isInitialized) return
-        val bounds = displayBoundsPx()
-        val w = bounds.width().coerceAtLeast(1)
-        val h = bounds.height().coerceAtLeast(1)
-        val params = playerHost.layoutParams as? ConstraintLayout.LayoutParams ?: return
-        params.width = w
-        params.height = h
-        params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID
-        params.bottomToTop = ConstraintLayout.LayoutParams.UNSET
-        params.bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
-        params.startToStart = ConstraintLayout.LayoutParams.PARENT_ID
-        params.endToEnd = ConstraintLayout.LayoutParams.PARENT_ID
-        playerHost.layoutParams = params
-        Log.i(TAG, "force FS container display ${w}x${h} reason=$reason")
     }
 
     private fun requestPlayerResize(reason: String) {
@@ -5077,9 +4919,6 @@ class MainActivity : AppCompatActivity() {
         fsCssViewportRecoveries = 0
         fsCssViewportPendingEnter?.let { playerHost.removeCallbacks(it) }
         fsCssViewportPendingEnter = null
-        fsDisplayCoverRecoveries = 0
-        fsDisplayCoverPending?.let { playerHost.removeCallbacks(it) }
-        fsDisplayCoverPending = null
         cancelNativeVideoFit()
         fullscreenReachedLandscape = false
         holdPortraitFullscreen = false
