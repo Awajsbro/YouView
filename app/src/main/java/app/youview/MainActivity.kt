@@ -387,8 +387,23 @@ class MainActivity : AppCompatActivity() {
                         openYouViewSettings()
                     }
                     ACTION_DEBUG_ENTER_FULLSCREEN -> {
-                        Log.i(TAG, "debugEnterFullscreen playerOpen=$playerOpen")
+                        Log.i(
+                            TAG,
+                            "debugEnterFullscreen playerOpen=$playerOpen mini=$miniPlayer " +
+                                "fs=$fullscreen youtubeOk=$youtubeFullscreenOk " +
+                                "suppressUntil=$suppressFullscreenUntilElapsed " +
+                                "suppressUntilPortrait=$suppressFullscreenUntilPortrait " +
+                                "lockPortrait=$lockPortraitAfterFsExit",
+                        )
                         if (!playerOpen || miniPlayer) return
+                        // Emulator tests re-enter FS after PiP/exit while landscape
+                        // suppress is still armed — clear it for the hook only.
+                        suppressFullscreenUntilElapsed = 0L
+                        suppressFullscreenUntilPortrait = false
+                        lockPortraitAfterFsExit = false
+                        if (youtubeFullscreenOk) {
+                            youtubeFullscreenOk = false
+                        }
                         enterFullscreen(requestYoutube = true, fromGecko = false)
                     }
                     ACTION_DEBUG_DUMP_FULLSCREEN -> {
@@ -1255,7 +1270,12 @@ class MainActivity : AppCompatActivity() {
                         (domFs && detail.contains("exitIcon=true"))
                     )
                 if (realOk) {
-                    onYoutubeFullscreenConfirmed("path:$path")
+                    // Confirm only from fullscreenDump after page geometry checks.
+                    // Path alone used to accept a short video/player band.
+                    Log.i(
+                        TAG,
+                        "fullscreenPath chrome candidate path=$path — await dump geometry",
+                    )
                 } else if (path.endsWith("-verify")) {
                     Log.i(
                         TAG,
@@ -1267,6 +1287,7 @@ class MainActivity : AppCompatActivity() {
             "fullscreenDump" -> {
                 if (fromBrowse) return
                 val videoRect = json.optJSONObject("videoRect")
+                logFullscreenGeckoChrome("dump:${json.optString("reason")}")
                 Log.i(
                     TAG,
                     "fullscreenDump reason=${json.optString("reason")} " +
@@ -1274,14 +1295,21 @@ class MainActivity : AppCompatActivity() {
                         "exitIcon=${json.optBoolean("exitIcon")} " +
                         "domFs=${json.optBoolean("domFs")} apiFs=${json.opt("apiFs")} " +
                         "fsEl=${json.optString("fullscreenElement")} " +
+                        "fsElRect=${json.optJSONObject("fullscreenElementRect")} " +
                         "classes=${json.optString("playerClasses").take(120)} " +
                         "player=${json.optJSONObject("playerRect")} " +
+                        "movie=${json.optJSONObject("moviePlayerRect")} " +
+                        "container=${json.optJSONObject("containerRect")} " +
                         "video=$videoRect " +
                         "button=${json.optJSONObject("button")} " +
                         "viewport=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
+                        "vv=${json.opt("visualViewportW")}x${json.opt("visualViewportH")} " +
+                        "screen=${json.opt("screenWidth")}x${json.opt("screenHeight")} " +
+                        "dpr=${json.opt("devicePixelRatio")} " +
                         "uiMode=${json.optString("uiMode")} " +
                         "nativeFit=$nativeVideoFit geckoFs=$geckoFullscreen " +
-                        "youtubeOk=$youtubeFullscreenOk scale=${playerView.scaleX}",
+                        "youtubeOk=$youtubeFullscreenOk scale=${playerView.scaleX} " +
+                        "pv=${playerView.width}x${playerView.height}",
                 )
                 val fsEl = json.optString("fullscreenElement")
                 val realOk = YoutubeFullscreenPolicy.isRealMobileFullscreen(
@@ -1293,7 +1321,7 @@ class MainActivity : AppCompatActivity() {
                         !YoutubeFullscreenPolicy.isBarePlayerApiFullscreen(fsEl) &&
                         (fsEl.contains("player-container") || json.optBoolean("domFs", false))
                     )
-                val cssOk = !fullscreen || appInPip || cssViewportMatchesPlayerView(json)
+                val cssOk = !fullscreen || appInPip || cssViewportMatchesPlayerViewStrict(json)
                 val videoFills = fullscreenVideoFillsViewport(json)
                 if (realOk && fullscreen && !appInPip && (!cssOk || !videoFills)) {
                     Log.i(
@@ -1302,8 +1330,10 @@ class MainActivity : AppCompatActivity() {
                             "videoFills=$videoFills " +
                             "inner=${json.opt("innerWidth")}x${json.opt("innerHeight")} " +
                             "pv=${playerView.width}x${playerView.height} " +
-                            "video=$videoRect reason=${json.optString("reason")}",
+                            "video=$videoRect player=${json.optJSONObject("playerRect")} " +
+                            "reason=${json.optString("reason")}",
                     )
+                    clearGeckoVerticalChrome("dump-stale")
                     recoverFullscreenCssViewport(
                         reason = "dump-stale:${json.optString("reason")}",
                         resendEnter = true,
@@ -3785,23 +3815,81 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    /** Tight CSS↔Gecko match used only when confirming immersive YT FS. */
+    private fun cssViewportMatchesPlayerViewStrict(json: JSONObject): Boolean {
+        if (!::playerView.isInitialized) return true
+        val dpr = json.optDouble("devicePixelRatio", 0.0).let { reported ->
+            if (reported > 0.5) reported else resources.displayMetrics.density.toDouble()
+        }
+        return VideoSizeCheckPolicy.cssViewportMatchesGeckoStrict(
+            innerWidth = json.optDouble("innerWidth", 0.0),
+            innerHeight = json.optDouble("innerHeight", 0.0),
+            geckoWidthPx = playerView.width,
+            geckoHeightPx = playerView.height,
+            devicePixelRatio = dpr,
+            visualViewportW = json.optDouble("visualViewportW", 0.0),
+            visualViewportH = json.optDouble("visualViewportH", 0.0),
+        )
+    }
+
     /**
-     * After rotation into landscape FS, the video rect must fill the viewport
-     * height (cold-start failures left a dark band / bottom crop while dumps
-     * still said fit).
+     * After rotation into landscape FS, the video/player rect bottom must reach
+     * CSS innerHeight. A full GeckoView with short page content leaves a black
+     * band while older "fit" checks still passed.
      */
     private fun fullscreenVideoFillsViewport(json: JSONObject): Boolean {
-        val video = json.optJSONObject("videoRect") ?: return true
-        val vh = video.optDouble("height", 0.0)
-        val vt = video.optDouble("top", 0.0)
-        if (vh < 2.0) return false
-        if (vt < -8.0) return false
-        val innerH = json.optDouble("innerHeight", 0.0)
-        if (innerH >= 80.0 && vh < innerH * 0.85) return false
+        val video = json.optJSONObject("videoRect")
         val player = json.optJSONObject("playerRect")
+            ?: json.optJSONObject("moviePlayerRect")
+            ?: json.optJSONObject("containerRect")
+        val innerH = json.optDouble("innerHeight", 0.0)
+        val vt = video?.optDouble("top", 0.0) ?: 0.0
+        val vh = video?.optDouble("height", 0.0) ?: 0.0
+        val pt = player?.optDouble("top", 0.0) ?: 0.0
         val ph = player?.optDouble("height", 0.0) ?: 0.0
-        if (ph >= 80.0 && vh < ph * 0.85) return false
+        if (vh < 2.0 && ph < 2.0) return false
+        if (vt < -8.0) return false
+        if (!VideoSizeCheckPolicy.contentReachesViewportBottom(
+                videoTop = vt,
+                videoHeight = vh,
+                playerTop = pt,
+                playerHeight = ph,
+                innerHeight = innerH,
+            )
+        ) {
+            return false
+        }
+        if (innerH >= 80.0 && vh >= 2.0 && vh < innerH * 0.85 && ph < innerH * 0.85) {
+            return false
+        }
         return true
+    }
+
+    /** Clear leftover PiP nudge clipping that can shrink Gecko's painted area. */
+    private fun clearGeckoVerticalChrome(reason: String) {
+        if (!::playerView.isInitialized) return
+        try {
+            playerView.setVerticalClipping(0)
+        } catch (e: Exception) {
+            Log.w(TAG, "clear setVerticalClipping: ${e.message}")
+        }
+        try {
+            playerView.setDynamicToolbarMaxHeight(0)
+        } catch (e: Exception) {
+            Log.w(TAG, "clear setDynamicToolbarMaxHeight: ${e.message}")
+        }
+        Log.i(TAG, "clearGeckoVerticalChrome reason=$reason surface=${pipSurfaceBoundsLog()}")
+    }
+
+    private fun logFullscreenGeckoChrome(tag: String) {
+        if (!::playerView.isInitialized) return
+        val surface = pipSurfaceBounds()
+        Log.i(
+            TAG,
+            "fsGeckoChrome tag=$tag pv=${playerView.width}x${playerView.height} " +
+                "surface=${surface.width()}x${surface.height()} " +
+                "verticalClipping=0(forced) dynamicToolbarMaxHeight=0(forced)",
+        )
     }
 
     /**
@@ -3814,6 +3902,8 @@ class MainActivity : AppCompatActivity() {
         fsCssViewportPendingEnter?.let { playerHost.removeCallbacks(it) }
         val mechanism = if (fsCssViewportRecoveries == 0) "view-size-nudge" else "reattach"
         fsCssViewportRecoveries += 1
+        clearGeckoVerticalChrome("fs-recover:$reason")
+        logFullscreenGeckoChrome("fs-recover:$reason")
         Log.i(
             TAG,
             "fs css viewport recover reason=$reason mechanism=$mechanism " +
@@ -4574,6 +4664,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         hideSystemBars()
+        clearGeckoVerticalChrome("enterFullscreen")
         resetPlayerViewLayout()
         applyPlayerLayout()
         findViewById<View>(R.id.root).requestApplyInsets()
@@ -4629,6 +4720,7 @@ class MainActivity : AppCompatActivity() {
         fsCssViewportRecoveries = 0
         fsCssViewportPendingEnter?.let { playerHost.removeCallbacks(it) }
         fsCssViewportPendingEnter = null
+        clearGeckoVerticalChrome("fsConfirmed:$source")
         cancelNativeVideoFit()
         resetPlayerViewLayout()
         applyPlayerLayout()
