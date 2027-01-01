@@ -176,4 +176,58 @@ class VideoSizeCheckPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun strictCssRejectsNavBarTallShortfallThatLooseMatchAllows() {
+        // Loose PiP match uses ~20% tolerance; FS confirm must not.
+        assertTrue(
+            VideoSizeCheckPolicy.cssViewportMatchesGecko(
+                innerWidth = 2400.0,
+                innerHeight = 1000.0,
+                geckoWidthPx = 2400,
+                geckoHeightPx = 1080,
+                devicePixelRatio = 1.0,
+            ),
+        )
+        assertFalse(
+            VideoSizeCheckPolicy.cssViewportMatchesGeckoStrict(
+                innerWidth = 2400.0,
+                innerHeight = 1000.0,
+                geckoWidthPx = 2400,
+                geckoHeightPx = 1080,
+                devicePixelRatio = 1.0,
+            ),
+        )
+        assertTrue(
+            VideoSizeCheckPolicy.cssViewportMatchesGeckoStrict(
+                innerWidth = 2400.0,
+                innerHeight = 1080.0,
+                geckoWidthPx = 2400,
+                geckoHeightPx = 1080,
+                devicePixelRatio = 1.0,
+            ),
+        )
+    }
+
+    @Test
+    fun contentBottomMustReachInnerHeight() {
+        assertFalse(
+            VideoSizeCheckPolicy.contentReachesViewportBottom(
+                videoTop = 0.0,
+                videoHeight = 980.0,
+                playerTop = 0.0,
+                playerHeight = 980.0,
+                innerHeight = 1080.0,
+            ),
+        )
+        assertTrue(
+            VideoSizeCheckPolicy.contentReachesViewportBottom(
+                videoTop = 0.0,
+                videoHeight = 1075.0,
+                playerTop = 0.0,
+                playerHeight = 1080.0,
+                innerHeight = 1080.0,
+            ),
+        )
+    }
 }

@@ -165,4 +165,58 @@ object VideoSizeCheckPolicy {
         return kotlin.math.abs(surfaceWidth - viewWidth) <= tolW &&
             kotlin.math.abs(surfaceHeight - viewHeight) <= tolH
     }
+
+    /**
+     * Immersive FS confirm: CSS must match the GeckoView within a few CSS px.
+     * The loose PiP [cssViewportMatchesGecko] 20% tolerance still accepts a
+     * ~nav-bar-tall shortfall that leaves a black band under YT chrome.
+     */
+    fun cssViewportMatchesGeckoStrict(
+        innerWidth: Double,
+        innerHeight: Double,
+        geckoWidthPx: Int,
+        geckoHeightPx: Int,
+        devicePixelRatio: Double,
+        visualViewportW: Double = 0.0,
+        visualViewportH: Double = 0.0,
+        slackCssPx: Double = 12.0,
+    ): Boolean {
+        if (geckoWidthPx < 2 || geckoHeightPx < 2) return true
+        if (innerWidth < 2.0 || innerHeight < 2.0) return false
+        val geckoCssW = geckoSizeInCssPx(geckoWidthPx, devicePixelRatio, innerWidth)
+        val geckoCssH = geckoSizeInCssPx(geckoHeightPx, devicePixelRatio, innerHeight)
+        if (kotlin.math.abs(innerWidth - geckoCssW) > slackCssPx) return false
+        if (kotlin.math.abs(innerHeight - geckoCssH) > slackCssPx) return false
+        if (visualViewportW >= 2.0 &&
+            kotlin.math.abs(visualViewportW - geckoCssW) > slackCssPx
+        ) {
+            return false
+        }
+        if (visualViewportH >= 2.0 &&
+            kotlin.math.abs(visualViewportH - geckoCssH) > slackCssPx
+        ) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * True when the video or player shell bottom reaches the CSS viewport
+     * bottom (black band under real YT FS = short content inside a full view).
+     */
+    fun contentReachesViewportBottom(
+        videoTop: Double,
+        videoHeight: Double,
+        playerTop: Double,
+        playerHeight: Double,
+        innerHeight: Double,
+        slackPx: Double = 12.0,
+    ): Boolean {
+        if (innerHeight < 80.0) return true
+        val videoBottom = if (videoHeight >= 2.0) videoTop + videoHeight else 0.0
+        val playerBottom = if (playerHeight >= 2.0) playerTop + playerHeight else 0.0
+        val contentBottom = maxOf(videoBottom, playerBottom)
+        if (contentBottom < 2.0) return false
+        return contentBottom >= innerHeight - slackPx
+    }
 }

@@ -2364,9 +2364,28 @@
     return false;
   }
 
+  function rectPayload(el) {
+    try {
+      if (!el || !el.getBoundingClientRect) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        left: Math.round(r.left),
+        top: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        bottom: Math.round(r.bottom),
+        right: Math.round(r.right),
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
   function dumpFullscreenState(reason) {
     const player = playerRootEl();
     const video = videoEl();
+    const movie = document.querySelector("#movie_player");
+    const container = playerContainerEl();
     let playerRect = null;
     let videoRect = null;
     let classes = "";
@@ -2374,13 +2393,7 @@
     let fsEl = "";
     try {
       if (player) {
-        const r = player.getBoundingClientRect();
-        playerRect = {
-          left: Math.round(r.left),
-          top: Math.round(r.top),
-          width: Math.round(r.width),
-          height: Math.round(r.height),
-        };
+        playerRect = rectPayload(player);
         classes = String(player.className || "");
         try {
           const p = unwrap(player);
@@ -2389,33 +2402,38 @@
       }
     } catch (_) {}
     try {
-      if (video) {
-        const r = video.getBoundingClientRect();
-        videoRect = {
-          left: Math.round(r.left),
-          top: Math.round(r.top),
-          width: Math.round(r.width),
-          height: Math.round(r.height),
-        };
-      }
+      videoRect = rectPayload(video);
     } catch (_) {}
     fsEl = fullscreenElementId();
+    let fsElRect = null;
+    try {
+      fsElRect = rectPayload(document.fullscreenElement);
+    } catch (_) {}
     const btn = fullscreenButtonRect();
     const youtubeFs = isYoutubeFullscreen();
+    const vv = visualViewportSize();
     const payload = {
       type: "fullscreenDump",
       reason: reason || "",
       youtubeFs: youtubeFs,
       domFs: !!document.fullscreenElement,
       fullscreenElement: String(fsEl).slice(0, 120),
+      fullscreenElementRect: fsElRect,
       exitIcon: exitFullscreenIconVisible(),
       apiFs: apiFs,
       playerClasses: String(classes).slice(0, 200),
       playerRect: playerRect,
+      moviePlayerRect: rectPayload(movie),
+      containerRect: rectPayload(container),
       videoRect: videoRect,
       button: btn,
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
+      visualViewportW: vv.w,
+      visualViewportH: vv.h,
+      screenWidth: Number(window.screen && window.screen.width) || 0,
+      screenHeight: Number(window.screen && window.screen.height) || 0,
+      devicePixelRatio: Number(window.devicePixelRatio) || 1,
       uiMode: uiMode,
     };
     send(payload);
@@ -2555,6 +2573,31 @@
       dumpFullscreenState("already");
       dispatchPlayerResize("already-fs");
       return true;
+    }
+    const surfW = Math.max(0, Math.round(Number(options.surfaceWidth) || 0));
+    const surfH = Math.max(0, Math.round(Number(options.surfaceHeight) || 0));
+    // Cold-start / first landscape rotation: CSS viewport can lag the GeckoView
+    // size. Ask native to nudge/reattach before clicking the FS button.
+    if (
+      surfW >= 40 &&
+      surfH >= 40 &&
+      options.requestYoutube !== false &&
+      !pipCssMatchesGeckoSurface(surfW, surfH)
+    ) {
+      const vv = visualViewportSize();
+      send({
+        type: "cssViewportStaleBeforeFs",
+        reason: options.reason || "enterFullscreen",
+        innerWidth: window.innerWidth || 0,
+        innerHeight: window.innerHeight || 0,
+        visualViewportW: vv.w,
+        visualViewportH: vv.h,
+        devicePixelRatio: Number(window.devicePixelRatio) || 1,
+        surfaceWidth: surfW,
+        surfaceHeight: surfH,
+      });
+      dumpFullscreenState("stale-before-enter:" + (options.reason || ""));
+      return false;
     }
     if (!consumeFullscreenBudget(options.reason || "enter")) {
       return false;
@@ -2819,6 +2862,9 @@
       if (options.requestYoutube !== false && !already) {
         requestPlayerFullscreen({
           reason: options.reason || "enterFullscreen",
+          surfaceWidth: options.surfaceWidth,
+          surfaceHeight: options.surfaceHeight,
+          requestYoutube: options.requestYoutube,
         });
       } else if (already) {
         dumpFullscreenState("setUiMode-already");
@@ -3398,6 +3444,8 @@
         requestYoutube: message.requestYoutube !== false,
         alreadyFullscreen: !!message.alreadyFullscreen,
         reason: message.reason || "",
+        surfaceWidth: message.surfaceWidth,
+        surfaceHeight: message.surfaceHeight,
       });
     }
     if (message.type === "checkVideoSize") {
