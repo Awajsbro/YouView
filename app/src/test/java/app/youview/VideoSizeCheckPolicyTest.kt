@@ -156,4 +156,24 @@ class VideoSizeCheckPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun surfaceBoundsRejectStaleLandscapeVsPipView() {
+        assertFalse(
+            VideoSizeCheckPolicy.surfaceBoundsMatchView(
+                surfaceWidth = 2400,
+                surfaceHeight = 1080,
+                viewWidth = 598,
+                viewHeight = 336,
+            ),
+        )
+        assertTrue(
+            VideoSizeCheckPolicy.surfaceBoundsMatchView(
+                surfaceWidth = 598,
+                surfaceHeight = 336,
+                viewWidth = 598,
+                viewHeight = 336,
+            ),
+        )
+    }
 }

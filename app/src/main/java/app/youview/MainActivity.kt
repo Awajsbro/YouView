@@ -118,6 +118,9 @@ class MainActivity : AppCompatActivity() {
     private var pipFillStableRecheck: Runnable? = null
     /** Caps PiP refill when CSS still disagrees with GeckoView size. */
     private var pipGeckoMismatchRetries = 0
+    /** Caps TextureView/GeckoDisplay surface recreates while stuck in PiP. */
+    private var pipCompositorForceRetries = 0
+    private var pipAfterForceFill: Runnable? = null
     /** Block local-resume seeks briefly after PiP exit (stale near-zero samples). */
     private var suppressLocalResumeUntilElapsed = 0L
     /**
@@ -1309,13 +1312,17 @@ class MainActivity : AppCompatActivity() {
                             "vv=${json.opt("visualViewportW")}x${json.opt("visualViewportH")} " +
                             "dpr=${json.opt("devicePixelRatio")} " +
                             "pv=${playerView.width}x${playerView.height} " +
+                            "surfaceBounds=${pipSurfaceBoundsLog()} " +
                             "retries=$pipGeckoMismatchRetries",
                     )
                     val w = playerView.width
                     val h = playerView.height
                     if (w >= 2 && h >= 2 && pipGeckoMismatchRetries < 4) {
                         pipGeckoMismatchRetries += 1
-                        applyPipLayoutForSurface(w, h, "size-check:pip-gecko-mismatch")
+                        // CSS refill cannot fix a compositor stuck on landscape FS.
+                        if (!forcePipGeckoCompositorSize("size-check-mismatch")) {
+                            applyPipLayoutForSurface(w, h, "size-check:pip-gecko-mismatch")
+                        }
                     }
                 } else if (!ok && appInPip && (
                     detail == "pip-stale-viewport" ||
@@ -1325,11 +1332,16 @@ class MainActivity : AppCompatActivity() {
                         detail == "outside-viewport"
                     )
                 ) {
-                    // One more fill against the live surface — size-driven, not delayed.
                     val w = playerView.width
                     val h = playerView.height
                     if (w >= 2 && h >= 2) {
-                        applyPipLayoutForSurface(w, h, "size-check:$detail")
+                        if (detail == "pip-stale-viewport" || detail == "pip-gecko-mismatch") {
+                            if (!forcePipGeckoCompositorSize("size-check:$detail")) {
+                                applyPipLayoutForSurface(w, h, "size-check:$detail")
+                            }
+                        } else {
+                            applyPipLayoutForSurface(w, h, "size-check:$detail")
+                        }
                     }
                 } else if (!ok && (
                     detail == "video-zero" ||
@@ -3194,6 +3206,16 @@ class MainActivity : AppCompatActivity() {
         scheduleStable: Boolean = true,
     ) {
         if (!appInPip && !isInPictureInPictureMode) return
+        // If GeckoDisplay still has the pre-PiP surface size, setSize/CSS cannot
+        // fix the capture — force TextureView to deliver surfaceChanged first.
+        if (!reason.startsWith("after-force:") &&
+            !reason.startsWith("reattach:") &&
+            !pipCompositorMatchesView()
+        ) {
+            if (forcePipGeckoCompositorSize("pre-fill:$reason")) {
+                return
+            }
+        }
         lastPipFillW = w
         lastPipFillH = h
         resetPlayerViewLayout()
@@ -3209,6 +3231,128 @@ class MainActivity : AppCompatActivity() {
         )
         logPipGeometry("pipSize:$reason")
         if (scheduleStable) schedulePipFillStableRecheck()
+    }
+
+    private fun pipSurfaceBounds(): Rect {
+        val bounds = Rect()
+        if (!::playerSession.isInitialized) return bounds
+        try {
+            playerSession.getSurfaceBounds(bounds)
+        } catch (_: Exception) {
+        }
+        return bounds
+    }
+
+    private fun pipSurfaceBoundsLog(): String {
+        val b = pipSurfaceBounds()
+        return "${b.width()}x${b.height()}"
+    }
+
+    /** True when Gecko's last surfaceChanged size matches the live GeckoView. */
+    private fun pipCompositorMatchesView(): Boolean {
+        if (!::playerView.isInitialized) return true
+        val b = pipSurfaceBounds()
+        return VideoSizeCheckPolicy.surfaceBoundsMatchView(
+            surfaceWidth = b.width(),
+            surfaceHeight = b.height(),
+            viewWidth = playerView.width,
+            viewHeight = playerView.height,
+        )
+    }
+
+    /**
+     * PiP-only: TextureView often skips onSurfaceTextureSizeChanged while the
+     * activity is paused in Android PiP, so GeckoDisplay keeps the landscape-FS
+     * surface size (window.innerWidth stays ~920) even though the View is
+     * already ~598×336. CSS fill cannot fix that — recreate the surface so
+     * GeckoDisplay.surfaceChanged adopts the PiP size. No reload / no seek.
+     */
+    private fun forcePipGeckoCompositorSize(reason: String): Boolean {
+        if (!appInPip && !isInPictureInPictureMode) return false
+        if (!::playerView.isInitialized || !::playerSession.isInitialized) return false
+        val w = playerView.width
+        val h = playerView.height
+        if (w < 2 || h < 2) return false
+        if (pipCompositorMatchesView()) return false
+        if (pipCompositorForceRetries >= 3) {
+            Log.w(
+                TAG,
+                "pip force compositor exhausted reason=$reason " +
+                    "pv=${w}x$h surfaceBounds=${pipSurfaceBoundsLog()}",
+            )
+            return false
+        }
+        pipCompositorForceRetries += 1
+        showPipCoverOverlay()
+        Log.i(
+            TAG,
+            "pip force compositor reason=$reason n=$pipCompositorForceRetries " +
+                "pv=${w}x$h surfaceBounds=${pipSurfaceBoundsLog()}",
+        )
+        try {
+            playerSession.setActive(true)
+        } catch (_: Exception) {
+        }
+        var usedRequestNewSurface = false
+        try {
+            // Official GeckoView API: toggle TextureView visibility so a fresh
+            // surfaceChanged runs with the current (PiP) view size.
+            playerView.requestNewSurface()
+            usedRequestNewSurface = true
+        } catch (e: Exception) {
+            Log.w(TAG, "requestNewSurface failed: ${e.message}")
+        }
+        if (!usedRequestNewSurface) {
+            reattachPipPlayerSurface(reason)
+        }
+        pipAfterForceFill?.let { playerHost.removeCallbacks(it) }
+        val gen = pipFillGeneration
+        val run = Runnable {
+            if (gen != pipFillGeneration || !appInPip) return@Runnable
+            try {
+                playerSession.setActive(true)
+            } catch (_: Exception) {
+            }
+            val nw = playerView.width
+            val nh = playerView.height
+            Log.i(
+                TAG,
+                "pip after force fill reason=$reason pv=${nw}x$nh " +
+                    "surfaceBounds=${pipSurfaceBoundsLog()} match=${pipCompositorMatchesView()}",
+            )
+            if (nw >= 2 && nh >= 2) {
+                applyPipLayoutForSurface(nw, nh, "after-force:$reason")
+            }
+            try {
+                geckoMedia?.play()
+            } catch (_: Exception) {
+            }
+        }
+        pipAfterForceFill = run
+        playerHost.postDelayed(run, 220L)
+        return true
+    }
+
+    /** Fallback when requestNewSurface is unavailable: rebind display only. */
+    private fun reattachPipPlayerSurface(reason: String) {
+        if (!::playerView.isInitialized || !::playerSession.isInitialized) return
+        try {
+            playerSession.setActive(true)
+            if (playerView.session == playerSession) {
+                playerView.releaseSession()
+            }
+            playerView.setSession(playerSession)
+            playerView.invalidate()
+            playerView.requestLayout()
+            Log.i(TAG, "pip reattach surface reason=$reason")
+        } catch (e: Exception) {
+            Log.w(TAG, "pip reattach surface failed: ${e.message}")
+            try {
+                playerView.setSession(playerSession)
+            } catch (e2: Exception) {
+                Log.w(TAG, "pip reattach retry: ${e2.message}")
+            }
+        }
     }
 
     /**
@@ -3228,8 +3372,17 @@ class MainActivity : AppCompatActivity() {
             if (w == lastPipGeckoW && h == lastPipGeckoH) return@OnLayoutChangeListener
             lastPipGeckoW = w
             lastPipGeckoH = h
-            Log.i(TAG, "pip gecko size change pv=${w}x$h lastFill=${lastPipFillW}x$lastPipFillH")
+            Log.i(
+                TAG,
+                "pip gecko size change pv=${w}x$h lastFill=${lastPipFillW}x$lastPipFillH " +
+                    "surfaceBounds=${pipSurfaceBoundsLog()}",
+            )
             pipGeckoMismatchRetries = 0
+            // New View size may still need a compositor surfaceChanged.
+            if (!pipCompositorMatchesView()) {
+                pipCompositorForceRetries = 0
+                if (forcePipGeckoCompositorSize("pip-gecko-size")) return@OnLayoutChangeListener
+            }
             if (w != lastPipFillW || h != lastPipFillH) {
                 applyPipLayoutForSurface(w, h, "pip-gecko-size")
             } else {
@@ -3251,9 +3404,16 @@ class MainActivity : AppCompatActivity() {
             val w = playerView.width
             val h = playerView.height
             if (w < 2 || h < 2) return@Runnable
-            Log.i(TAG, "pip fill stable recheck pv=${w}x$h")
-            // Re-apply fill after the compositor has had time to settle on the
-            // PiP GeckoView size, then check against that native size.
+            Log.i(
+                TAG,
+                "pip fill stable recheck pv=${w}x$h surfaceBounds=${pipSurfaceBoundsLog()} " +
+                    "compositorMatch=${pipCompositorMatchesView()}",
+            )
+            // If GeckoDisplay never got the PiP size, CSS refill alone stays wrong
+            // (trial 8: inner=920 surface=598 for several seconds). Force first.
+            if (!pipCompositorMatchesView()) {
+                if (forcePipGeckoCompositorSize("pip-stable-1s")) return@Runnable
+            }
             applyPipLayoutForSurface(w, h, "pip-stable-1s", scheduleStable = false)
             sendHelper(
                 playerSession,
@@ -3274,6 +3434,10 @@ class MainActivity : AppCompatActivity() {
             if (::playerHost.isInitialized) playerHost.removeCallbacks(runnable)
         }
         pipFillStableRecheck = null
+        pipAfterForceFill?.let { runnable ->
+            if (::playerHost.isInitialized) playerHost.removeCallbacks(runnable)
+        }
+        pipAfterForceFill = null
         pipGeckoSizeListener?.let { listener ->
             if (::playerView.isInitialized) {
                 playerView.removeOnLayoutChangeListener(listener)
@@ -3285,6 +3449,7 @@ class MainActivity : AppCompatActivity() {
         lastPipFillW = -1
         lastPipFillH = -1
         pipGeckoMismatchRetries = 0
+        pipCompositorForceRetries = 0
     }
 
     /** CSS viewport vs live GeckoView size — CSS ok=true can still hide a bad capture. */
@@ -3491,6 +3656,12 @@ class MainActivity : AppCompatActivity() {
             // Keep immersive host chrome while PiP; page fill waits for size.
             fullscreen = true
             youtubeFullscreenOk = false
+            // Activity is paused in Android PiP; keep the compositor session
+            // active so TextureView surfaceChanged can still resize the page.
+            try {
+                playerSession.setActive(true)
+            } catch (_: Exception) {
+            }
             showPipCoverOverlay()
             // PiP-only chrome reset + fill on real surface size (not rotation/FS path).
             resetPlaybackChrome(

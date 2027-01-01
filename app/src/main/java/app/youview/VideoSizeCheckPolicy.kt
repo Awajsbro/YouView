@@ -145,4 +145,24 @@ object VideoSizeCheckPolicy {
         val tol = maxOf(16.0, geckoCss * 0.20)
         return kotlin.math.abs(css - geckoCss) <= tol
     }
+
+    /**
+     * [GeckoSession.getSurfaceBounds] reflects the last size passed to
+     * [org.mozilla.geckoview.GeckoDisplay.surfaceChanged]. When TextureView
+     * resizes into PiP without that callback, bounds stay at the landscape-FS
+     * size while the View is already PiP-sized.
+     */
+    fun surfaceBoundsMatchView(
+        surfaceWidth: Int,
+        surfaceHeight: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+    ): Boolean {
+        if (viewWidth < 2 || viewHeight < 2) return true
+        if (surfaceWidth < 2 || surfaceHeight < 2) return true
+        val tolW = maxOf(8, (viewWidth * 0.08).toInt())
+        val tolH = maxOf(8, (viewHeight * 0.08).toInt())
+        return kotlin.math.abs(surfaceWidth - viewWidth) <= tolW &&
+            kotlin.math.abs(surfaceHeight - viewHeight) <= tolH
+    }
 }
